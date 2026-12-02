@@ -513,11 +513,15 @@ const settleWithin = ($: EngineInterface, work: Promise<unknown>, ms: number): P
 
 /**
  * A waiter queued for AGING_MS keeps its place on all its resources even while it cannot run yet, so jobs that overlap
- * its set one by one cannot starve it; except against an owner that already holds part of that set (it could not
- * finish, and the waiter could not start: that is the deadlock the rule exists to avoid).
+ * its set one by one cannot starve it; except against an owner that holds a lock it took on purpose (with the tool, or
+ * kept for a background job) on any resource, or part of that set: such an owner may be what the waiter, or a holder
+ * the waiter is behind, is waiting for, and holding it back could close a cycle (H holds gpu and needs cpu, J holds
+ * disk-1 and waits for gpu, W waits for cpu and disk-1).
  */
 const claimsByAge = (w: Waiter, other: Who, now: number): boolean =>
-  now - w.registeredAt > AGING_MS && !w.resources.some(r => s.holds.has(holdKey(other, r)))
+  now - w.registeredAt > AGING_MS &&
+  !w.resources.some(r => s.holds.has(holdKey(other, r))) &&
+  ![...s.holds.values()].some(h => h.pinned && ownerKeyOf(h.who) === ownerKeyOf(other))
 
 /** Whether a waiter could take its whole set now: each resource of it, but `except`, is free or its own (or covered by its owner's shared hold). */
 const servable = async ($: EngineInterface, l: Layout, w: Waiter, now: number, except = ''): Promise<boolean> => {

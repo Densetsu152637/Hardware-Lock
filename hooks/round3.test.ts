@@ -211,3 +211,22 @@ test('queue: only the first eight waiters of a resource are looked at when decid
   // The first eight cannot run (gpu is busy) and are not aged; the ninth could, but is past the scan.
   expect((await bash($, 'stress-ng --cpu 1')).deny).toBeUndefined()
 })
+
+test('aging: three parties do not deadlock: the holder of the gpu gets the cpu ahead of an aged waiter, and everyone progresses', async ($, on) => {
+  const w = await setup($, on)
+  // H (a subagent) holds the gpu on purpose; J holds disk-1 and waits for the gpu; W has waited long for cpu and disk-1.
+  expect((await lock($, { action: 'acquire', resources: ['gpu'], reason: 'h', agentId: 'h' })).acquired).toBe(true)
+  holdAs(w, 'j', 1_000, {}, 'disk-1')
+  addWaiter(w, 'j', NOW - MIN, NOW, ['gpu'])
+  addWaiter(w, 'w', NOW - 10 * MIN, NOW, ['cpu', 'disk-1'])
+  // H needs the cpu: the aged claim of W does not apply to an owner that holds a lock of its own.
+  const got = await lock($, { action: 'acquire', resources: ['cpu'], reason: 'h', agentId: 'h' })
+  expect(got.acquired).toBe(true)
+  expect(heldDirs(w)).toEqual(['cpu', 'disk-1', 'gpu'])
+  // H finishes and gives both back; J, then W, can go.
+  expect(((await lock($, { action: 'release', agentId: 'h' })).released as string[]).sort()).toEqual(['cpu', 'gpu'])
+  expect(heldDirs(w)).toEqual(['disk-1'])
+  // An owner without a lock of its own is still held back by W's aged claim.
+  const denied = await bashLater($, w, 'cargo bench', 'Bash', { agentId: 'n' })
+  expect(denied.deny).toContain('cpu is next in line for session w')
+})
