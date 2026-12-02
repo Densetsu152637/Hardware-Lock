@@ -21,6 +21,7 @@ test('agents: a subagent that ends releases what it holds and leaves the queue',
   await lock($, { action: 'acquire', resources: ['gpu'], reason: 'q', agentId: 'a1' })
   expect(waiterFile(w, `${SID}_a1`)).toBeDefined()
   await ended($, 'a1')
+  await w.clock.settle()
   expect(heldDirs(w)).toEqual(['gpu'])
   expect(waiterFile(w, `${SID}_a1`)).toBeUndefined()
   // Nothing of it is left to heartbeat or poll.
@@ -35,6 +36,7 @@ test('agents: a subagent that fails or is stopped is cleaned up the same way', a
   await bash($, 'python train.py', 'Bash', { agentId: 'a1', run_in_background: true })
   expect(heldDirs(w)).toEqual(['gpu', 'ram', 'vram'])
   await $.agent.report({ agentId: 'a1', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'stopped', text: '' } as never)
+  await w.clock.settle()
   expect(heldDirs(w)).toEqual([])
 })
 
@@ -169,6 +171,7 @@ test('queue: an explicit release gives a reservation up at once', async ($, on) 
 test('queue: a subagent is queued by a refused command, gets the set reserved, and is sent a message', async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
+  w.agents = [{ id: 'a1', status: 'running' }]
   const denied = await bashLater($, w, 'cargo bench', 'Bash', { agentId: 'a1' })
   expect(denied.deny).toContain('You are queued')
   expect(denied.deny).toContain('retry this command later')

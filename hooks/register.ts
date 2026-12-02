@@ -481,10 +481,48 @@ type SetResult = { ok: true; taken: string[] } | { ok: false; held: HeldView[]; 
  * held by the owner (or covered by its main loop's shared hold) counts as held by the caller. A resource whose first live
  * waiter is another owner is not taken: that waiter is next in line for it.
  */
-const acquireSet = ($: EngineInterface, who: Who, ids: readonly string[], info: { hardware: string; reason: string; minutes: number; shared: boolean }): Promise<SetResult> =>
+type AcquireInfo = { hardware: string; reason: string; minutes: number; shared: boolean; /** The caller gave up: what was taken is given back. */ abandoned?: () => boolean }
+
+const acquireSet = ($: EngineInterface, who: Who, ids: readonly string[], info: AcquireInfo): Promise<SetResult> =>
   serial(() => acquireSetNow($, who, ids, info))
 
-const acquireSetNow = async ($: EngineInterface, who: Who, ids: readonly string[], info: { hardware: string; reason: string; minutes: number; shared: boolean }): Promise<SetResult> => {
+/**
+ * acquireSet, but the caller waits at most `ms` (a hook's budget is wall time, the wait for this session's chain included):
+ * on time out the answer is "busy" and the acquisition, if it still completes, is given back. Fail closed.
+ */
+const acquireWithin = ($: EngineInterface, who: Who, ids: readonly string[], info: AcquireInfo, ms: number): Promise<SetResult> => {
+  if (ms < 500) return Promise.resolve({ ok: false, held: [], error: 'busy' })
+  return new Promise<SetResult>(resolve => {
+    let over = false
+    const timer = $.clock.after(ms, () => { over = true; resolve({ ok: false, held: [], error: 'busy' }) })
+    acquireSet($, who, ids, { ...info, abandoned: () => over }).then(
+      r => { if (!over) { timer.cancel(); resolve(r) } },
+      () => { if (!over) { timer.cancel(); resolve({ ok: false, held: [], error: 'failed' }) } },
+    )
+  })
+}
+
+/** Waits for `work` at most `ms`; what is not done by then goes on without the caller. */
+const settleWithin = ($: EngineInterface, work: Promise<unknown>, ms: number): Promise<void> => {
+  if (ms < 300) return Promise.resolve()
+  return new Promise<void>(resolve => {
+    const timer = $.clock.after(ms, () => resolve())
+    work.then(() => { timer.cancel(); resolve() }, () => { timer.cancel(); resolve() })
+  })
+}
+
+/** Whether a waiter could take its whole set now: each resource of it, but `except`, is free or its own (or covered by its owner's shared hold). */
+const servable = async ($: EngineInterface, l: Layout, w: Waiter, now: number, except = ''): Promise<boolean> => {
+  const who: Who = { sessionId: w.sessionId, agentId: w.agentId }
+  for (const r of w.resources) {
+    if (r === except || coveringHold(who, r)) continue
+    const holder = holderOf(await snapshot($, resLayout(l, r)), now)
+    if (holder && !(holder.sessionId === who.sessionId && holder.agentId === who.agentId)) return false
+  }
+  return true
+}
+
+const acquireSetNow = async ($: EngineInterface, who: Who, ids: readonly string[], info: AcquireInfo): Promise<SetResult> => {
   const l = await layout($)
   const t0 = await $.clock.now()
   await sweepTombs($, l, t0)
@@ -492,19 +530,25 @@ const acquireSetNow = async ($: EngineInterface, who: Who, ids: readonly string[
   const legacy = await legacyHolder($, l)
   if (legacy) return { ok: false, held: wanted.map(resource => ({ resource, holder: legacy })) }
   const waiters = await readWaiters($, l, t0)
-  const nextInLine = (id: string): Waiter | undefined => {
-    const head = queueOf(waiters.filter(w => w.resources.includes(id)), t0)[0]
-    return head && ownerKeyOf(head) !== ownerKeyOf(who) ? head : undefined
+  // The first live waiter of a resource that could be served now (everything else it waits for is free, or its own); one
+  // that waits on a busy resource keeps no place on the idle ones, so it cannot hold them idle or deadlock a holder.
+  const nextInLine = async (id: string): Promise<Waiter | undefined> => {
+    for (const w of queueOf(waiters.filter(x => x.resources.includes(id)), t0)) {
+      if (ownerKeyOf(w) === ownerKeyOf(who)) return undefined
+      if (await servable($, l, w, t0, id)) return w
+    }
+    return undefined
   }
   const taken: Hold[] = []
   const held: HeldView[] = []
   let error: string | undefined
   for (const id of wanted) {
+    if (info.abandoned?.()) { error = 'abandoned'; break }
     const own = s.holds.get(holdKey(who, id))
     // The main loop's shared hold covers a subagent: nothing to take. An owner's own hold is taken again, which refreshes its record.
     if (!own && coveringHold(who, id)) continue
     const rl = resLayout(l, id)
-    const head = own ? undefined : nextInLine(id)
+    const head = own ? undefined : await nextInLine(id)
     if (held.length > 0 || error || head) {
       // Failing, or not first in line: only look, so the answer names every holder.
       const holder = holderOf(await snapshot($, rl), await $.clock.now())
@@ -525,6 +569,7 @@ const acquireSetNow = async ($: EngineInterface, who: Who, ids: readonly string[
       held.push({ resource: id, holder: attempt.holder ?? unknownOwner(undefined, await $.clock.now()) })
     }
   }
+  if (info.abandoned?.() && !error) error = 'abandoned'
   if (held.length > 0 || error) {
     for (const h of taken) await releaseHoldNow($, h)
     return { ok: false, held, error }
@@ -556,6 +601,14 @@ const wake = async ($: EngineInterface, resources: string[]) => {
   try { await $.prompt.submit({ text: freedPrompt(resources) }) } catch { await note($, freedNote(resources)) }
 }
 
+/** Whether a subagent's loop is running now; unknown counts as running (the reservation then simply expires if unused). */
+const agentRunning = async ($: EngineInterface, agentId: string): Promise<boolean> => {
+  try {
+    const found = (await $.agent.list()).find(a => a.id === agentId)
+    return found !== undefined && !['completed', 'failed', 'killed'].includes(found.status)
+  } catch { return true }
+}
+
 /** Tells the owner its set is reserved: the main loop through a note or prompt, a subagent through a message to its running loop. */
 const deliver = async ($: EngineInterface, wait: Wait) => {
   if (wait.who.agentId === '') { await wake($, wait.resources); return }
@@ -563,11 +616,15 @@ const deliver = async ($: EngineInterface, wait: Wait) => {
 }
 
 /** Whether the waiter is first among the live waiters of every resource it wants, so a large set is not overtaken forever. */
-const isHeadOfAll = (all: readonly Waiter[], me: Waiter, now: number): boolean =>
-  me.resources.every(r => {
-    const q = queueOf(all.filter(w => w.resources.includes(r)), now)
-    return q.length === 0 || ownerKeyOf(q[0] as Waiter) === ownerKeyOf(me)
-  })
+const isHeadOfAll = async ($: EngineInterface, l: Layout, all: readonly Waiter[], me: Waiter, now: number): Promise<boolean> => {
+  for (const r of me.resources) {
+    for (const w of queueOf(all.filter(x => x.resources.includes(r)), now)) {
+      if (ownerKeyOf(w) === ownerKeyOf(me)) break
+      if (await servable($, l, w, now)) return false // a waiter ahead that could run now goes first
+    }
+  }
+  return true
+}
 
 const pollOnce = async ($: EngineInterface) => {
   if (s.polling || s.waits.size === 0) return
@@ -587,9 +644,22 @@ const pollOnce = async ($: EngineInterface) => {
         if (coveringHold(wait.who, id)) continue
         free = holderOf(await snapshot($, resLayout(l, id)), now) === null
       }
-      if (free && isHeadOfAll(all, mine, now)) {
+      if (free && (await isHeadOfAll($, l, all, mine, now))) {
         // First in line for all of it and all of it is free: take it for this owner, as a reservation, then tell it.
+        if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) {
+          // The subagent ended: nothing to reserve for.
+          s.waits.delete(key)
+          await dropWaiter($, l, wait.who)
+          continue
+        }
         const got = await acquireSet($, wait.who, wait.resources, { hardware: wait.hardware, reason: wait.reason, minutes: DEFAULT_EXPECTED_MIN, shared: false })
+        if (got.ok && wait.who.agentId && (!s.waits.has(key) || !(await agentRunning($, wait.who.agentId)))) {
+          // It ended while its set was being taken: give it back.
+          for (const id of wait.resources) { const h = s.holds.get(holdKey(wait.who, id)); if (h) await releaseHold($, h) }
+          s.waits.delete(key)
+          await dropWaiter($, l, wait.who)
+          continue
+        }
         if (got.ok) {
           for (const id of wait.resources) {
             const h = s.holds.get(holdKey(wait.who, id))
@@ -645,7 +715,7 @@ const wanted = async ($: EngineInterface, input: ToolInput): Promise<{ ids: stri
   return resolveResources(tokens, s.disks, cwd, l.isWindows)
 }
 
-const acquire = async ($: EngineInterface, who: Who, input: ToolInput) => {
+const acquire = async ($: EngineInterface, who: Who, input: ToolInput, ms = 6_000) => {
   const want = await wanted($, input)
   if (want.unknown.length > 0) return answer({ acquired: false, error: `unknown resource(s): ${want.unknown.join(', ')}`, resources: validIds(), note: 'Use resource ids (cpu, ram, gpu, vram, device, disk-<id>), or aliases such as "disk:D:" or "disk" (the disk of the working directory).' })
   if (want.ids.length === 0) return answer({ acquired: false, error: 'name the resources to acquire', resources: validIds() })
@@ -655,7 +725,7 @@ const acquire = async ($: EngineInterface, who: Who, input: ToolInput) => {
   const minutes = Number.isFinite(asked) && asked > 0 ? Math.min(asked, MAX_EXPECTED_MIN) : DEFAULT_EXPECTED_MIN
   const hardware = (typeof input.hardware === 'string' && input.hardware.trim()) || want.ids.join(', ')
   const shared = input.shareWithSubagents === true && who.agentId === ''
-  const res = await acquireSet($, who, want.ids, { hardware, reason, minutes, shared })
+  const res = await acquireWithin($, who, want.ids, { hardware, reason, minutes, shared }, ms)
   const now = await $.clock.now()
   tick(now)
   if (res.ok) {
@@ -679,6 +749,7 @@ const acquire = async ($: EngineInterface, who: Who, input: ToolInput) => {
       note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends.',
     })
   }
+  if (res.error === 'busy') return answer({ acquired: false, error: 'busy', note: 'The lock could not be checked in time (other locks are being taken): try again in a moment.' })
   if (res.error) return answer({ acquired: false, error: res.error, note: 'The lock could not be created: do not wait for it; tell the user.' })
   const key = ownerKeyOf(who)
   await queueOwner($, l, who, want.ids, hardware, reason, now)
@@ -938,7 +1009,8 @@ export const register: Register = (on, options) => {
 
   // A subagent that has ended holds nothing and waits for nothing, whatever it left running or queued.
   on('agent.report', async ($, e, next) => {
-    try { await releaseAgent($, e.agentId) } catch { /* its locks go stale and are taken over */ }
+    // Detached: the report is not held up by this session's chain of lock work, and the hook's budget is not spent on it.
+    void releaseAgent($, e.agentId).catch(() => { /* its locks go stale and are taken over */ })
     return next(e)
   })
 
@@ -963,7 +1035,7 @@ export const register: Register = (on, options) => {
       try {
         const who = await whoOf($, e as { agentId?: unknown })
         switch (input.action) {
-          case 'acquire': return await acquire($, who, input)
+          case 'acquire': return await acquire($, who, input, Math.max((next.budget?.remainingMs ?? 7_500) - 1_500, 500))
           case 'release': return await release($, who, input)
           case 'status': {
             const st = await statusOf($, who)
@@ -1007,26 +1079,41 @@ export const register: Register = (on, options) => {
     const missing = ids.filter(id => !coveringHold(who, id))
     const info = { hardware: labels, reason: command.slice(0, 120), minutes: DEFAULT_EXPECTED_MIN, shared: false }
     if (missing.length > 0) {
+      // Every wait here counts against the hook's 10 s budget; a hook that overran it would let the command run unlocked.
+      // So each take is given what is left minus a margin, and when there is none the command is refused (fail closed).
+      const left = () => (next.budget?.remainingMs ?? 0) - 1_500
+      const attempt = async (): Promise<SetResult> => {
+        const res = await acquireWithin($, who, missing, info, left())
+        if (res.ok && next.signal?.aborted) {
+          // The dispatch was given up while this took the locks: nobody will use or release them.
+          for (const id of res.taken) { const h = s.holds.get(holdKey(who, id)); if (h && h.refs === 0 && !h.pinned) await releaseHold($, h) }
+          return { ok: false, held: [], error: 'busy' }
+        }
+        return res
+      }
       let res: SetResult
       try {
-        res = await acquireSet($, who, missing, info)
-        // Busy: wait a little (never past the hook's budget, which would let the command run unlocked), then refuse and queue.
+        res = await attempt()
+        // Busy: wait a little (never past the budget), then refuse and queue.
         let waited = 0
         while (!res.ok && !res.error && waited < IN_HOOK_WAIT_MS && (next.budget?.remainingMs ?? 0) > IN_HOOK_SAFE_MS) {
           await $.clock.sleep(IN_HOOK_POLL_MS)
           waited += IN_HOOK_POLL_MS
-          res = await acquireSet($, who, missing, info)
+          res = await attempt()
         }
       } catch (err) {
         return { deny: `${TAG} The hardware lock could not be checked (${err instanceof Error ? err.message : String(err)}); this command needs ${ids.join(', ')}.` }
       }
       if (!res.ok) {
-        if (res.error) return { deny: `${TAG} This command needs ${ids.join(', ')} but the lock could not be taken (${res.error}).` }
+        if (res.error && res.error !== 'busy') return { deny: `${TAG} This command needs ${ids.join(', ')} but the lock could not be taken (${res.error}).` }
         // A subagent whose own main loop holds it cannot be helped by queueing: the main loop has to share or release.
         const ownMain = who.agentId !== '' && res.held.some(h => h.holder && h.holder.sessionId === who.sessionId && h.holder.agentId === '')
         const agent = who.agentId !== ''
         if (!ownMain) {
           try { await queueOwner($, await layout($), who, sortIds(missing), labels, command.slice(0, 120), await $.clock.now()) } catch { /* the refusal stands */ }
+        }
+        if (res.error === 'busy') {
+          return { deny: `${TAG} The hardware lock was busy and could not be checked in time for this command (it needs ${ids.join(', ')}). ${agent ? 'You are queued: do other ready work and retry this command later (hardware_lock status shows the queue).' : 'This session is queued for it (hardware_lock status shows the queue): do other ready work and retry the command later; do not run it another way.'}` }
         }
         return { deny: denyHeld(`${labels}: ${ids.join(', ')}`, res.held, await $.clock.now(), { agent, queued: !ownMain, ownMain }) }
       }
@@ -1053,10 +1140,12 @@ export const register: Register = (on, options) => {
     try {
       return withContext(await next(e), notes)
     } finally {
+      const frees: Promise<unknown>[] = []
       for (const h of used) {
         h.refs--
-        if (h.refs <= 0 && !h.pinned && s.holds.get(holdKey(h.who, h.id)) === h) await releaseHold($, h)
+        if (h.refs <= 0 && !h.pinned && s.holds.get(holdKey(h.who, h.id)) === h) frees.push(releaseHold($, h))
       }
+      if (frees.length > 0) await settleWithin($, Promise.all(frees), (next.budget?.remainingMs ?? 0) - 1_500)
       setStatus($)
     }
   })

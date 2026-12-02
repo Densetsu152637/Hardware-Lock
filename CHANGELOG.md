@@ -18,6 +18,10 @@
 - Builds lock the disks of their paths and the working directory's. Listing, dry-run and help forms (`make help|clean|-n`, `tar -t`, `unzip -l`, `7z l`, `--help`, `--version`) are not locked. Commands that detach a job (trailing `&`, `start`, `Start-Process`, `nohup`, `setsid`) keep their locks. Build commands take no load readings; readings are cached 60 s.
 - Acquisitions and releases of a session run one at a time; a session end renames its locks in parallel.
 - Upgrade note: reload every session after upgrading; a 0.1.x session does not see the 0.2 locks.
+- A queued waiter keeps its place on a resource only while it could be served now (its other resources free or its own), so an idle resource is not held for a waiter blocked elsewhere and a holder is never deadlocked against a waiter; a waiter that could run keeps its place against newcomers.
+- The hook's waits stay inside its 10 s budget (each take is given what is left minus 1.5 s, and gives back what it took if abandoned or if the dispatch was cancelled); a slow chain makes the command refused and its owner queued, never run unlocked. The release after a command is bounded the same way and finishes in the background; a subagent's `agent.report` does its cleanup detached.
+- Before reserving for, or messaging, a subagent, the mod checks that it is still queued and listed as running.
+- Docs: a subagent's background locks are released when it reports, even if its job keeps running; a placeholder `disk-<LETTER>` may duplicate a known disk until re-detection.
 - Options: new `lockBuilds`, `resourcePatterns`, `minFreeRamPercent`, `minFreeVramMiB`, `maxCpuPercent`; `heavyPatterns` is replaced by `resourcePatterns`.
 
 ## 0.1.1

@@ -22,6 +22,10 @@ export type World = {
   dirs: Map<string, number>
   /** Every argv the mod ran, in order, as a joined string. */
   ran: string[]
+  /** The agents `$.agent.list()` answers. */
+  agents: Array<{ id: string; status: string }>
+  /** Every process the mod starts takes this long (mock time): a slow session chain. */
+  slowProcess: number
   /** Messages the mod sent to subagents. */
   sent: Array<{ to: unknown; text: string }>
   submitted: string[]
@@ -86,7 +90,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   mock.store(on)
   const root = opts.lockRoot ? norm(opts.lockRoot) : `${norm(home)}/.claude/hardware-lock`
   const w: World = {
-    clock, session, files: new Map(), dirs: new Map(), ran: [], sent: [], submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
+    clock, session, files: new Map(), dirs: new Map(), ran: [], sent: [], agents: [], slowProcess: 0, submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
     root, locks: `${root}/locks`, lock: `${root}/locks/cpu`, owner: `${root}/locks/cpu/owner.json`, waiters: `${root}/waiters`,
     cwd: opts.cwd ?? (home.includes('\\') ? 'C:/Projects/app' : '/home/me/app'),
     answers: { disks: DISKS_JSON, readings: READINGS_OK, nvidia: null, lsblk: null, nproc: '8' },
@@ -143,7 +147,9 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
     return { value: [...kids].map(([name, kind]) => ({ name, kind, size: 1, mtimeMs: clock.now(), isLink: false })) } as never
   })
 
-  on('process.run', (_$, e) => {
+  on('agent.list', () => ({ value: w.agents.map(a => ({ id: a.id, description: '', type: 'general-purpose', status: a.status })) }) as never)
+  on('process.run', async (_$, e) => {
+    if (w.slowProcess > 0) await clock.sleep(w.slowProcess)
     const argv = [...e.argv]
     w.ran.push(argv.join(' '))
     const res = (exitCode: number) => ({ value: { exitCode, stdout: '', stderr: exitCode ? 'failed' : '' } }) as never
