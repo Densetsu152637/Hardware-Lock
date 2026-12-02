@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { freedPrompt } from './logic'
-import { MIN, NOW, SID, bash, freeLock, holdAs, lock, notes, ownerOf, rig, rowOf, runCommand, shell, waiterFile } from './harness'
+import { MIN, NOW, SID, bash, freeLock, holdAs, lock, notes, ownerOf, bashLater, rig, rowOf, runCommand, shell, waiterFile } from './harness'
 
 const tombs = (w: { dirs: Map<string, number> }) => [...w.dirs.keys()].filter(d => /\/stale-/.test(d))
 const tmps = (w: { files: Map<string, string> }) => [...w.files.keys()].filter(f => f.endsWith('.tmp'))
@@ -205,7 +205,7 @@ test('R1 token: a record of this session left by a write that outlived the relea
   expect(rowOf(st, 'cpu')?.held).toBe(true)
   expect(rowOf(st, 'cpu')?.heldByYou).toBe(false)
   expect((await lock($, { action: 'release' })).released).toEqual([])
-  expect((await bash($, 'cargo bench')).deny).toContain('hardware_lock')
+  expect((await bashLater($, w, 'cargo bench')).deny).toContain('hardware_lock')
 })
 
 test('R1 token: a resumed session takes the token from the record on disk and keeps its hold', async ($, on) => {

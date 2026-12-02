@@ -274,19 +274,28 @@ export const holderText = (o: Owner, now: number): string => {
   return `${o.sessionId.startsWith('(') ? 'a session whose record is not readable yet' : `session ${o.sessionId}${o.agentId ? ` (agent ${o.agentId})` : ''}`} holds it for ${o.hardware || 'hardware'}${o.reason ? ` (${o.reason})` : ''}, ${end}`
 }
 
-/** The deny text of the hook: what the command needs, and who holds what. */
-export const denyHeld = (labels: string, held: { resource: string; holder: Owner }[], now: number): string =>
-  `${TAG} This command needs exclusive use of hardware (${labels}), and ` +
-  held.map(h => `${h.resource} is held: ${holderText(h.holder, now)}`).join('; ') +
-  '. Do other ready work meanwhile, or call the hardware_lock tool with action "acquire" for the resources to queue and be told when they are free. Do not poll, and do not run the command another way.'
+/** A resource a command could not take: held by an owner, or next in line for a waiter that has not been given it yet. */
+export type HeldView = { resource: string; holder: Owner | null; queuedFor?: Waiter }
+
+/** The deny text of the hook: what the command needs, who has it, and what happens next for the caller. */
+export const denyHeld = (labels: string, held: HeldView[], now: number, ctx: { agent: boolean; queued: boolean; ownMain: boolean }): string => {
+  const who = (w: Waiter) => `session ${w.sessionId}${w.agentId ? ` (agent ${w.agentId})` : ''}`
+  const parts = held.map(h => h.holder ? `${h.resource} is held: ${holderText(h.holder, now)}` : h.queuedFor ? `${h.resource} is next in line for ${who(h.queuedFor)}${h.queuedFor.reason ? ` (${h.queuedFor.reason})` : ''}` : `${h.resource} is not free`)
+  const tail = ctx.ownMain
+    ? ' It is held by your own main loop: ask it to acquire with shareWithSubagents (or to release it), then retry; the hardware_lock tool is the main loop\'s to call.'
+    : ctx.agent && ctx.queued
+      ? ' You are queued: do other ready work and retry this command later; it will run once the lock is reserved for you (check with hardware_lock status).'
+      : ctx.queued
+        ? ' This session is queued for it and is told when it is reserved for this session (hardware_lock status shows the queue): do other ready work meanwhile, do not poll, and do not run the command another way.'
+        : ' Do other ready work meanwhile, or call the hardware_lock tool with action "acquire" for the resources to queue and be told when they are free. Do not poll, and do not run the command another way.'
+  return `${TAG} This command needs exclusive use of hardware (${labels}), and ${parts.join('; ')}.${tail}`
+}
 
 export const warnUnlocked = (labels: string): string =>
   `${TAG} This command needs exclusive use of hardware (${labels}), and the lock is not enforced (enforce is "warn"): it ran without taking the lock, so other sessions' measurements may be skewed.`
 
 export const freedPrompt = (resources: string[]): string =>
-  `${TAG} The hardware you waited for (${resources.join(', ')}) is free, and this session is no longer queued. Acquire it now with the hardware_lock tool (action "acquire", the same resources) and continue the run you were holding for; ` +
-  'if it returns acquired: false because another session took it first, you are queued again and will be told when it frees, so keep working on other ready tasks. Release it when the run is done.'
+  `${TAG} The hardware you waited for (${resources.join(', ')}) is free and is now reserved for you for 2 minutes; you are no longer queued. Run your command (the reservation is used automatically and released when it ends), or call the hardware_lock tool with action "acquire" for the same resources to keep it for a longer run, and release it when the run is done. A reservation you do not use is released.`
 
 export const freedNote = (resources: string[]): string =>
-  `${TAG} The hardware you waited for (${resources.join(', ')}) is now free, and this session is no longer queued. When you reach the run that needs it, call hardware_lock with action "acquire" (if it is taken by then you are queued again); release it when the run is done.`
-
+  `${TAG} The hardware you waited for (${resources.join(', ')}) is free and is now reserved for you for 2 minutes; you are no longer queued. When you reach the run that needs it, run the command (the reservation is used automatically) or call hardware_lock with action "acquire" to keep it for a longer run; a reservation you do not use is released.`

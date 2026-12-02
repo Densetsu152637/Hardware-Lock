@@ -18,7 +18,7 @@ test('wake: a waiter whose turn is running gets a note when the lock frees; no p
   expect(notes(w).length).toBe(1)
   expect(notes(w)[0]).toContain('hardware you waited for')
   expect(w.submitted).toEqual([])
-  expect(waiterFile(w, SID)?.notifiedAt).toBeDefined()
+  expect(ownerOf(w)?.sessionId).toBe(SID)
 })
 
 test('wake: an idle waiter is woken with a short prompt to acquire and continue', async ($, on) => {

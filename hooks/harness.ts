@@ -22,6 +22,8 @@ export type World = {
   dirs: Map<string, number>
   /** Every argv the mod ran, in order, as a joined string. */
   ran: string[]
+  /** Messages the mod sent to subagents. */
+  sent: Array<{ to: unknown; text: string }>
   submitted: string[]
   toasts: string[]
   statuses: Array<string | undefined>
@@ -52,8 +54,8 @@ export type World = {
 }
 
 export const DISKS_JSON = JSON.stringify([
-  { number: 0, name: 'Samsung SSD 980', media: 'SSD', bus: 'NVMe', letters: ['C'] },
-  { number: 1, name: 'WDC WD40EZRZ', media: 'HDD', bus: 'SATA', letters: ['D', 'E'] },
+  { number: 0, name: 'Example SSD', media: 'SSD', bus: 'NVMe', letters: ['C'] },
+  { number: 1, name: 'Example HDD', media: 'HDD', bus: 'SATA', letters: ['D', 'E'] },
 ])
 export const READINGS_OK = JSON.stringify({ ramFreeKb: 8_000_000, ramTotalKb: 16_000_000, cpu: 10 })
 
@@ -84,7 +86,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   mock.store(on)
   const root = opts.lockRoot ? norm(opts.lockRoot) : `${norm(home)}/.claude/hardware-lock`
   const w: World = {
-    clock, session, files: new Map(), dirs: new Map(), ran: [], submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
+    clock, session, files: new Map(), dirs: new Map(), ran: [], sent: [], submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
     root, locks: `${root}/locks`, lock: `${root}/locks/cpu`, owner: `${root}/locks/cpu/owner.json`, waiters: `${root}/waiters`,
     cwd: opts.cwd ?? (home.includes('\\') ? 'C:/Projects/app' : '/home/me/app'),
     answers: { disks: DISKS_JSON, readings: READINGS_OK, nvidia: null, lsblk: null, nproc: '8' },
@@ -96,6 +98,8 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   mock.env(on, home.includes('\\') ? { USERPROFILE: home } : { HOME: home })
   on('session.id', async () => { if (w.stall) await clock.sleep(10 * MIN); return { value: SID } as never })
   on('session.start', async () => ({ cwd: '/repo' }) as never)
+  on('agent.report', () => ({ consumed: 'test' }) as never)
+  on('session.send', (_$, e) => { w.sent.push({ to: e.to, text: e.text }); return { isDelivered: true } as never })
   on('session.cwd', () => ({ value: w.cwd }) as never)
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }) as never)
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
@@ -202,7 +206,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
     throw new Error(`unexpected command ${argv.join(' ')}`)
   })
 
-  if (opts.start !== false) await start($)
+  if (opts.start !== false) { await start($); await clock.settle() }
   return w
 }
 
@@ -293,4 +297,11 @@ export const legacyLock = (w: World, sessionId: string, ageMs = 0): void => {
   w.dirs.set(w.root, now)
   w.dirs.set(`${w.root}/lock`, now - ageMs)
   w.files.set(`${w.root}/lock/owner.json`, JSON.stringify({ sessionId, hardware: 'GPU', reason: 'old', acquiredAt: now - ageMs, expectedEndAt: now + 20 * MIN, heartbeatAt: now - ageMs, token: 'old-token' }))
+}
+
+/** A shell command whose resources may be busy: the hook waits for them, which takes mock time. */
+export const bashLater = async ($: Engine, w: World, command: string, tool = 'Bash', extra: Record<string, unknown> = {}): Promise<Answer> => {
+  const done = bash($, command, tool, extra)
+  await w.clock.advance(7_000)
+  return done
 }

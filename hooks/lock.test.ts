@@ -200,6 +200,7 @@ test('lockRoot: a POSIX absolute path is accepted on a POSIX home', { options: {
   const w = await rig($, on, { home: HOME_POSIX, lockRoot: '/srv/hw lock', start: false })
   w.answers.lsblk = LSBLK_JSON
   await start($)
+  await w.clock.settle()
   expect(w.toasts).toEqual([])
   expect((await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
   expect(w.ran).toContain('mkdir /srv/hw lock/locks/cpu')

@@ -10,6 +10,14 @@
 - Advisory load check before a locked job runs: free RAM, CPU load and free VRAM (`nvidia-smi`), cached 10 seconds, with the options `minFreeRamPercent`, `minFreeVramMiB` and `maxCpuPercent`; a loaded machine gets a note, never a refusal. `/hwlock status` shows the readings.
 - `/hwlock release` and `break` take optional resources.
 - A live 0.1.x single lock counts as holding every resource and is never written.
+- A subagent that ends releases its locks and leaves the queue (on `agent.report`); the main loop's `release` and `/hwlock release` free its subagents' locks too.
+- A refused command waits briefly in the hook for the hardware (at most 6 s, only while the hook budget has more than 2.5 s left, otherwise it is refused at once), then is refused with every holder named and its owner queued. Taking a resource whose first live waiter is another owner is refused, so a queue is kept.
+- A waiter whose whole set is free and who is first in line gets the set taken for it as a reservation (2 minutes, pinned, released if unused or on explicit release) before it is told: the main loop by note or prompt, a subagent by a message to its running loop. A reserved owner's next command uses the reservation.
+- A subagent refused what its own main loop holds is told to ask for `shareWithSubagents`.
+- Disks: an unlisted Windows drive letter locks `disk-<LETTER>` (and the detection runs again, at most every 5 minutes); `\\?\` and `\\.\` prefixes are read; mapped network drives and UNC paths share `disk-net`. The first detection runs in the background.
+- Builds lock the disks of their paths and the working directory's. Listing, dry-run and help forms (`make help|clean|-n`, `tar -t`, `unzip -l`, `7z l`, `--help`, `--version`) are not locked. Commands that detach a job (trailing `&`, `start`, `Start-Process`, `nohup`, `setsid`) keep their locks. Build commands take no load readings; readings are cached 60 s.
+- Acquisitions and releases of a session run one at a time; a session end renames its locks in parallel.
+- Upgrade note: reload every session after upgrading; a 0.1.x session does not see the 0.2 locks.
 - Options: new `lockBuilds`, `resourcePatterns`, `minFreeRamPercent`, `minFreeVramMiB`, `maxCpuPercent`; `heavyPatterns` is replaced by `resourcePatterns`.
 
 ## 0.1.1

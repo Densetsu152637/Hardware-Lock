@@ -8,7 +8,7 @@ export const BASE_RESOURCES = ['cpu', 'ram', 'gpu', 'vram', 'device'] as const
 export type Disk = {
   /** The lock id: `disk-1`, `disk-sda`, or `disk` for the fallback. */
   id: string
-  /** What the person reads: `D: E: (HDD, WDC WD40EZRZ)`. */
+  /** What the person reads: `D: E: (HDD, Example HDD)`. */
   label: string
   /** Windows drive letters on this physical disk (upper case, no colon). */
   letters: string[]
@@ -19,10 +19,13 @@ export type Disk = {
 
 // ---- classification ---------------------------------------------------------------------------------------------
 
-export type Rule = { pattern: string; resources: string[]; label: string; kind?: 'build' }
-type Compiled = { re: RegExp; resources: string[]; label: string; kind?: 'build' }
+export type Rule = { pattern: string; resources: string[]; label: string; kind?: 'build'; /** A command of this rule that also matches this (listing, dry run, help) needs nothing. */ unless?: string }
+type Compiled = { re: RegExp; resources: string[]; label: string; kind?: 'build'; unless?: RegExp }
 
-const R = (pattern: string, resources: string[], label: string, kind?: 'build'): Rule => ({ pattern, resources, label, kind })
+const R = (pattern: string, resources: string[], label: string, kind?: 'build', unless?: string): Rule => ({ pattern, resources, label, kind, unless })
+
+/** Forms that only list or print: never a job, whatever the tool. */
+const NOOP = /(?:^|\s)(?:--help|--version)(?:\s|$)/i
 const GPU_JOB = ['gpu', 'vram', 'ram']
 
 /**
@@ -73,7 +76,7 @@ export const BUILTIN_RULES: readonly Rule[] = [
   R(String.raw`${AT}(?:robocopy|xcopy|rsync|fio|diskspd)(?:\.exe)?(?![\w-])`, ['disk'], 'bulk copy or disk benchmark'),
   R(String.raw`\bdd\s+(?:\S+\s+)*(?:if|of)=`, ['disk'], 'dd'),
   R(String.raw`${AT}cp\s+(?:-\S+\s+)*-[A-Za-z]*[rRa]`, ['disk'], 'recursive copy'),
-  R(String.raw`${AT}(?:tar|7z|7za|unzip)(?:\.exe)?\s`, ['disk'], 'archive'),
+  R(String.raw`${AT}(?:tar|7z|7za|unzip)(?:\.exe)?\s`, ['disk'], 'archive', undefined, String.raw`\btar\s+(?:-[A-Za-z]*t[A-Za-z]*|t[A-Za-z]*)(?:\s|$)|\btar\b.*--list|\bunzip\s+(?:-\S+\s+)*-[A-Za-z]*[lvZ]|\b7za?\s+(?:l|t)\b`),
   R(String.raw`${AT}zip\s+(?:-\S+\s+)*-[A-Za-z]*r`, ['disk'], 'archive'),
   R(String.raw`\bCopy-Item\b[^;&|]*-Recurse|\b(?:Compress|Expand)-Archive\b`, ['disk'], 'PowerShell copy or archive'),
   R(String.raw`\bdocker\s+build\b`, ['disk'], 'docker build'),
@@ -85,7 +88,7 @@ export const BUILTIN_RULES: readonly Rule[] = [
   R(String.raw`\bdotnet\s+(?:build|test)\b`, ['cpu', 'disk'], 'dotnet', 'build'),
   R(String.raw`${AT}(?:\S*[\\/])?(?:gradlew?|mvnw?)(?:\.bat|\.cmd)?(?![\w-])`, ['cpu', 'disk'], 'gradle or maven', 'build'),
   R(String.raw`\bmsbuild(?:\.exe)?\b`, ['cpu', 'disk'], 'msbuild', 'build'),
-  R(String.raw`${AT}make(?![\w-])`, ['cpu', 'disk'], 'make', 'build'),
+  R(String.raw`${AT}make(?![\w-])`, ['cpu', 'disk'], 'make', 'build', String.raw`\bmake\s+(?:-\S+\s+)*(?:help|clean|distclean|-n|--dry-run|--just-print|-p|-q)(?:\s|$)|\bmake\s+-[A-Za-z]*[npq]\b`),
   R(String.raw`\bcmake\s+--build\b`, ['cpu', 'disk'], 'cmake --build', 'build'),
   R(String.raw`\bgo\s+test\s+\./\.\.\.`, ['cpu', 'disk'], 'go test ./...', 'build'),
 ]
@@ -115,7 +118,7 @@ export type Rules = { compiled: Compiled[] }
 
 /** User rules first, then the built-in table. */
 export const compileRules = (user: readonly Rule[]): Rules => ({
-  compiled: [...user, ...BUILTIN_RULES].map(r => ({ re: new RegExp(r.pattern, 'i'), resources: r.resources, label: r.label, kind: r.kind })),
+  compiled: [...user, ...BUILTIN_RULES].map(r => ({ re: new RegExp(r.pattern, 'i'), resources: r.resources, label: r.label, kind: r.kind, unless: r.unless ? new RegExp(r.unless, 'i') : undefined })),
 })
 
 export type Classified = {
@@ -123,6 +126,10 @@ export type Classified = {
   resources: string[]
   /** It needs the disk(s) of its paths (or of the session's directory). */
   wantsDisk: boolean
+  /** It is a build: the disk of the session's directory counts too, beside the disks of its paths. */
+  wantsCwdDisk: boolean
+  /** Every rule that matched is a build rule: no load readings are taken for it. */
+  buildOnly: boolean
   labels: string[]
   /** A user rule with no resources matched: the command is never locked. */
   isExempt: boolean
@@ -134,16 +141,31 @@ export const classify = (command: string, rules: Rules, options: { builds: boole
   const found = new Set<string>()
   const labels: string[] = []
   let wantsDisk = false
+  let wantsCwdDisk = false
   let isExempt = false
+  let others = 0
   for (const r of rules.compiled) {
     if (r.kind === 'build' && !options.builds) continue
-    if (!r.re.test(text)) continue
+    // Each command the rule matches, up to the next separator: a listing or dry-run form of it needs nothing.
+    let real = false
+    for (const m of text.matchAll(new RegExp(r.re.source, 'gi'))) {
+      const segment = text.slice(m.index).split(/[;&|]/)[0] ?? ''
+      if (!NOOP.test(segment) && !(r.unless && r.unless.test(segment))) { real = true; break }
+    }
+    if (!real) continue
     if (r.resources.length === 0) isExempt = true
     for (const x of r.resources) { if (x === 'disk') wantsDisk = true; else found.add(x) }
+    if (r.kind === 'build') wantsCwdDisk = true; else others++
     if (!labels.includes(r.label)) labels.push(r.label)
   }
-  if (isExempt) return { resources: [], wantsDisk: false, labels: [], isExempt: true }
-  return { resources: sortIds([...found]), wantsDisk, labels, isExempt: false }
+  if (isExempt) return { resources: [], wantsDisk: false, wantsCwdDisk: false, buildOnly: false, labels: [], isExempt: true }
+  return { resources: sortIds([...found]), wantsDisk: wantsDisk || wantsCwdDisk, wantsCwdDisk, buildOnly: labels.length > 0 && others === 0, labels, isExempt: false }
+}
+
+/** Whether a command leaves a job running after it returns: a trailing &, start, Start-Process, nohup, setsid. */
+export const isDetached = (command: string): boolean => {
+  const text = stripProse(command).trimEnd()
+  return /[^&]&$/.test(text) || /(?:^|[\s;&|(])(?:start|Start-Process|nohup|setsid)(?=\s|$)/i.test(text)
 }
 
 /** The canonical order of locks: all-or-nothing takes them in this order, so two sessions cannot wait on each other. */
@@ -151,26 +173,34 @@ export const sortIds = (ids: readonly string[]): string[] => [...new Set(ids)].s
 
 // ---- paths and disks --------------------------------------------------------------------------------------------
 
+/** A Windows path without its \\?\ or \\.\ prefix; \\?\UNC\server\share becomes a UNC path. */
+const plainPath = (p: string): string => p.replace(/^\\\\[?.]\\UNC\\/i, '\\\\').replace(/^\\\\[?.]\\/, '')
+
 /** Absolute paths named in a command (raw text: a path in quotes counts). */
 export const extractPaths = (command: string, isWindows: boolean): string[] => {
   const out = new Set<string>()
-  for (const m of command.matchAll(/(?:^|[\s"'=(])([A-Za-z]:[\\/][^\s"'|;&<>]*)/g)) out.add(m[1] as string)
+  for (const m of command.matchAll(/(?:^|[\s"'=(])((?:\\\\[?.]\\)?[A-Za-z]:[\\/][^\s"'|;&<>]*)/g)) out.add(m[1] as string)
   if (isWindows) {
     for (const m of command.matchAll(/(?:^|[\s"'=(])(\/[A-Za-z]\/[^\s"'|;&<>]*)/g)) out.add(m[1] as string)
+    for (const m of command.matchAll(/(?:^|[\s"'=(])(\\\\[^\s"'|;&<>?.\\][^\s"'|;&<>]*)/g)) out.add(m[1] as string)
+    for (const m of command.matchAll(/(?:^|[\s"'=(])(\\\\[?.]\\UNC\\[^\s"'|;&<>]*)/gi)) out.add(m[1] as string)
   } else {
     for (const m of command.matchAll(/(?:^|[\s"'=(])((?:\/[^\s"'|;&<>/]+)+)/g)) out.add(m[1] as string)
   }
   return [...out]
 }
 
-/** The lock id of the physical disk a path lives on, or undefined. */
+/** The lock id of the physical disk a path lives on: a drive letter no disk lists locks `disk-<LETTER>`, a network path or drive `disk-net`. */
 export const diskOfPath = (path: string, disks: readonly Disk[], isWindows: boolean): string | undefined => {
   const only = disks.length === 1 ? disks[0] : undefined
   if (only?.id === 'disk') return 'disk'
   if (isWindows) {
-    const m = /^([A-Za-z]):[\\/]?/.exec(path) ?? /^\/([A-Za-z])(?:\/|$)/.exec(path)
+    const p = plainPath(path)
+    if (/^(?:\\\\|\/\/)[^\\/]/.test(p)) return NET_DISK_ID
+    const m = /^([A-Za-z]):[\\/]?/.exec(p) ?? /^\/([A-Za-z])(?:\/|$)/.exec(p)
     const letter = m?.[1]?.toUpperCase()
-    return letter ? disks.find(d => d.letters.includes(letter))?.id : undefined
+    if (!letter) return undefined
+    return disks.find(d => d.letters.includes(letter))?.id ?? `disk-${letter}`
   }
   const p = path.replace(/\/+$/, '') || '/'
   let best: { id: string; len: number } | undefined
@@ -184,14 +214,16 @@ export const diskOfPath = (path: string, disks: readonly Disk[], isWindows: bool
   return best?.id
 }
 
-/** The disks a command touches: those of the absolute paths in it, else the one of the session's directory. */
-export const resolveDisks = (command: string, cwd: string, disks: readonly Disk[], isWindows: boolean): string[] => {
+export const NET_DISK_ID = 'disk-net'
+
+/** The disks a command touches: those of the absolute paths in it, else the one of the session's directory; `withCwd` adds that one in any case (builds). */
+export const resolveDisks = (command: string, cwd: string, disks: readonly Disk[], isWindows: boolean, withCwd = false): string[] => {
   const ids = new Set<string>()
   for (const p of extractPaths(command, isWindows)) {
     const id = diskOfPath(p, disks, isWindows)
     if (id) ids.add(id)
   }
-  if (ids.size === 0 && cwd) {
+  if ((ids.size === 0 || withCwd) && cwd) {
     const id = diskOfPath(cwd, disks, isWindows)
     if (id) ids.add(id)
   }
@@ -200,10 +232,12 @@ export const resolveDisks = (command: string, cwd: string, disks: readonly Disk[
 
 // ---- disk detection output --------------------------------------------------------------------------------------
 
-/** Windows: one JSON object per physical disk with its drive letters (see DETECT_WINDOWS). */
+/** Windows: the physical disks with their drive letters, and the letters of mapped network drives (see parseWindowsDisks). */
 export const DETECT_WINDOWS =
   '$d = @(Get-PhysicalDisk | ForEach-Object { $p = $_; [pscustomobject]@{ number = [int]$p.DeviceId; name = [string]$p.FriendlyName; media = [string]$p.MediaType; bus = [string]$p.BusType; ' +
-  'letters = @(Get-Partition -DiskNumber $p.DeviceId -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | ForEach-Object { [string]$_.DriveLetter }) } }); ConvertTo-Json -InputObject $d -Compress -Depth 4'
+  'letters = @(Get-Partition -DiskNumber $p.DeviceId -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | ForEach-Object { [string]$_.DriveLetter }) } }); ' +
+  '$n = @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.DisplayRoot } | ForEach-Object { [string]$_.Name }); ' +
+  'ConvertTo-Json -InputObject ([pscustomobject]@{ disks = $d; network = $n }) -Compress -Depth 5'
 
 export const mediaName = (v: unknown): string => {
   const s = String(v ?? '').trim()
@@ -220,6 +254,12 @@ const lettersOf = (v: unknown): string[] =>
 export const parseWindowsDisks = (stdout: string): Disk[] | null => {
   let data: unknown
   try { data = JSON.parse(stdout.trim()) } catch { return null }
+  let network: string[] = []
+  const wrapped = data as { disks?: unknown; network?: unknown } | null
+  if (wrapped && !Array.isArray(wrapped) && typeof wrapped === 'object' && 'disks' in wrapped) {
+    network = lettersOf(wrapped.network)
+    data = wrapped.disks
+  }
   const list = Array.isArray(data) ? data : data && typeof data === 'object' ? [data] : null
   if (!list) return null
   const disks: Disk[] = []
@@ -234,7 +274,10 @@ export const parseWindowsDisks = (stdout: string): Disk[] | null => {
       label: `${letters.map(l => `${l}:`).join(' ')} (${media}${typeof o.name === 'string' && o.name ? `, ${o.name.trim()}` : ''})`,
     })
   }
-  return disks.length > 0 ? disks.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true })) : null
+  if (disks.length === 0) return null
+  disks.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }))
+  if (network.length > 0) disks.push({ id: NET_DISK_ID, letters: network, mounts: [], media: 'network', label: `${network.map(l => `${l}:`).join(' ')} (network drives, one shared lock)` })
+  return disks
 }
 
 /** POSIX: `lsblk -J -o NAME,TYPE,ROTA,MOUNTPOINTS`. */

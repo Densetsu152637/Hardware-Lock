@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 
-import { MIN, NOW, SID, bash, freeLock, heldDirs, holdAs, lock, ownerOf, rig, shell, waiterFile } from './harness'
+import { MIN, NOW, SID, bash, bashLater, freeLock, heldDirs, holdAs, lock, ownerOf, rig, shell, waiterFile } from './harness'
 import type { World } from './harness'
 
 // The hook around Bash and PowerShell: it takes what a command needs, runs it, and gives it back.
@@ -66,17 +66,18 @@ test('foreground: the lock is released even when the command fails to run', asyn
   expect(heldDirs(world)).toEqual([])
 })
 
-test('foreground: a refused command takes nothing and queues nothing', async ($, on) => {
+test('foreground: a refused command takes nothing and queues the owner', async ($, on) => {
   const { w, seen } = await setup($, on)
   holdAs(w, 'other', 1_000, { reason: 'training run' }, 'gpu')
-  const denied = await bash($, 'torchrun --nproc_per_node=2 main.py')
+  const denied = await bashLater($, w, 'torchrun --nproc_per_node=2 main.py')
   expect(denied.deny).toContain('gpu is held')
   expect(denied.deny).toContain('session other')
   expect(denied.deny).toContain('training run')
   expect(denied.deny).toContain('hardware_lock')
   expect(seen.commands).toEqual([])
   expect(heldDirs(w)).toEqual(['gpu'])
-  expect(waiterFile(w, SID)).toBeUndefined()
+  // The refused owner is queued, so the resource is kept for it when it frees.
+  expect(waiterFile(w, SID)).toMatchObject({ resources: ['gpu', 'ram', 'vram'] })
 })
 
 test('foreground: jobs that need different hardware run side by side', async ($, on) => {
@@ -85,14 +86,14 @@ test('foreground: jobs that need different hardware run side by side', async ($,
   expect((await bash($, 'cargo bench')).deny).toBeUndefined()
   holdAs(w, 'third', 1_000, {}, 'device')
   expect((await bash($, 'stress-ng --cpu 2')).deny).toBeUndefined()
-  expect((await bash($, 'esptool.py --port COM3 flash_id')).deny).toContain('device is held')
+  expect((await bashLater($, w, 'esptool.py --port COM3 flash_id')).deny).toContain('device is held')
   expect(seen.during).toEqual([['cpu', 'gpu'], ['cpu', 'device', 'gpu', 'ram']])
 })
 
 test('foreground: a command needing a set takes all of it or none of it', async ($, on) => {
   const { w } = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'vram')
-  const denied = await bash($, 'python train.py')
+  const denied = await bashLater($, w, 'python train.py')
   expect(denied.deny).toContain('vram is held')
   expect(heldDirs(w)).toEqual(['vram'])
 })
@@ -144,7 +145,7 @@ test('disks: two jobs on one disk wait for each other; jobs on different disks d
   const { w, seen } = await setup($, on)
   w.cwd = 'D:/work'
   holdAs(w, 'other', 1_000, {}, 'disk-1')
-  const denied = await bash($, 'rsync -a D:/a D:/b')
+  const denied = await bashLater($, w, 'rsync -a D:/a D:/b')
   expect(denied.deny).toContain('disk-1 is held')
   expect((await bash($, 'rsync -a C:/a C:/b')).deny).toBeUndefined()
   expect(seen.during).toEqual([['disk-0', 'disk-1']])
@@ -154,7 +155,7 @@ test('disks: a build that needs a busy disk is refused whole, and the cpu is not
   const { w } = await setup($, on)
   w.cwd = 'D:/work'
   holdAs(w, 'other', 1_000, {}, 'disk-1')
-  const denied = await bash($, 'cargo test')
+  const denied = await bashLater($, w, 'cargo test')
   expect(denied.deny).toContain('disk-1 is held')
   expect(heldDirs(w)).toEqual(['disk-1'])
 })
@@ -165,6 +166,7 @@ test('disks: with a failed detection every disk job shares the one disk lock', a
   world = await rig($, on, { start: false })
   world.answers.disks = null
   await $.session.start({ source: 'startup', cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await world.clock.settle()
   await bash($, 'rsync -a D:/a C:/b')
   expect(seen.during).toEqual([['disk']])
 })
@@ -193,7 +195,7 @@ test('background: the locks are kept after the command starts, with a note to re
   await w.clock.advance(5 * MIN)
   expect(ownerOf(w, 'cpu')?.heartbeatAt).toBeGreaterThan(NOW + 4 * MIN)
   // Another owner is refused meanwhile; releasing frees it.
-  expect((await bash($, 'hyperfine x', 'Bash', { agentId: 'a1' })).deny).toContain('cpu is held')
+  expect((await bashLater($, w, 'hyperfine x', 'Bash', { agentId: 'a1' })).deny).toContain('cpu is held')
   expect((await lock($, { action: 'release' })).released).toEqual(['cpu'])
   expect(heldDirs(w)).toEqual([])
 })
@@ -236,7 +238,7 @@ test('user rules: extra rules add resources, and an empty list exempts a command
   expect(seen.during).toEqual([['disk-0', 'gpu']])
   holdAs(w, 'other', 1_000, {}, 'cpu')
   expect((await bash($, 'cargo bench --quick')).deny).toBeUndefined()
-  expect((await bash($, 'cargo bench')).deny).toContain('cpu is held')
+  expect((await bashLater($, w, 'cargo bench')).deny).toContain('cpu is held')
 })
 
 test('user rules: an invalid rule list is reported at start and the built-in table still applies', { options: { resourcePatterns: 'nonsense' } }, async ($, on) => {
@@ -265,7 +267,7 @@ test('load check: a healthy machine adds no note, and only the resources a job n
   expect(done.context).toBeUndefined()
   expect(w.ran.filter(c => c.includes('nvidia-smi'))).toEqual([])
   w.answers.readings = JSON.stringify({ ramFreeKb: 100, ramTotalKb: 16_000_000, cpu: 5 })
-  w.clock.advance(11_000)
+  await w.clock.advance(61_000)
   // A device job needs neither cpu nor ram: the low RAM is not its business.
   expect((await bash($, 'esptool.py flash_id')).context).toBeUndefined()
 })
@@ -277,17 +279,17 @@ test('load check: GPU memory is read with nvidia-smi when present, and a job nee
   expect(JSON.stringify(done.context)).toContain('GPU memory has 512 MiB free (below 1024 MiB)')
   freeLock(w, 'gpu')
   w.answers.nvidia = null
-  await w.clock.advance(11_000)
+  await w.clock.advance(61_000)
   expect((await bash($, 'python train.py')).context).toBeUndefined()
 })
 
-test('load check: readings are cached for ten seconds', async ($, on) => {
+test('load check: readings are cached for a minute', async ($, on) => {
   const { w } = await setup($, on)
   const reads = () => w.ran.filter(c => c.includes('Win32_OperatingSystem')).length
   await bash($, 'cargo bench')
   await bash($, 'cargo bench')
   expect(reads()).toBe(1)
-  await w.clock.advance(11_000)
+  await w.clock.advance(61_000)
   await bash($, 'cargo bench')
   expect(reads()).toBe(2)
 })
@@ -308,6 +310,6 @@ test('load check: the acquire answer carries the warnings, and a failing reading
   expect(got.loadWarnings).toBeUndefined()
   await lock($, { action: 'release' })
   w.answers.readings = JSON.stringify({ ramFreeKb: 100, ramTotalKb: 16_000_000, cpu: 5 })
-  await w.clock.advance(11_000)
+  await w.clock.advance(61_000)
   expect((await lock($, { action: 'acquire', resources: ['ram'], reason: 'x' })).loadWarnings).toEqual(['RAM is 0% free (below 10%)'])
 })

@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { DISKS_JSON, LSBLK_JSON, MIN, NOW, SID, TOOL, addWaiter, bash, freeLock, heldDirs, holdAs, legacyLock, lock, ownerOf, rig, rowOf, runCommand, shell, start, waiterFile } from './harness'
+import { DISKS_JSON, LSBLK_JSON, bashLater, MIN, NOW, SID, TOOL, addWaiter, bash, freeLock, heldDirs, holdAs, legacyLock, lock, ownerOf, rig, rowOf, runCommand, shell, start, waiterFile } from './harness'
 
 // Several resources: concurrent owners, all-or-nothing sets, queues of sets, owners per agent, detected disks, 0.1.x compat.
 
@@ -190,7 +190,7 @@ test('agents: a main-loop lock taken with shareWithSubagents covers its subagent
   expect(w.ran.filter(c => c.includes('mkdir'))).toEqual([])
   expect(ownerOf(w, 'cpu')?.agentId).toBe('')
   // ram was not shared: the subagent is refused, and the holder named.
-  const denied = await bash($, 'stress-ng --cpu 2', 'Bash', { agentId: 'a1' })
+  const denied = await bashLater($, w, 'stress-ng --cpu 2', 'Bash', { agentId: 'a1' })
   expect(denied.deny).toContain('ram is held')
   // The subagent cannot release the main loop's lock.
   expect((await lock($, { action: 'release', resources: ['cpu'], agentId: 'a1' })).problems[0]).toContain('not held by this owner')
@@ -200,7 +200,7 @@ test('agents: a subagent is refused what the main loop holds unshared', async ($
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'x' })
-  const denied = await bash($, 'cargo bench', 'Bash', { agentId: 'a1' })
+  const denied = await bashLater($, w, 'cargo bench', 'Bash', { agentId: 'a1' })
   expect(denied.deny).toContain(`session ${SID}`)
   expect(ownerOf(w, 'cpu')?.agentId).toBe('')
 })
@@ -213,11 +213,12 @@ test('disks: detected at start (once, then cached) and offered as one lock each;
   const detects = () => w.ran.filter(c => c.includes('Get-PhysicalDisk')).length
   expect(detects()).toBe(1)
   await start($)
+  await w.clock.settle()
   expect(detects()).toBe(1)
   const st = await lock($, { action: 'status' })
-  expect(st.disks.map((d: { id: string }) => d.id)).toEqual(['disk-0', 'disk-1'])
-  expect(st.disks[1].label).toBe('D: E: (HDD, WDC WD40EZRZ)')
-  expect(rowOf(st, 'disk-1')?.label).toBe('D: E: (HDD, WDC WD40EZRZ)')
+  expect(st.disks.map((d: { id: string }) => d.id)).toEqual(['disk-0', 'disk-1', 'disk-net'])
+  expect(st.disks[1].label).toBe('D: E: (HDD, Example HDD)')
+  expect(rowOf(st, 'disk-1')?.label).toBe('D: E: (HDD, Example HDD)')
   for (const alias of ['disk:D:', 'disk:E']) {
     const got = await lock($, { action: 'acquire', resources: [alias], reason: 'x' })
     expect(got.resources, alias).toEqual(['disk-1'])
@@ -234,6 +235,7 @@ test('disks: a failed detection leaves one lock for all disks and says so', asyn
   const w = await rig($, on, { start: false })
   w.answers.disks = null
   await start($)
+  await w.clock.settle()
   expect(w.toasts.some(t => t.includes('could not detect the disks'))).toBe(true)
   const st = await lock($, { action: 'status' })
   expect(st.disksDetected).toBe(false)
@@ -246,6 +248,7 @@ test('disks: POSIX detection reads lsblk, and a disk resolves from the mount poi
   const w = await rig($, on, { home: '/home/me', start: false })
   w.answers.lsblk = LSBLK_JSON
   await start($)
+  await w.clock.settle()
   const st = await lock($, { action: 'status' })
   expect(st.disks.map((d: { id: string }) => d.id)).toEqual(['disk-sda', 'disk-sdb'])
   expect((await lock($, { action: 'acquire', resources: ['disk:/mnt/data'], reason: 'x' })).resources).toEqual(['disk-sdb'])
@@ -262,7 +265,7 @@ test('compat: a live 0.1.x lock stands for every resource and is never written',
   const got = await lock($, { action: 'acquire', resources: ['cpu', 'gpu'], reason: 'x' })
   expect(got.acquired).toBe(false)
   expect(got.holders.map((h: { resource: string; sessionId: string }) => `${h.resource}:${h.sessionId}`)).toEqual(['cpu:old', 'gpu:old'])
-  expect((await bash($, 'cargo bench')).deny).toContain('session old')
+  expect((await bashLater($, w, 'cargo bench')).deny).toContain('session old')
   expect(heldDirs(w)).toEqual([])
   expect(w.files.get(`${w.root}/lock/owner.json`)).toBe(before)
   const st = await lock($, { action: 'status' })
@@ -291,7 +294,7 @@ test('status: every resource has a row with its holder and waiters, and the tool
   holdAs(w, 'other', 5_000, {}, 'vram')
   addWaiter(w, 'zzz', 1, NOW, ['vram', 'ram'])
   const st = await lock($, { action: 'status' }, TOOL)
-  expect(st.resources.map((r: { resource: string }) => r.resource)).toEqual(['cpu', 'ram', 'gpu', 'vram', 'device', 'disk-0', 'disk-1'])
+  expect(st.resources.map((r: { resource: string }) => r.resource)).toEqual(['cpu', 'ram', 'gpu', 'vram', 'device', 'disk-0', 'disk-1', 'disk-net'])
   expect(rowOf(st, 'vram')).toMatchObject({ held: true, heldByYou: false })
   expect(rowOf(st, 'vram')?.waiters[0]).toMatchObject({ sessionId: 'zzz', resources: ['vram', 'ram'] })
   expect(rowOf(st, 'ram')?.waiters).toHaveLength(1)

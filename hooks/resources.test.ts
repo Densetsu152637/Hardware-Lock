@@ -249,8 +249,8 @@ test('classify: invalid user rules are listed and skipped', () => {
 // ---- disks --------------------------------------------------------------------------------------------------------
 
 const WIN_DISKS: Disk[] = [
-  { id: 'disk-0', label: 'C: (SSD, Samsung)', letters: ['C'], mounts: [], media: 'SSD' },
-  { id: 'disk-1', label: 'D: E: (HDD, WDC)', letters: ['D', 'E'], mounts: [], media: 'HDD' },
+  { id: 'disk-0', label: 'C: (SSD, Example SSD)', letters: ['C'], mounts: [], media: 'SSD' },
+  { id: 'disk-1', label: 'D: E: (HDD, Example HDD)', letters: ['D', 'E'], mounts: [], media: 'HDD' },
 ]
 const NIX_DISKS: Disk[] = [
   { id: 'disk-sda', label: '/ /home (SSD, sda)', letters: [], mounts: ['/', '/home'], media: 'SSD' },
@@ -259,14 +259,14 @@ const NIX_DISKS: Disk[] = [
 
 test('disks: Windows PowerShell JSON puts two drive letters of one physical disk under one lock, with media', () => {
   const json = JSON.stringify([
-    { number: 0, name: 'Samsung SSD 980', media: 'SSD', bus: 'NVMe', letters: ['C'] },
-    { number: 1, name: 'WDC WD40EZRZ', media: 'HDD', bus: 'SATA', letters: ['D', 'E'] },
+    { number: 0, name: 'Example SSD', media: 'SSD', bus: 'NVMe', letters: ['C'] },
+    { number: 1, name: 'Example HDD', media: 'HDD', bus: 'SATA', letters: ['D', 'E'] },
     { number: 2, name: 'Empty', media: 'HDD', bus: 'USB', letters: [] },
   ])
   const disks = parseWindowsDisks(json) as Disk[]
   expect(disks.map(d => d.id)).toEqual(['disk-0', 'disk-1'])
-  expect(disks[1]).toMatchObject({ letters: ['D', 'E'], media: 'HDD', label: 'D: E: (HDD, WDC WD40EZRZ)' })
-  expect(disks[0]).toMatchObject({ media: 'SSD', label: 'C: (SSD, Samsung SSD 980)' })
+  expect(disks[1]).toMatchObject({ letters: ['D', 'E'], media: 'HDD', label: 'D: E: (HDD, Example HDD)' })
+  expect(disks[0]).toMatchObject({ media: 'SSD', label: 'C: (SSD, Example SSD)' })
 })
 
 test('disks: a single disk comes as a bare object, letters as a string, media as a number', () => {
@@ -312,7 +312,7 @@ test('disks: a path resolves to the disk of its drive letter, or of its longest 
   expect(diskOfPath('e:/y', WIN_DISKS, true)).toBe('disk-1')
   expect(diskOfPath('C:/Users/me', WIN_DISKS, true)).toBe('disk-0')
   expect(diskOfPath('/d/data', WIN_DISKS, true)).toBe('disk-1')
-  expect(diskOfPath('Z:/none', WIN_DISKS, true)).toBeUndefined()
+  expect(diskOfPath('Z:/none', WIN_DISKS, true)).toBe('disk-Z')
   expect(diskOfPath('/mnt/data/set/a', NIX_DISKS, false)).toBe('disk-sdb')
   expect(diskOfPath('/mnt/database', NIX_DISKS, false)).toBe('disk-sda')
   expect(diskOfPath('/home/me/x', NIX_DISKS, false)).toBe('disk-sda')
@@ -325,7 +325,7 @@ test('disks: the disks of a command come from the absolute paths in it, else fro
   expect(resolveDisks('xcopy /s src dst', 'D:/work', WIN_DISKS, true)).toEqual(['disk-1'])
   expect(resolveDisks('cp -r a b', '/mnt/data/work', NIX_DISKS, false)).toEqual(['disk-sdb'])
   expect(resolveDisks('rsync -a /mnt/data/a /home/me/b', '/', NIX_DISKS, false)).toEqual(['disk-sda', 'disk-sdb'])
-  expect(resolveDisks('cp -r a b', 'Z:/nowhere', WIN_DISKS, true)).toEqual([])
+  expect(resolveDisks('cp -r a b', 'Z:/nowhere', WIN_DISKS, true)).toEqual(['disk-Z'])
 })
 
 test('resources: ids and aliases resolve to lock ids, in canonical order, and unknown names are reported', () => {

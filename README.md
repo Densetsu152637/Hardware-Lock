@@ -3,8 +3,8 @@
 A Claude Code mod that keeps concurrent sessions from fighting over the machine. It gives each kind of hardware its own lease (cpu, ram, gpu, vram, attached devices, and each physical disk), so several jobs hammering one HDD do not throttle it, while jobs that need different hardware run in parallel. Sessions never message each other to take turns.
 
 - **One lock per resource.** `cpu`, `ram`, `gpu`, `vram`, `device`, and one `disk-<id>` per physical disk (drive letters on one disk share its lock). A job takes only what it needs.
-- **Locked automatically.** A hook around Bash and PowerShell classifies each command: benchmarks, GPU and training jobs, stress and load tests, emulators, flashing, disk-heavy copies and archives, builds and full test suites. A foreground command takes the locks it needs, runs, and gives them back; a background command keeps them until released. A command whose resources another owner holds is refused, naming the holders. Quick commands get nothing.
-- **All or nothing.** A set of resources is taken whole or not at all, in a fixed order, and what was taken is given back when one is busy, so there is no deadlock. A session queues for a set and its own mod polls (a file read every 15 s, no model tokens); when all of it is free, a running turn gets a short note and an idle session a short prompt. Only sessions that queued are ever woken.
+- **Locked automatically.** A hook around Bash and PowerShell classifies each command: benchmarks, GPU and training jobs, stress and load tests, emulators, flashing, disk-heavy copies and archives, builds and full test suites. A foreground command takes the locks it needs, runs, and gives them back; a background command keeps them until released. A command whose resources another owner holds waits a few seconds in the hook (never past its 10 s budget: past it the command would run unlocked, so on doubt it is refused) and is then refused, naming the holders, and its owner is queued. Quick commands get nothing.
+- **All or nothing.** A set of resources is taken whole or not at all, in a fixed order, and what was taken is given back when one is busy, so there is no deadlock. An owner queues for a set and its own mod polls (a file read every 15 s, no model tokens); when all of it is free and the owner is first in line, the mod takes the set for it as a reservation (2 minutes, released if unused) and tells it: a running turn gets a short note, an idle session a short prompt, a subagent a message to its running loop. Only owners that queued are ever woken, and nobody else can take what is reserved.
 - **Crash-safe.** The holder refreshes a heartbeat every 30 seconds; a lock with none for 2 minutes is stale and is taken over. Locks are released when the session ends.
 - **Advisory load check.** Before a locked job runs, free RAM, CPU load and free VRAM are read (about a second, cached 10 s); a loaded machine gets a note, never a refusal.
 
@@ -22,9 +22,9 @@ A Claude Code mod that keeps concurrent sessions from fighting over the machine.
 | `ram` | Memory-hungry jobs |
 | `gpu`, `vram` | The GPU and its memory |
 | `device` | Attached boards, phones, emulator USB |
-| `disk-<id>` | One physical disk: `disk-1` on Windows (the disk number), `disk-sda` on Linux; the label lists its drive letters or mounts and media, such as `D: E: (HDD, WDC WD40EZRZ)` |
+| `disk-<id>` | One physical disk: `disk-1` on Windows (the disk number), `disk-sda` on Linux; the label lists its drive letters or mounts and media, such as `D: E: (HDD, Example HDD)` |
 
-Disks are detected at session start (Windows: PowerShell `Get-PhysicalDisk` with `Get-Partition`; Linux: `lsblk -J`), cached 12 hours, and looked at again by `/hwlock status`. If detection fails, one `disk` lock stands for all disks, with a toast.
+Disks are detected in the background at session start (Windows: PowerShell `Get-PhysicalDisk` with `Get-Partition`, and the mapped network drives from `Get-PSDrive`; Linux: `lsblk -J`), cached 12 hours, and looked at again by `/hwlock status`. Until detection is done, and for a drive letter it did not list, a Windows drive letter locks as its own disk (`disk-F`), and the detection is run again (not more than every 5 minutes). Mapped network drives and UNC paths share one lock, `disk-net`. If detection fails, one `disk` lock stands for all disks, with a toast.
 
 | Command | Locks |
 | - | - |
@@ -37,7 +37,7 @@ Disks are detected at session start (Windows: PowerShell `Get-PhysicalDisk` with
 | `robocopy`, `xcopy`, `rsync`, `cp -r`, `dd`, `tar`, `7z`, `zip -r`, `unzip`, `fio`, `diskspd`, `docker build`, `git clone`, `Copy-Item -Recurse`, `Compress-Archive` | the disk(s) of the paths |
 | With `lockBuilds` on: `cargo build/test`, `npm run build`, `npm test`, `pytest` (not `-k`, a file or a test id), `dotnet build/test`, `gradle`, `mvn`, `msbuild`, `make`, `cmake --build`, `go test ./...` | `cpu` and the disk of the paths or of the working directory |
 
-The disk is that of the absolute paths in the command (every one, so a copy between two disks takes both), else that of the session's working directory. A command that matches several rows needs the union. Quoted prose, here-document bodies that are only written or printed, and the like are ignored; text that is executed (`bash -c "..."`, `| bash`, `eval`) is read. Add or exempt rules with `resourcePatterns`.
+The disk is that of the absolute paths in the command (every one, so a copy between two disks takes both; `\\?\` and `\\.\` prefixes are read), else that of the session's working directory; a build takes the disks of its paths and the working directory's. A command that matches several rows needs the union. Listing, dry-run and help forms (`make help`, `make clean`, `make -n`, `tar -t`, `unzip -l`, `7z l`, `--help`, `--version`) need nothing. A command that leaves a job running (a trailing `&`, `start`, `Start-Process`, `nohup`, `setsid`) keeps its locks like a background command. Quoted prose, here-document bodies that are only written or printed, and the like are ignored; text that is executed (`bash -c "..."`, `| bash`, `eval`) is read. Add or exempt rules with `resourcePatterns`.
 
 ## Options
 
@@ -94,8 +94,14 @@ A 0.1.x lock (`~/.claude/hardware-lock/lock`) that is live (fresh heartbeat) cou
 - **No time limit on a live holder.** A holder that keeps heartbeating keeps its locks past their expected end; `/hwlock break` is the way out.
 - **The waiter wake needs a live session.** A waiting session that has exited is never woken; its entry ages out after 2 minutes.
 - **A queued set can wait behind a partial hold.** Waiters never hold part of their set while they wait, so a set that overlaps another waiter's can be delayed until that waiter has run.
+- **The hook's wait is short.** A hook that overran its 10 second budget would let the command run unlocked, so the hook waits at most 6 seconds (and only while its budget has more than 2.5 seconds left), then refuses and queues. A command refused while others hold the hardware is retried by the model, or by the person, later; the reservation keeps the hardware for the queued owner meanwhile.
+- **Wake delivery.** The main loop is woken with a note (turn running) or a prompt (idle). A subagent is sent a message to its running loop (`$.session.send` to its agent id); if that is not delivered the reservation alone suffices, because the refusal told it to retry the command later and the retry uses the reservation. A subagent that has ended releases its locks and leaves the queue (on its report); the main loop's `release` and `/hwlock release` free its subagents' locks too.
 - **Races that remain.** A heartbeat checks the record just before renaming its update in, but the check and the rename are two steps: if another session takes the lock over in between, the old holder's record can replace the new one's, and the new holder finds out at its next heartbeat that it lost the lock. A tombstone put back after a takeover race can find a new lock already created; the displaced holder then learns at its next heartbeat that it lost the lock. A holder frozen for over 2 minutes (a stopped process, not a sleeping machine) can lose a lock to a takeover. In every one of these cases a displaced holder is only told it lost the lock; a job it had already started is not stopped, so the two jobs overlap for as long as that job lasts, not just until the next heartbeat.
 - **Clock jumps.** Staleness uses the wall clock; a session notices its own sleeps, not another process's clock being changed by hand.
+
+## Upgrading
+
+Reload every session after upgrading. A session still running 0.1.x does not see the 0.2 resource locks, and a 0.2 session sees a live 0.1.x lock only as the old single lock that holds every resource. The `heavyPatterns` option of 0.1.x is gone: `resourcePatterns` replaces it.
 
 ## Development
 
