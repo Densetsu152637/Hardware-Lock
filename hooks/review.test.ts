@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { FREED_PROMPT } from './logic'
-import { MIN, NOW, SID, freeLock, holdAs, lock, notes, ownerOf, rig, runCommand, shell, waiterFile } from './harness'
+import { MIN, NOW, SID, bash, freeLock, holdAs, lock, notes, ownerOf, rig, runCommand, shell, waiterFile } from './harness'
 
 const tombs = (w: { dirs: Map<string, number> }) => [...w.dirs.keys()].filter(d => /\/stale-/.test(d))
 const tmps = (w: { files: Map<string, string> }) => [...w.files.keys()].filter(f => f.endsWith('.tmp'))
@@ -165,22 +165,89 @@ test('F4 takeover: a rename that keeps failing queues the session instead of rep
 
 // ---- F5: sleep and hibernate ---------------------------------------------------------------------------------------
 
-test('F5 sleep: after a long gap in this session\'s ticks no lock is judged stale until STALE_MS has passed again', async ($, on) => {
+test('F5 sleep: with the ticker running, a gap in this session\'s timers means no lock is judged stale for STALE_MS after resuming', async ($, on) => {
   shell(on)
   const w = await rig($, on)
-  holdAs(w, 'maybe-alive', 3 * MIN)
-  // The machine slept: this session\'s own ticker did not run for 10 minutes.
-  await $.session.end({ sessionId: SID, reason: 'other' } as never)
+  holdAs(w, 'holder', 1_000)
+  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(false)
+  // The machine sleeps for 10 minutes: every timer of the mod is stalled, the holder's heartbeat included.
+  w.stall = true
   await w.clock.advance(10 * MIN)
-  holdAs(w, 'maybe-alive', 13 * MIN)
-  const got = await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
-  expect(got.acquired).toBe(false)
-  expect(got.holder.sessionId).toBe('maybe-alive')
+  w.stall = false
+  // It wakes: the first timers fire late. The heartbeat on disk looks 10 minutes old, but nothing is judged stale yet.
   await w.clock.advance(MIN)
   expect(w.submitted).toEqual([])
+  expect(ownerOf(w)?.sessionId).toBe('holder')
+  // STALE_MS after the resume, with the holder still silent, the wait is over.
   await w.clock.advance(90_000)
   expect(w.submitted.length).toBe(1)
+})
+
+test('R3 clear: a /clear does not stop the ticker, so staleness is still judged afterwards', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  await $.session.end({ sessionId: SID, reason: 'clear' } as never)
+  await w.clock.advance(10 * MIN)
+  holdAs(w, 'dead', 3 * MIN)
   expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
+})
+
+test('R1 token: a record of this session left by a write that outlived the release is not this session\'s hold', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const old = w.files.get(w.owner) as string
+  await lock($, { action: 'release' })
+  // The old holder's late write puts its record back.
+  w.dirs.set(w.lock, w.clock.now())
+  w.files.set(w.owner, old)
+  const st = await lock($, { action: 'status' })
+  expect(st.held).toBe(true)
+  expect(st.heldByThisSession).toBe(false)
+  expect((await lock($, { action: 'release' })).released).toBe(false)
+  expect((await bash($, 'cargo bench')).deny).toContain('hardware_lock')
+})
+
+test('R1 token: a resumed session takes the token from the record on disk and keeps its hold', async ($, on) => {
+  shell(on)
+  const w = await rig($, on, { start: false })
+  holdAs(w, SID, 10_000)
+  await $.session.start({ source: 'resume', cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  expect((await lock($, { action: 'status' })).heldByThisSession).toBe(true)
+  expect((await bash($, 'cargo bench')).deny).toBeUndefined()
+})
+
+test('R2 acquire: an owner record that cannot be placed does not leave an empty lock directory behind', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  w.failOwnerMoves = 99
+  const pending = lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await w.clock.advance(10_000)
+  const got = await pending
+  expect(got.acquired).toBe(false)
+  expect(w.dirs.has(w.lock)).toBe(false)
+  expect(tmps(w)).toEqual([])
+})
+
+test('R4 sweep: owner temp files older than a minute are deleted with the tombstones, fresh ones are not', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  w.dirs.set(w.root, NOW)
+  w.files.set(`${w.root}/owner-abc-${NOW - 2 * MIN}-zzz.tmp`, '{}')
+  w.files.set(`${w.root}/owner-abc-${NOW - 5_000}-yyy.tmp`, '{}')
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  expect(tmps(w)).toEqual([`${w.root}/owner-abc-${NOW - 5_000}-yyy.tmp`])
+})
+
+test('R5 /hwlock break: only a typed prompt is accepted', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  holdAs(w, 'other', 5_000)
+  for (const kind of ['sdk', 'bridge', 'channel', 'unclassified', 'plugin']) {
+    expect(await runCommand($, 'hwlock', 'break', { kind }), kind).toContain('refused')
+  }
+  expect(ownerOf(w)?.sessionId).toBe('other')
+  expect(await runCommand($, 'hwlock', 'break', { kind: 'composer' })).toContain('Cleared')
 })
 
 // ---- N1: unreadable owner ------------------------------------------------------------------------------------------

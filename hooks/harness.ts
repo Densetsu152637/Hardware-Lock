@@ -33,6 +33,10 @@ export type World = {
   afterOwnerMove?: () => void
   /** The next this many renames of the lock directory fail while it still exists (a scanner holding it). */
   failMoves: number
+  /** The next this many renames onto owner.json fail while the lock directory exists. */
+  failOwnerMoves: number
+  /** While set, $.session.id() answers 10 minutes late: every timer of the mod is stalled, as by a sleeping machine. */
+  stall: boolean
   /** Runs after the mod writes a file whose path contains the text (a heartbeat already in flight). */
   onWrite?: { match: string; run: () => void }
   root: string
@@ -58,7 +62,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   const session = mock.session(on)
   const root = `${norm(home)}/.claude/hardware-lock`
   const w: World = {
-    clock, session, files: new Map(), dirs: new Map(), ran: [], submitted: [], toasts: [], statuses: [], failMoves: 0,
+    clock, session, files: new Map(), dirs: new Map(), ran: [], submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
     root, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`,
   }
   const mkdirs = (p: string) => { for (const d of [p, ...parentsOf(p)]) if (!w.dirs.has(d)) w.dirs.set(d, clock.now()) }
@@ -66,7 +70,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   const under = (p: string) => (k: string) => k === p || k.startsWith(`${p}/`)
 
   mock.env(on, home.includes('\\') ? { USERPROFILE: home } : { HOME: home })
-  on('session.id', () => ({ value: SID }) as never)
+  on('session.id', async () => { if (w.stall) await clock.sleep(10 * MIN); return { value: SID } as never })
   on('session.start', async () => ({ cwd: '/repo' }) as never)
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }) as never)
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
@@ -141,6 +145,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
         touch(parentsOf(from)[0]); touch(parentsOf(dest)[0])
         return res(0)
       }
+      if (to === w.owner && w.failOwnerMoves > 0) { w.failOwnerMoves--; return res(1) }
       const text = w.files.get(from)
       if (text === undefined || (w.files.has(to) && !isOverwrite)) return res(1)
       if (!w.dirs.has(parentsOf(to)[0] ?? '')) return res(1)
