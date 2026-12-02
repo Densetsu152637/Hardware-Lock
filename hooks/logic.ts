@@ -18,6 +18,10 @@ export const RENAME_RETRY_MS = 150
 export const TOMB_SWEEP_MS = 60_000
 /** More than this since a session's last tick means the machine slept or stalled: staleness is not judged for STALE_MS. */
 export const TICK_GAP_MS = 2 * POLL_MS
+/** A waiter queued this long claims its place on all its resources even while it cannot run yet (anti-starvation). */
+export const AGING_MS = 5 * 60_000
+/** How many waiters of a resource are looked at when deciding who is next in line. */
+export const QUEUE_SCAN = 8
 
 export type Owner = {
   sessionId: string
