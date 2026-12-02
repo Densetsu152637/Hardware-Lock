@@ -27,13 +27,22 @@ export type World = {
   statuses: Array<string | undefined>
   /** Runs just before the mod's `mkdir` of the lock, once: a rival session creating the lock first. */
   beforeMkdir?: () => void
+  /** Runs just before the mod renames the lock directory, once: a rival swapping the lock under it. */
+  beforeMove?: () => void
+  /** Runs right after the mod renames a file onto owner.json, once: a rival replacing the record before it is read back. */
+  afterOwnerMove?: () => void
+  /** The next this many renames of the lock directory fail while it still exists (a scanner holding it). */
+  failMoves: number
+  /** Runs after the mod writes a file whose path contains the text (a heartbeat already in flight). */
+  onWrite?: { match: string; run: () => void }
   root: string
   lock: string
   owner: string
   waiters: string
 }
 
-const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
+// A POSIX path reaches a Windows test host with the working drive in front of it; drop it.
+const norm = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/home\/)/, '').replace(/\/+$/, '')
 const parentsOf = (p: string): string[] => {
   const out: string[] = []
   let at = p.lastIndexOf('/')
@@ -41,7 +50,7 @@ const parentsOf = (p: string): string[] => {
   return out
 }
 
-export type Options = { home?: string; start?: boolean }
+export type Options = { home?: string; start?: boolean; toolName?: string }
 
 export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World> => {
   const home = opts.home ?? HOME_WIN
@@ -49,10 +58,11 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   const session = mock.session(on)
   const root = `${norm(home)}/.claude/hardware-lock`
   const w: World = {
-    clock, session, files: new Map(), dirs: new Map(), ran: [], submitted: [], toasts: [], statuses: [],
+    clock, session, files: new Map(), dirs: new Map(), ran: [], submitted: [], toasts: [], statuses: [], failMoves: 0,
     root, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`,
   }
   const mkdirs = (p: string) => { for (const d of [p, ...parentsOf(p)]) if (!w.dirs.has(d)) w.dirs.set(d, clock.now()) }
+  const touch = (d: string | undefined) => { if (d && w.dirs.has(d)) w.dirs.set(d, clock.now()) }
   const under = (p: string) => (k: string) => k === p || k.startsWith(`${p}/`)
 
   mock.env(on, home.includes('\\') ? { USERPROFILE: home } : { HOME: home })
@@ -61,7 +71,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }) as never)
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }) as never)
-  on('tool.register', (_$, e) => ({ value: { tool: `mcp__${PLUGIN}__${e.name}` } }))
+  on('tool.register', (_$, e) => ({ value: { tool: opts.toolName ?? `mcp__${PLUGIN}__${e.name}` } }))
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
   on('ui.toast', (_$, e) => { w.toasts.push(e.text); return { value: undefined } as never })
   on('ui.status', (_$, e) => { w.statuses.push(e.text); return { value: undefined } as never })
@@ -78,8 +88,11 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   })
   on('fs.write', (_$, e) => {
     const p = norm(e.path)
-    mkdirs(parentsOf(p)[0] ?? p)
+    const parent = parentsOf(p)[0] ?? p
+    mkdirs(parent)
+    if (!w.files.has(p)) touch(parent)
     w.files.set(p, e.text)
+    if (w.onWrite && p.includes(w.onWrite.match)) { const f = w.onWrite.run; w.onWrite = undefined; f() }
     return { value: undefined } as never
   })
   on('fs.stat', (_$, e) => {
@@ -109,21 +122,31 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
       if (p === w.lock && w.beforeMkdir) { const f = w.beforeMkdir; w.beforeMkdir = undefined; f() }
       if (w.dirs.has(p)) return res(1)
       mkdirs(p)
+      touch(parentsOf(p)[0])
       return res(0)
     }
     if (cmd === 'move' || cmd === 'mv') {
       const from = norm(args[0] ?? ''), to = norm(args[1] ?? '')
       const isOverwrite = [...e.argv].some(a => a === '/y' || a === '-f')
+      if (from === w.lock && w.beforeMove) { const f = w.beforeMove; w.beforeMove = undefined; f() }
+      if (from === w.lock && w.failMoves > 0) { w.failMoves--; return res(1) }
       if (w.dirs.has(from)) {
-        if (w.dirs.has(to)) return res(1)
-        for (const [k, v] of [...w.dirs]) if (under(from)(k)) { w.dirs.delete(k); w.dirs.set(to + k.slice(from.length), v) }
-        for (const [k, v] of [...w.files]) if (under(from)(k)) { w.files.delete(k); w.files.set(to + k.slice(from.length), v) }
-        mkdirs(parentsOf(to)[0] ?? to)
+        // As cmd's move does: onto an existing directory, the source goes inside it.
+        let dest = to
+        if (w.dirs.has(to)) dest = `${to}/${from.slice(from.lastIndexOf('/') + 1)}`
+        if (w.dirs.has(dest)) return res(1)
+        if (!w.dirs.has(parentsOf(dest)[0] ?? '')) return res(1)
+        for (const [k, v] of [...w.dirs]) if (under(from)(k)) { w.dirs.delete(k); w.dirs.set(dest + k.slice(from.length), v) }
+        for (const [k, v] of [...w.files]) if (under(from)(k)) { w.files.delete(k); w.files.set(dest + k.slice(from.length), v) }
+        touch(parentsOf(from)[0]); touch(parentsOf(dest)[0])
         return res(0)
       }
       const text = w.files.get(from)
       if (text === undefined || (w.files.has(to) && !isOverwrite)) return res(1)
+      if (!w.dirs.has(parentsOf(to)[0] ?? '')) return res(1)
       w.files.delete(from); w.files.set(to, text)
+      touch(parentsOf(from)[0]); touch(parentsOf(to)[0])
+      if (to === w.owner && w.afterOwnerMove) { const f = w.afterOwnerMove; w.afterOwnerMove = undefined; f() }
       return res(0)
     }
     if (cmd === 'rmdir' || (cmd === 'rm' && e.argv.includes('-rf'))) {
@@ -131,11 +154,14 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
       if (!w.dirs.has(p)) return res(1)
       for (const k of [...w.dirs.keys()]) if (under(p)(k)) w.dirs.delete(k)
       for (const k of [...w.files.keys()]) if (under(p)(k)) w.files.delete(k)
+      touch(parentsOf(p)[0])
       return res(0)
     }
     if (cmd === 'del' || cmd === 'rm') {
       const p = norm(args[0] ?? '')
-      return res(w.files.delete(p) ? 0 : 1)
+      const had = w.files.delete(p)
+      if (had) touch(parentsOf(p)[0])
+      return res(had ? 0 : 1)
     }
     throw new Error(`unexpected command ${argv.join(' ')}`)
   })
@@ -160,9 +186,10 @@ export const notes = (w: World): string[] =>
 /** Another session holds the lock, its last heartbeat `ageMs` ago. */
 export const holdAs = (w: World, sessionId: string, ageMs = 0, extra: Record<string, unknown> = {}): void => {
   const now = w.clock.now()
+  if (!w.dirs.has(w.root)) w.dirs.set(w.root, now)
   w.dirs.set(w.lock, now - ageMs)
   w.files.set(w.owner, JSON.stringify({
-    sessionId, hardware: 'GPU', reason: 'training', acquiredAt: now - ageMs, expectedEndAt: now + 20 * MIN, heartbeatAt: now - ageMs, ...extra,
+    sessionId, token: `tok-${sessionId}`, hardware: 'GPU', reason: 'training', acquiredAt: now - ageMs, expectedEndAt: now + 20 * MIN, heartbeatAt: now - ageMs, ...extra,
   }))
 }
 
@@ -190,16 +217,16 @@ export const addWaiter = (w: World, id: string, registeredAt: number, heartbeatA
 type Answer = { result?: string; deny?: string; context?: readonly string[] }
 
 /** Calls the hardware_lock tool as the model; returns its parsed answer. */
-export const lock = async ($: Engine, input: Record<string, unknown>): Promise<Record<string, any>> => {
-  const done = (await $.tool.call({ tool: TOOL, ...input } as never)) as Answer
+export const lock = async ($: Engine, input: Record<string, unknown>, tool = TOOL): Promise<Record<string, any>> => {
+  const done = (await $.tool.call({ tool, ...input } as never)) as Answer
   if (done.deny !== undefined) throw new Error(`denied: ${done.deny}`)
   const text = typeof done.result === 'string' ? done.result : JSON.stringify(done.result)
   return JSON.parse(text)
 }
 
-export const runCommand = async ($: Engine, command: string, args = ''): Promise<string> => {
+export const runCommand = async ($: Engine, command: string, args = '', origin: { kind: string } = { kind: 'composer' }): Promise<string> => {
   const done = await $.command.run({
-    command, args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 },
+    command, args, origin, presentation: { isFullscreen: false, columns: 100 },
   } as never)
   return String((done as { text?: string }).text ?? '')
 }

@@ -139,7 +139,7 @@ test('status: shows the holder and the live waiters', async ($, on) => {
   expect(st.waiters.map((x: { sessionId: string }) => x.sessionId)).toEqual([SID])
 })
 
-test('session end: releases the lock this session holds and drops its waiter entry', async ($, on) => {
+test('session end: releases the lock this session holds and marks its waiter entry dead', async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
@@ -149,7 +149,7 @@ test('session end: releases the lock this session holds and drops its waiter ent
   await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
   expect(waiterFile(w, SID)).toBeDefined()
   await $.session.end({ sessionId: SID, reason: 'other' } as never)
-  expect(waiterFile(w, SID)).toBeUndefined()
+  expect(waiterFile(w, SID)?.heartbeatAt).toBe(0)
   expect(ownerOf(w)?.sessionId).toBe('other')
 })
 

@@ -11,6 +11,13 @@ export const POLL_MS = 15_000
 /** The longest a session may say it will hold the lock; a longer `expectedMinutes` is cut to it. */
 export const MAX_EXPECTED_MIN = 24 * 60
 export const DEFAULT_EXPECTED_MIN = 30
+/** A rename that fails while its source still exists (an indexer or scanner holding it on Windows) is tried this often. */
+export const RENAME_TRIES = 3
+export const RENAME_RETRY_MS = 150
+/** A tombstone older than this is deleted by whoever sees it. */
+export const TOMB_SWEEP_MS = 60_000
+/** More than this since a session's last tick means the machine slept or stalled: staleness is not judged for STALE_MS. */
+export const TICK_GAP_MS = 2 * POLL_MS
 
 export type Owner = {
   sessionId: string
@@ -19,6 +26,8 @@ export type Owner = {
   acquiredAt: number
   expectedEndAt: number
   heartbeatAt: number
+  /** Random per acquisition: proves a record is this holder's and not a later one's. */
+  token: string
 }
 
 export type Waiter = {
@@ -47,11 +56,18 @@ export const parseOwner = (text: string): Owner | null => {
         acquiredAt: o.acquiredAt,
         expectedEndAt: num(o.expectedEndAt) ? o.expectedEndAt : o.acquiredAt,
         heartbeatAt: o.heartbeatAt,
+        token: str(o.token) ? o.token : '',
       }
     }
   } catch { /* not JSON */ }
   return null
 }
+
+/** The holder of a lock directory whose owner.json is missing or unreadable and which is not stale yet. */
+export const unknownOwner = (mtime: number | undefined, now: number): Owner => ({
+  sessionId: '(unreadable)', hardware: 'unknown hardware', reason: 'owner not readable yet', acquiredAt: mtime ?? now,
+  expectedEndAt: (mtime ?? now) + STALE_MS, heartbeatAt: mtime ?? now, token: '',
+})
 
 export const parseWaiter = (text: string): Waiter | null => {
   try {
@@ -97,16 +113,18 @@ export const isHead = (waiters: readonly Waiter[], sessionId: string, now: numbe
 /** Heavy local runs: benchmarks, GPU and training, stress and soak, emulators, flashing. Fast test commands are not here. */
 export const DEFAULT_PATTERNS: readonly string[] = [
   // benchmarks
-  String.raw`\bcargo\s+bench\b`,
-  String.raw`--benchmark\b`,
+  String.raw`\bcargo\s+(?:\+\S+\s+)?bench\b`,
+  String.raw`--benchmark(?!-(?:disable|skip)\b)\b`,
   String.raw`\bhyperfine\b`,
   String.raw`\bgo\s+test\b.*-bench`,
   String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?bench(mark)?s?\b`,
   // GPU and training (nvidia-smi is a query, not a load)
-  String.raw`\btrain[\w-]*\.py\b`,
+  // a script is run, not mentioned: through an interpreter, or as ./script
+  String.raw`(?:\bpython[\d.]*(?:\.exe)?|\bpy|\buv\s+run|\bpoetry\s+run(?:\s+python[\d.]*)?)\s+(?:-\S+\s+)*\S*train[\w-]*\.py\b`,
+  String.raw`(?:^|[\s;&|(])\./\S*train[\w-]*\.py\b`,
   String.raw`\btorchrun\b`,
   String.raw`\baccelerate\s+launch\b`,
-  String.raw`\bdeepspeed\b`,
+  String.raw`(?:^|[;&|(]\s*)(?:sudo\s+)?deepspeed\b`,
   String.raw`\bnvidia-smi\s+(-lgc|-pl|-ac)\b`,
   // stress and soak
   String.raw`\bstress-ng\b`,
@@ -117,12 +135,12 @@ export const DEFAULT_PATTERNS: readonly string[] = [
   String.raw`\bxcrun\s+simctl\s+boot\b`,
   // flashing attached devices
   String.raw`\bespflash\b`,
-  String.raw`\besptool(\.py)?\b`,
+  String.raw`(?:^|[;&|(]\s*)(?:sudo\s+)?(?:python[\d.]*(?:\.exe)?\s+(?:-m\s+)?)?esptool(?:\.py)?\b`,
   String.raw`\bavrdude\b`,
   String.raw`\bopenocd\b`,
   String.raw`\bdfu-util\b`,
   String.raw`\bprobe-rs\b`,
-  String.raw`\bcargo\s+flash\b`,
+  String.raw`\bcargo\s+(?:\+\S+\s+)?flash\b`,
   String.raw`\bfastboot\s+flash\b`,
   String.raw`\bflash\s+\S*\.(bin|hex|elf|uf2|img)\b`,
 ]
@@ -208,8 +226,8 @@ export const WARN_NO_LOCK = (matched: string): string =>
   'Acquire it first with the hardware_lock tool (action "acquire") and release it when done, so concurrent sessions do not skew each other\'s measurements.'
 
 export const FREED_PROMPT =
-  `${TAG} The hardware lock you waited for is free. Acquire it now with the hardware_lock tool (action "acquire") and continue the run you were holding for; ` +
-  'if another session took it first, keep working on other ready tasks and you will be told again. Release it when the run is done.'
+  `${TAG} The hardware lock you waited for is free, and this session is no longer queued. Acquire it now with the hardware_lock tool (action "acquire") and continue the run you were holding for; ` +
+  'if it returns acquired: false because another session took it first, you are queued again and will be told when it frees, so keep working on other ready tasks. Release it when the run is done.'
 
 export const FREED_NOTE =
-  `${TAG} The hardware lock you waited for is now free. When you reach the run that needs it, call hardware_lock with action "acquire"; release it when the run is done.`
+  `${TAG} The hardware lock you waited for is now free, and this session is no longer queued. When you reach the run that needs it, call hardware_lock with action "acquire" (if it is taken by then you are queued again); release it when the run is done.`

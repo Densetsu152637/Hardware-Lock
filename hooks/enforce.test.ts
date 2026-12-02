@@ -15,6 +15,13 @@ const HEAVY = [
   'esptool.py --port COM3 write_flash 0x0 fw.bin',
   'avrdude -c usbasp -p m328p -U flash:w:main.hex',
   'pytest tests/ --benchmark-only',
+  'cargo +nightly bench',
+  'python3 -u scripts/train_model.py --lr 1e-4',
+  './train.py',
+  'cd repo && python train.py',
+  'deepspeed --num_gpus 2 run.py',
+  'sudo deepspeed run.py',
+  'python -m esptool --port COM3 flash_id',
 ]
 
 const ORDINARY = [
@@ -27,6 +34,14 @@ const ORDINARY = [
   'ls -la',
   'go test ./...',
   'npx tsc -p .',
+  'pytest --benchmark-disable',
+  'pytest tests --benchmark-skip',
+  'git add train.py',
+  'cat train.py',
+  'git diff -- scripts/train_model.py',
+  'pip install deepspeed',
+  'pip install esptool',
+  'python -m pip install esptool',
 ]
 
 test('enforce: heavy commands are denied with instructions while the session does not hold the lock', async ($, on) => {

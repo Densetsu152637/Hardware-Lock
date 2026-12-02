@@ -44,16 +44,23 @@ A subagent's command counts as its session's: the lock is per session, not per a
 
 ## How it works
 
-The lock is a directory, `~/.claude/hardware-lock/lock`, created with `mkdir`, which fails if the directory exists: that makes creation exclusive across processes (`cmd /c mkdir` on Windows). `owner.json` inside holds `{ sessionId, hardware, reason, acquiredAt, expectedEndAt, heartbeatAt }`; the heartbeat rewrites it through a temporary file and a rename so a reader never sees half of it. A stale lock is renamed to a unique tombstone name (only one contender wins the rename), checked once more, deleted, and then created. Waiters are files under `~/.claude/hardware-lock/waiters/`; the earliest live waiter is woken first, and a woken waiter that does not take the lock ages out after 2 minutes so the next one is woken.
+The lock is a directory, `~/.claude/hardware-lock/lock`, created with `mkdir`, which fails if the directory exists: that makes creation exclusive across processes (`cmd /c mkdir` on Windows). The owner record (`owner.json`: `{ sessionId, hardware, reason, acquiredAt, expectedEndAt, heartbeatAt, token }`) is never written inside the directory: it is written to a temporary file in the root and renamed in, so a write can never recreate a lock that was removed, and the rename fails if the directory is gone. The random `token` is read back after acquiring, and the session holds the lock only if it reads its own. The heartbeat rewrites the record the same way, and abandons the write if the session released meanwhile (a generation counter) or the record is no longer its own.
+
+A stale lock is renamed to a unique tombstone (`stale-*`; only one contender wins a rename), examined there, and deleted. If what was moved is not stale (a live lock, or one whose owner record is not written yet and whose directory is young) it is put back. A rename that fails while the directory still exists (a virus scanner or indexer on Windows) is retried a few times; if it still fails the session is queued as a waiter instead of getting an error. At session end the mod does one rename (the lock to a tombstone, only if the record is its own) and marks its waiter entry dead; leftover tombstones are swept by the next session that acquires or polls.
+
+If this session's own timers stop for more than 30 seconds (the machine slept or hibernated), no lock is judged stale for the next 2 minutes, so holders that slept too have time to heartbeat again.
+
+Waiters are files under `~/.claude/hardware-lock/waiters/`; the earliest live waiter is woken first, and a woken waiter that does not take the lock ages out after 2 minutes so the next one is woken. A woken session is no longer queued: if `acquire` then finds the lock taken, it queues again.
 
 ## Limits
 
-- **Pattern matching is heuristic.** It reads the command text, so a heavy run behind a script (`./run.sh`) or an alias is not seen, and a harmless command that mentions a pattern (`git commit -m "add hyperfine"`) is refused. Tune `heavyPatterns`, or set `enforce` to `warn`.
+- **Pattern matching is heuristic.** It reads the command text, so a heavy run behind a script (`./run.sh`) or an alias is not seen, and a harmless command that mentions a pattern (`git commit -m "add hyperfine"`) can be refused. Scripts such as `train.py` and tools such as `esptool` or `deepspeed` match only when run (through an interpreter, `./`, or at the start of a command), not when installed or read. Tune `heavyPatterns`, or set `enforce` to `warn`.
 - **Cooperative.** The lock stops sessions that run the mod; a process started by hand, or in a session without it, is not stopped.
 - **Machine-wide means one user account.** Sessions of other accounts have other home folders.
-- **No time limit on a live holder.** A holder that keeps heartbeating keeps the lock past its expected end; `/hwlock break` is the way out.
+- **No time limit on a live holder.** A holder that keeps heartbeating keeps the lock past its expected end; `/hwlock break` is the way out. `break` is refused when it does not come from a typed prompt.
 - **The waiter wake needs a live session.** A waiting session that has exited is never woken; its entry ages out after 2 minutes.
-- **A very narrow race.** If a stale lock is taken over by two sessions at the instant a third reclaims it, the mod checks the renamed directory and puts a fresh lock back, but the check is not atomic with the rename.
+- **Races that remain.** A heartbeat checks the record just before renaming its update in, but the check and the rename are two steps: if another session takes the lock over in between, the old holder's record can replace the new one's, and the new holder finds out at its next heartbeat that it lost the lock. A tombstone put back after a takeover race can find a new lock already created; the displaced holder then learns at its next heartbeat that it lost the lock. A holder frozen for over 2 minutes (a stopped process, not a sleeping machine) can lose the lock to a takeover.
+- **Clock jumps.** Staleness uses the wall clock; a session notices its own sleeps, not another process's clock being changed by hand.
 
 ## Development
 

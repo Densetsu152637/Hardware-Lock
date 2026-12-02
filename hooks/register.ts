@@ -1,9 +1,10 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import {
-  DEFAULT_EXPECTED_MIN, DENY_NO_LOCK, FREED_NOTE, FREED_PROMPT, HEARTBEAT_MS, MAX_EXPECTED_MIN, POLL_MS, STALE_MS, TAG, WARN_NO_LOCK,
+  DEFAULT_EXPECTED_MIN, DENY_NO_LOCK, FREED_NOTE, FREED_PROMPT, HEARTBEAT_MS, MAX_EXPECTED_MIN, POLL_MS, RENAME_RETRY_MS, RENAME_TRIES,
+  STALE_MS, TAG, TICK_GAP_MS, TOMB_SWEEP_MS, WARN_NO_LOCK,
   holderText, isHead, isStale, layoutOf, matchHeavy, mkdirArgv, moveArgv, parseOwner, parsePatterns, parseWaiter,
-  queueOf, removeDirArgv, removeFileArgv, safeId, waiterPath,
+  queueOf, removeDirArgv, removeFileArgv, safeId, unknownOwner, waiterPath,
 } from './logic'
 import type { Layout, Owner, Waiter } from './logic'
 
@@ -12,22 +13,37 @@ import type { Layout, Owner, Waiter } from './logic'
 // its session when it frees. No session ever messages another.
 
 const PLUGIN = 'hardware-lock'
-export const TOOL = `mcp__${PLUGIN}__hardware_lock`
+/** The name the engine gives the tool, until `$.tool.register` says otherwise. */
+const TOOL = `mcp__${PLUGIN}__hardware_lock`
 const COMMAND = 'hwlock'
 const SHELLS = new Set(['Bash', 'PowerShell'])
 /** A waiter file this old is garbage from a session that is gone, and is removed when seen. */
 const WAITER_GARBAGE_MS = 10 * STALE_MS
+/** Prompts that are not the person typing: `/hwlock break` refuses them. */
+const MACHINE_ORIGINS = new Set([
+  'task-notification', 'scheduled-trigger', 'peer', 'peer-send-message', 'projects-relay', 'coordinator', 'observer',
+  'observer-activity', 'auto-continuation', 'plugin',
+])
 
 const freshState = () => ({
-  /** This session believes it holds the lock; the heartbeat checks the disk. */
+  /** The token of the lock this session holds ('' while it holds none). */
+  token: '',
+  /** Bumped whenever the hold ends, so a heartbeat already in flight knows it must not write. */
+  gen: 0,
   held: false,
   heartbeat: null as Timer | null,
   /** This session is queued and polling. */
   waiting: false,
   poll: null as Timer | null,
+  ticker: null as Timer | null,
+  /** When this session last ran a timer or looked at the lock; a long gap means the machine slept. */
+  lastTick: 0,
+  /** Until then no lock is judged stale: after a sleep every heartbeat looks old, the holders' own included. */
+  suspectUntil: 0,
   mainTurn: '',
   /** The poll is running now: a slow poll never overlaps the next. */
   polling: false,
+  toolName: TOOL,
 })
 
 let s = freshState()
@@ -43,6 +59,8 @@ const note = async ($: EngineInterface, text: string) => {
     await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
   } catch { /* the engine refused the row */ }
 }
+
+const rand = () => Math.floor(Math.random() * 1e9).toString(36)
 
 // ---- the lock on disk ---------------------------------------------------------------------------------------------
 
@@ -64,82 +82,145 @@ const exists = async ($: EngineInterface, path: string): Promise<boolean> => {
   try { return await $.fs.exists(path) } catch { return false }
 }
 
+/** Runs `argv`; a failure while `isLost` is false is taken as transient (a scanner holding the file) and retried. */
+const retry = async ($: EngineInterface, argv: string[], isLost: () => Promise<boolean>): Promise<boolean> => {
+  for (let i = 0; i < RENAME_TRIES; i++) {
+    if (await run($, argv)) return true
+    if (await isLost()) return false
+    if (i < RENAME_TRIES - 1) { try { await $.clock.sleep(RENAME_RETRY_MS) } catch { /* the wait was cut short */ } }
+  }
+  return false
+}
+
+/** Renames the lock directory to `tomb`; false when it is gone or could not be moved. */
+const moveLock = ($: EngineInterface, l: Layout, tomb: string, tries = true): Promise<boolean> =>
+  tries
+    ? retry($, moveArgv(l.lock, tomb, l.isWindows), async () => !(await exists($, l.lock)))
+    : run($, moveArgv(l.lock, tomb, l.isWindows))
+
 type Snapshot = { exists: boolean; owner: Owner | null; mtime?: number }
+
+const readOwner = async ($: EngineInterface, path: string): Promise<Owner | null> => {
+  try { return parseOwner(String(await $.fs.read(path))) } catch { return null }
+}
 
 const snapshot = async ($: EngineInterface, l: Layout): Promise<Snapshot> => {
   if (!(await exists($, l.lock))) return { exists: false, owner: null }
-  let owner: Owner | null = null
-  try { owner = parseOwner(String(await $.fs.read(l.owner))) } catch { /* no owner.json yet */ }
+  const owner = await readOwner($, l.owner)
   let mtime: number | undefined
   try { mtime = (await $.fs.stat(l.lock)).mtimeMs } catch { /* directory vanished */ }
   return { exists: true, owner, mtime }
 }
 
-const staleNow = (snap: Snapshot, now: number) => snap.exists && isStale(snap.owner, snap.mtime, now)
+/** Notes that this session is alive and running: a later look that finds a long gap knows the machine slept. */
+const tick = (now: number) => { s.lastTick = now }
 
-/** The lock as it stands: held by whom, or free (absent or stale). */
-const holderOf = (snap: Snapshot, now: number): Owner | null => (snap.exists && snap.owner && !staleNow(snap, now) ? snap.owner : null)
-
-const writeOwner = async ($: EngineInterface, l: Layout, owner: Owner) => {
-  await $.fs.write(l.owner, JSON.stringify(owner, null, 2))
+/** Whether a lock may be judged stale now: not for STALE_MS after a gap in this session's own ticks (sleep, hibernate). */
+const canJudge = (now: number): boolean => {
+  if (s.lastTick > 0 && now - s.lastTick > TICK_GAP_MS) {
+    s.suspectUntil = now + STALE_MS
+    s.lastTick = now
+  }
+  return now >= s.suspectUntil
 }
 
-/** Replaces owner.json atomically (a temporary file, then a rename), so a reader never sees half a heartbeat. */
-const replaceOwner = async ($: EngineInterface, l: Layout, owner: Owner): Promise<boolean> => {
-  const tmp = `${l.lock}/owner.tmp`
-  await $.fs.write(tmp, JSON.stringify(owner, null, 2))
-  return run($, moveArgv(tmp, l.owner, l.isWindows, true))
+const staleNow = (snap: Snapshot, now: number) => snap.exists && canJudge(now) && isStale(snap.owner, snap.mtime, now)
+
+/** The lock as it stands: its holder (an unreadable one included), or null when free (absent or stale). */
+const holderOf = (snap: Snapshot, now: number): Owner | null => {
+  if (!snap.exists || staleNow(snap, now)) return null
+  return snap.owner ?? unknownOwner(snap.mtime, now)
 }
 
-type Attempt = { acquired: true } | { acquired: false; holder: Owner | null; error?: string }
+/** Whether `owner` is this session's hold. */
+const isMine = (owner: Owner | null | undefined, me: string): boolean =>
+  owner !== null && owner !== undefined && owner.sessionId === me && (s.token === '' || owner.token === s.token)
+
+/**
+ * Puts `owner` in `lock/owner.json`: written to a temporary file under the root (outside the lock directory, so a write
+ * can never recreate a lock that was removed), then renamed in, which fails when the directory is gone. `guard`, when
+ * given, is asked just before the rename; false abandons the write.
+ */
+const placeOwner = async ($: EngineInterface, l: Layout, owner: Owner, guard?: () => Promise<boolean>): Promise<boolean> => {
+  const tmp = `${l.root}/owner-${safeId(owner.token)}-${rand()}.tmp`
+  try {
+    await $.fs.write(tmp, JSON.stringify(owner, null, 2))
+    if (guard && !(await guard())) { await run($, removeFileArgv(tmp, l.isWindows)); return false }
+  } catch { return false }
+  const ok = await retry($, moveArgv(tmp, l.owner, l.isWindows, true), async () => !(await exists($, l.lock)))
+  if (!ok) await run($, removeFileArgv(tmp, l.isWindows))
+  return ok
+}
+
+/** Deletes tombstones (`stale-*` directories) left by renames: whoever sees one old enough removes it. */
+const sweepTombs = async ($: EngineInterface, l: Layout, now: number) => {
+  let entries: { name: string; kind: string }[] = []
+  try { entries = await $.fs.list(l.root) } catch { return }
+  let left = 3
+  for (const e of entries) {
+    const at = /^stale-.*-(\d{12,})-[a-z0-9]+$/.exec(e.name)
+    if (e.kind !== 'dir' || !at || now - Number(at[1]) < TOMB_SWEEP_MS) continue
+    await run($, removeDirArgv(`${l.root}/${e.name}`, l.isWindows))
+    if (--left === 0) return
+  }
+}
+
+type Attempt = { acquired: true; token: string } | { acquired: false; holder: Owner | null; error?: string }
 
 /**
  * Takes the lock if it is free or stale. `mkdir` fails when the directory exists, which makes creation exclusive across
- * processes. A stale lock is first moved to a unique tombstone name (a rename, which only one of several contenders can
- * win), checked once more there, and deleted; then the directory is created.
+ * processes. The owner record, with a fresh token, is renamed in from outside the directory and read back: the lock is
+ * this session's only if the token read is its own. A stale lock is first renamed to a unique tombstone (only one
+ * contender wins a rename) and examined there; a tombstone that turns out to be a live lock is put back.
  */
 const tryAcquire = async ($: EngineInterface, l: Layout, me: string, info: { hardware: string; reason: string; minutes: number }): Promise<Attempt> => {
-  for (let round = 0; round < 3; round++) {
+  await sweepTombs($, l, await $.clock.now())
+  for (let round = 0; round < 4; round++) {
     const now = await $.clock.now()
     if (!l.isWindows) await run($, ['mkdir', '-p', l.root])
     if (await run($, mkdirArgv(l.lock, l.isWindows))) {
-      const owner: Owner = { sessionId: me, hardware: info.hardware, reason: info.reason, acquiredAt: now, expectedEndAt: now + info.minutes * 60_000, heartbeatAt: now }
-      try {
-        await writeOwner($, l, owner)
-      } catch (err) {
-        await run($, removeDirArgv(l.lock, l.isWindows))
-        return { acquired: false, holder: null, error: `could not write owner.json (${err instanceof Error ? err.message : String(err)})` }
-      }
-      return { acquired: true }
+      const token = `${now.toString(36)}-${rand()}${rand()}`
+      const owner: Owner = { sessionId: me, hardware: info.hardware, reason: info.reason, acquiredAt: now, expectedEndAt: now + info.minutes * 60_000, heartbeatAt: now, token }
+      if (!(await placeOwner($, l, owner))) continue // the directory vanished before the record went in: try again
+      const back = await readOwner($, l.owner)
+      if (back?.token === token) return { acquired: true, token }
+      return { acquired: false, holder: back }
     }
     const snap = await snapshot($, l)
     if (!snap.exists) continue // removed between the failed mkdir and now: try again
-    if (snap.owner?.sessionId === me && !staleNow(snap, now)) {
+    const cur = snap.owner
+    const stale = staleNow(snap, now)
+    if (!stale && cur && isMine(cur, me)) {
       // Already this session's: take the new description and end time.
-      await writeOwner($, l, { ...snap.owner, hardware: info.hardware, reason: info.reason, expectedEndAt: now + info.minutes * 60_000, heartbeatAt: now })
-      return { acquired: true }
+      const refreshed: Owner = { ...cur, hardware: info.hardware, reason: info.reason, expectedEndAt: now + info.minutes * 60_000, heartbeatAt: now }
+      if (await placeOwner($, l, refreshed)) return { acquired: true, token: cur.token }
+      continue
     }
-    if (!staleNow(snap, now)) return { acquired: false, holder: snap.owner }
+    if (!stale) return { acquired: false, holder: holderOf(snap, now) }
     // Stale: clear it.
-    const tomb = `${l.root}/stale-${safeId(me)}-${now}-${Math.floor(Math.random() * 1e9).toString(36)}`
-    if (!(await run($, moveArgv(l.lock, tomb, l.isWindows)))) continue // someone else cleared it first
-    let tombOwner: Owner | null = null
-    try { tombOwner = parseOwner(String(await $.fs.read(`${tomb}/owner.json`))) } catch { /* none */ }
-    if (tombOwner && snap.owner && tombOwner.sessionId !== snap.owner.sessionId && !isStale(tombOwner, undefined, await $.clock.now())) {
-      // The directory swapped under us: what was moved is a fresh lock another session just took. Put it back.
+    const tomb = `${l.root}/stale-${safeId(me)}-${now}-${rand()}`
+    if (!(await moveLock($, l, tomb))) {
+      if (!(await exists($, l.lock))) continue // someone else cleared it first
+      return { acquired: false, holder: cur ?? unknownOwner(snap.mtime, now) } // cannot move it now: queue, and try again later
+    }
+    const tombOwner = await readOwner($, `${tomb}/owner.json`)
+    let tombMtime: number | undefined
+    try { tombMtime = (await $.fs.stat(tomb)).mtimeMs } catch { /* gone */ }
+    if (!isStale(tombOwner, tombMtime, await $.clock.now())) {
+      // What was moved is not stale: the directory swapped under us and this is a live lock, or one still being made. Put it back.
       if (!(await exists($, l.lock))) await run($, moveArgv(tomb, l.lock, l.isWindows))
-      return { acquired: false, holder: tombOwner }
+      return { acquired: false, holder: tombOwner ?? unknownOwner(tombMtime, now) }
     }
     await run($, removeDirArgv(tomb, l.isWindows))
   }
   return { acquired: false, holder: null, error: 'could not create the lock directory' }
 }
 
-const releaseLock = async ($: EngineInterface, l: Layout): Promise<boolean> => {
-  // Renamed first, so the lock is free at once and a half-deleted directory is never mistaken for a holder.
-  const tomb = `${l.root}/stale-release-${await $.clock.now()}-${Math.floor(Math.random() * 1e9).toString(36)}`
-  if (await run($, moveArgv(l.lock, tomb, l.isWindows))) {
-    await run($, removeDirArgv(tomb, l.isWindows))
+/** Frees the lock by renaming it away at once (a half-deleted directory is never mistaken for a holder); `full` deletes it too. */
+const releaseLock = async ($: EngineInterface, l: Layout, full = true, tries = true): Promise<boolean> => {
+  const tomb = `${l.root}/stale-release-${await $.clock.now()}-${rand()}`
+  if (await moveLock($, l, tomb, tries)) {
+    if (full) await run($, removeDirArgv(tomb, l.isWindows))
     return true
   }
   return !(await exists($, l.lock))
@@ -172,37 +253,50 @@ const setStatus = ($: EngineInterface, text?: string) => {
   try { $.ui.status(text) } catch { /* no status line on this surface */ }
 }
 
-const stopHeartbeat = () => { s.heartbeat?.cancel(); s.heartbeat = null; s.held = false }
+/** Ends this session's claim: its heartbeat stops, and one already in flight is told to abandon its write. */
+const stopHeartbeat = () => { s.heartbeat?.cancel(); s.heartbeat = null; s.held = false; s.token = ''; s.gen++ }
 const stopPoll = () => { s.poll?.cancel(); s.poll = null; s.waiting = false }
 
+/** The lock this session believed it held is gone or another's: stop claiming it, and tell the model. */
+const lost = async ($: EngineInterface) => {
+  stopHeartbeat()
+  setStatus($)
+  toast($, 'Hardware lock lost: it was cleared or taken over. Acquire it again before the heavy run (Hardware Lock).', 12_000)
+  await note($, `${TAG} This session no longer holds the hardware lock (it was cleared or taken over). If a heavy hardware run is still ahead, acquire it again with hardware_lock before running.`)
+}
+
 const beat = async ($: EngineInterface) => {
+  const gen = s.gen
   try {
+    tick(await $.clock.now())
     const l = await layout($)
     const me = await $.session.id()
     const snap = await snapshot($, l)
-    if (!snap.owner || snap.owner.sessionId !== me) {
-      // Lost (cleared with /hwlock break, or taken over after a stall): stop claiming it.
-      stopHeartbeat()
-      setStatus($)
-      toast($, 'Hardware lock lost: it was cleared or taken over. Acquire it again before the heavy run (Hardware Lock).', 12_000)
-      await note($, `${TAG} This session no longer holds the hardware lock (it was cleared or taken over). If a heavy hardware run is still ahead, acquire it again with hardware_lock before running.`)
-      return
-    }
-    await replaceOwner($, l, { ...snap.owner, heartbeatAt: await $.clock.now() })
+    if (gen !== s.gen) return // released while this beat was reading
+    if (!isMine(snap.owner, me) || !s.token) return await lost($)
+    const mine = snap.owner as Owner
+    const ok = await placeOwner($, l, { ...mine, heartbeatAt: await $.clock.now() }, async () => gen === s.gen && isMine(await readOwner($, l.owner), me))
+    if (!ok && gen === s.gen && !isMine((await snapshot($, l)).owner, me)) await lost($)
   } catch { /* the next beat tries again; a lock stale for 2 minutes is taken over by others */ }
 }
 
-const startHeartbeat = ($: EngineInterface) => {
+const startHeartbeat = ($: EngineInterface, token: string) => {
   s.heartbeat?.cancel()
   s.held = true
+  s.token = token
   s.heartbeat = $.clock.every(HEARTBEAT_MS, () => { void beat($) })
 }
 
 const holdingText = (o: Owner) => `🔒 Hardware lock held: ${o.hardware || 'hardware'}`
 
-/** Wake the waiting session: a note to a turn that is running, a prompt to one that is idle. */
+/** Wake the waiting session: a note to a turn that is running, a prompt to one that is idle (or that ended meanwhile). */
 const wake = async ($: EngineInterface) => {
-  if (s.mainTurn) return note($, FREED_NOTE)
+  if (s.mainTurn) {
+    await note($, FREED_NOTE)
+    // The turn may have ended while the note was being stored, and then nothing reads it until the next prompt.
+    if (!s.mainTurn) { try { await $.prompt.submit({ text: FREED_PROMPT }) } catch { /* the note stands */ } }
+    return
+  }
   try { await $.prompt.submit({ text: FREED_PROMPT }) } catch { await note($, FREED_NOTE) }
 }
 
@@ -217,9 +311,10 @@ const pollOnce = async ($: EngineInterface) => {
     const mine = all.find(w => w.sessionId === me)
     if (!mine) { stopPoll(); setStatus($); return } // dequeued (acquired, or the file was removed)
     const snap = await snapshot($, l)
-    if (holderOf(snap, now)?.sessionId === me) { await dropWaiter($, l, me); stopPoll(); return }
-    const isFree = !holderOf(snap, now)
-    if (isFree && isHead(all, me, now)) {
+    const holder = holderOf(snap, now)
+    tick(now)
+    if (isMine(holder, me)) { await dropWaiter($, l, me); stopPoll(); return }
+    if (!holder && isHead(all, me, now)) {
       // First in line and the lock is free: tell this session, once, and stop refreshing so the entry ages out if unused.
       await writeWaiter($, l, { ...mine, notifiedAt: now })
       stopPoll()
@@ -229,8 +324,8 @@ const pollOnce = async ($: EngineInterface) => {
       return
     }
     await writeWaiter($, l, { ...mine, heartbeatAt: now })
-    const holder = holderOf(snap, now)
     if (holder) setStatus($, `⏳ Waiting for hardware lock: ${holder.hardware || 'hardware'} (held by ${holder.sessionId.slice(0, 8)})`)
+    await sweepTombs($, l, now)
   } catch { /* the next poll tries again */ } finally {
     s.polling = false
   }
@@ -262,10 +357,11 @@ const acquire = async ($: EngineInterface, input: ToolInput) => {
   const minutes = Number.isFinite(asked) && asked > 0 ? Math.min(asked, MAX_EXPECTED_MIN) : DEFAULT_EXPECTED_MIN
   const attempt = await tryAcquire($, l, me, { hardware, reason, minutes })
   const now = await $.clock.now()
+  tick(now)
   if (attempt.acquired) {
     await dropWaiter($, l, me)
     stopPoll()
-    startHeartbeat($)
+    startHeartbeat($, attempt.token)
     setStatus($, `🔒 Hardware lock held: ${hardware}`)
     return answer({ acquired: true, hardware, expectedMinutes: minutes, note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends.' })
   }
@@ -290,7 +386,7 @@ const release = async ($: EngineInterface) => {
   const me = await $.session.id()
   const snap = await snapshot($, l)
   if (!snap.exists) { stopHeartbeat(); setStatus($); return answer({ released: false, reason: 'the lock is not held by anyone' }) }
-  if (snap.owner?.sessionId !== me) {
+  if (!isMine(snap.owner, me)) {
     const now = await $.clock.now()
     return answer({ released: false, reason: 'this session does not hold the lock', holder: snap.owner ? holderView(snap.owner, now) : undefined })
   }
@@ -309,11 +405,11 @@ const statusOf = async ($: EngineInterface) => {
   const waiters = queueOf(await readWaiters($, l, now), now)
   return {
     me, now, holder, waiters,
-    isMine: holder?.sessionId === me,
+    isMine: isMine(holder, me),
     isStaleLock: staleNow(snap, now),
     view: answer({
       held: Boolean(holder),
-      heldByThisSession: holder?.sessionId === me,
+      heldByThisSession: isMine(holder, me),
       holder: holder ? holderView(holder, now) : undefined,
       staleLockPresent: staleNow(snap, now) || undefined,
       waiters: waiters.map(w => ({ sessionId: w.sessionId, hardware: w.hardware, reason: w.reason, waitingMinutes: Math.round((now - w.registeredAt) / 60_000) })),
@@ -341,7 +437,7 @@ const TOOL_SCHEMA = {
 
 // ---- module -------------------------------------------------------------------------------------------------------
 
-const commandText = async ($: EngineInterface, args: string): Promise<string> => {
+const commandText = async ($: EngineInterface, args: string, origin: string): Promise<string> => {
   const word = args.trim().toLowerCase()
   const l = await layout($)
   if (word === 'release') {
@@ -349,11 +445,11 @@ const commandText = async ($: EngineInterface, args: string): Promise<string> =>
     return out.released ? 'Released the hardware lock held by this session.' : `Nothing released: ${out.reason}.`
   }
   if (word === 'break') {
+    if (MACHINE_ORIGINS.has(origin)) return '/hwlock break is for the person at the keyboard: it was refused because it did not come from a typed prompt.'
     const snap = await snapshot($, l)
     if (!snap.exists) return 'The hardware lock is not held; nothing to clear.'
     const who = snap.owner ? `session ${snap.owner.sessionId} (${snap.owner.hardware || 'hardware'})` : 'an unreadable holder'
-    const me = await $.session.id()
-    if (snap.owner?.sessionId === me) { stopHeartbeat(); setStatus($) }
+    if (isMine(snap.owner, await $.session.id())) { stopHeartbeat(); setStatus($) }
     const ok = await releaseLock($, l)
     return ok ? `Cleared the hardware lock held by ${who}. It learns on its next heartbeat that it lost it.` : 'Could not remove the lock directory.'
   }
@@ -383,21 +479,25 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const r = await next(e)
     try {
-      await $.tool.register({ name: 'hardware_lock', description: TOOL_DESCRIPTION, inputSchema: TOOL_SCHEMA, isDeferred: false })
+      const registered = await $.tool.register({ name: 'hardware_lock', description: TOOL_DESCRIPTION, inputSchema: TOOL_SCHEMA, isDeferred: false })
+      if (registered && typeof registered.tool === 'string' && registered.tool) s.toolName = registered.tool
       await $.command.register({
         name: COMMAND,
         description: 'Hardware Lock: status shows the holder and waiters; release frees this session\'s lock; break force-clears a lock held by ANOTHER session (user-only escape hatch)',
         argumentHint: '[status | release | break]',
         immediate: true,
       })
-      // A reload or resume of the same session: pick up what it held or waited for.
       const l = await layout($)
       const me = await $.session.id()
       const now = await $.clock.now()
+      s.ticker?.cancel()
+      tick(now)
+      s.ticker = $.clock.every(POLL_MS, () => { void $.clock.now().then(tick) })
+      // A reload or resume of the same session: pick up what it held or waited for.
       const snap = await snapshot($, l)
-      if (holderOf(snap, now)?.sessionId === me) {
-        startHeartbeat($)
-        setStatus($, holdingText(snap.owner as Owner))
+      if (snap.owner && snap.owner.sessionId === me && holderOf(snap, now)) {
+        startHeartbeat($, snap.owner.token)
+        setStatus($, holdingText(snap.owner))
       } else if ((await readWaiters($, l, now)).some(w => w.sessionId === me && !w.notifiedAt)) {
         startPoll($)
       }
@@ -408,14 +508,20 @@ export const register: Register = (on, options) => {
     return r
   })
 
+  // The end gets little time, so it does one rename (the lock directory to a tombstone, if the record is this session's)
+  // and one file write: a waiter entry is marked dead, and tombstones are swept by whoever comes next.
   on('session.end', async ($, e, next) => {
+    const token = s.token
+    stopHeartbeat()
+    stopPoll()
+    s.ticker?.cancel(); s.ticker = null
     try {
-      stopHeartbeat()
-      stopPoll()
       const l = await layout($)
-      const snap = await snapshot($, l)
-      if (snap.owner?.sessionId === e.sessionId) await releaseLock($, l)
-      await dropWaiter($, l, e.sessionId)
+      const owner = await readOwner($, l.owner)
+      if (owner && owner.sessionId === e.sessionId && (token === '' || owner.token === token)) await releaseLock($, l, false, false)
+      const path = waiterPath(l, e.sessionId)
+      const w = (await exists($, path)) ? parseWaiter(String(await $.fs.read(path))) : null
+      if (w) await writeWaiter($, l, { ...w, heartbeatAt: 0 })
     } catch { /* ending anyway; a lock left behind goes stale and is taken over */ }
     return next(e)
   })
@@ -431,26 +537,25 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: COMMAND }, async ($, e) => {
-    try { return { text: await commandText($, e.args) } } catch (err) { return { text: `Hardware Lock failed: ${err instanceof Error ? err.message : String(err)}` } }
+    try { return { text: await commandText($, e.args, e.origin.kind) } } catch (err) { return { text: `Hardware Lock failed: ${err instanceof Error ? err.message : String(err)}` } }
   })
 
-  // The model's tool, answered here.
-  on('tool.call', { tool: TOOL }, async ($, e) => {
-    const input = e as unknown as ToolInput
-    try {
-      switch (input.action) {
-        case 'acquire': return await acquire($, input)
-        case 'release': return await release($)
-        case 'status': return (await statusOf($)).view
-        default: return answer({ error: 'action must be "acquire", "release" or "status"' })
-      }
-    } catch (err) {
-      return answer({ error: `hardware lock failed: ${err instanceof Error ? err.message : String(err)}` })
-    }
-  })
-
-  // Enforcement: heavy-looking shell commands need the lock. Subagents of this session count as the session.
   on('tool.call', async ($, e, next) => {
+    // The model's tool, answered here.
+    if (String(e.tool) === s.toolName) {
+      const input = e as unknown as ToolInput
+      try {
+        switch (input.action) {
+          case 'acquire': return await acquire($, input)
+          case 'release': return await release($)
+          case 'status': return (await statusOf($)).view
+          default: return answer({ error: 'action must be "acquire", "release" or "status"' })
+        }
+      } catch (err) {
+        return answer({ error: `hardware lock failed: ${err instanceof Error ? err.message : String(err)}` })
+      }
+    }
+    // Enforcement: heavy-looking shell commands need the lock. Subagents of this session count as the session.
     if (cfg.enforce === 'off' || !SHELLS.has(String(e.tool))) return next(e)
     const command = (e as unknown as { command?: unknown }).command
     if (typeof command !== 'string') return next(e)
@@ -459,8 +564,7 @@ export const register: Register = (on, options) => {
     try {
       const l = await layout($)
       const snap = await snapshot($, l)
-      const mine = holderOf(snap, await $.clock.now())?.sessionId === (await $.session.id())
-      if (mine) return next(e)
+      if (isMine(holderOf(snap, await $.clock.now()), await $.session.id())) return next(e)
     } catch { /* cannot tell: treat as not holding, so the check is not silently skipped */ }
     if (cfg.enforce === 'deny') return { deny: DENY_NO_LOCK(matched) }
     const ran = await next(e)
