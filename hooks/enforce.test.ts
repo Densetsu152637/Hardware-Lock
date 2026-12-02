@@ -16,6 +16,13 @@ const HEAVY = [
   'esptool.py --port COM3 write_flash 0x0 fw.bin',
   'avrdude -c usbasp -p m328p -U flash:w:main.hex',
   'pytest tests/ --benchmark-only',
+  'CUDA_VISIBLE_DEVICES=0 vllm serve meta-llama/Llama-3-8B',
+  '  llama-bench -m model.gguf',
+  'FOO=1 BAR=2 deepspeed run.py',
+  'HF_HOME=/x esptool.py --port COM3 flash_id',
+  'CUDA_VISIBLE_DEVICES=0 npx vitest bench',
+  'CUDA_VISIBLE_DEVICES=0 python train.py',
+  'cd x && NODE_ENV=prod vitest bench',
   './build/bin/llama-bench -m model.gguf',
   'cd repo && llama-bench -m model.gguf',
   'docker run --rm --gpus all nvidia/cuda nvidia-smi',
@@ -61,6 +68,9 @@ const ORDINARY = [
   'docker run --rm hello-world',
   'docker build -t app .',
   'vitest run',
+  'CUDA_VISIBLE_DEVICES=0 pip install vllm',
+  'FOO=1 cat vllm.md',
+  'echo vllm serve',
   'python -m pip install esptool',
 ]
 
@@ -161,4 +171,14 @@ test('heavyPatterns: an invalid regex is ignored, the rest still apply', { optio
   const w = (shell(on), await rig($, on))
   expect((await bash($, 'hot-loop now')).deny).toContain('hardware_lock')
   expect(w.toasts.some(t => t.includes('invalid'))).toBe(true)
+})
+
+test('enforce: a holder past its expected end is named as such, not with a past until-about time', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  holdAs(w, 'other', 1_000, { expectedEndAt: NOW - 5 * MIN })
+  const deny = (await bash($, 'cargo bench')).deny as string
+  expect(deny).toContain('held by session other for GPU, past its expected end (')
+  expect(deny).toContain('and still alive')
+  expect(deny).not.toContain('until about')
 })

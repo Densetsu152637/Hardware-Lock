@@ -181,3 +181,22 @@ test('lockRoot: the lock and its queue live under the configured folder, spaces 
   expect(w.ran.some(c => c.startsWith('cmd /c mkdir') && c.endsWith('lock') && c.includes('hw lock'))).toBe(true)
   expect([...w.files.keys(), ...w.dirs.keys()].filter(p => p.includes('.claude'))).toEqual([])
 })
+
+for (const bad of ['locks', '~/hwlock', String.raw`\\server\share\hw`,'//server/share/hw', 'D:hw']) {
+  test(`lockRoot: "${bad}" is not an absolute local path: the default folder is used and the person is told`, { options: { lockRoot: bad } }, async ($, on) => {
+    shell(on)
+    const w = await rig($, on)
+    expect(w.toasts.some(t => t.includes('lockRoot') && t.includes('absolute local path'))).toBe(true)
+    expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
+    expect(w.lock).toBe('C:/Users/me/.claude/hardware-lock/lock')
+    expect(ownerOf(w)?.sessionId).toBe(SID)
+  })
+}
+
+test('lockRoot: a POSIX absolute path is accepted on a POSIX home', { options: { lockRoot: '/srv/hw lock' } }, async ($, on) => {
+  shell(on)
+  const w = await rig($, on, { home: HOME_POSIX, lockRoot: '/srv/hw lock' })
+  expect(w.toasts).toEqual([])
+  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
+  expect(w.ran).toContain('mkdir /srv/hw lock/lock')
+})

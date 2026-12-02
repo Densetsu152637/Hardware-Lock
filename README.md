@@ -20,7 +20,7 @@ Set in the plugin's settings.
 | Option | Default | Meaning |
 | - | - | - |
 | `enforce` | `deny` | `deny`: a heavy command is refused while the session does not hold the lock. `warn`: it runs, with a reminder. `off`: no check (the tool and `/hwlock` still work). |
-| `lockRoot` | empty | Folder for the lock and the waiter queue. Empty: `.claude/hardware-lock` under your home folder. Every session that should share the lock needs the same value. |
+| `lockRoot` | empty | Folder for the lock and the waiter queue: an absolute local path (`C:/dir` on Windows, `/dir` elsewhere; relative, `~` and network paths are refused, with a toast, and the default is used). Empty: `.claude/hardware-lock` under your home folder. Every session that should share the lock needs the same value. |
 | `heavyPatterns` | empty | Regular expressions (case-insensitive), separated by newlines or `;`, tested against each Bash and PowerShell command. Empty uses the built-in set; a value replaces it. An invalid entry is ignored, with a toast. |
 
 The built-in set covers `cargo bench`, `--benchmark`, `hyperfine`, `go test ... -bench`, `npm run bench`, `train*.py`, `torchrun`, `accelerate launch`, `deepspeed`, `cargo criterion`, `vitest bench`, `llama-bench`, `vllm serve`, `docker run --gpus`, `python -m torch.distributed.run`, `stress-ng`, `stress test` and `soak test`, `emulator -avd`, `flutter run`, `espflash`, `esptool`, `avrdude`, `openocd`, `dfu-util`, `probe-rs`, `cargo flash`, `fastboot flash`, and `flash <image>.bin|hex|elf|uf2|img`. `nvidia-smi` as a query is not matched; neither are ordinary `npm test`, `cargo test` or `pytest`.

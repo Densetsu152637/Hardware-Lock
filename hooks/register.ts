@@ -519,6 +519,7 @@ export const register: Register = (on, options) => {
         startPoll($)
       }
       if (cfg.invalid.length) toast($, `Hardware Lock ignored ${cfg.invalid.length} invalid heavyPatterns entr${cfg.invalid.length === 1 ? 'y' : 'ies'}.`, 12_000)
+      if (l.rejected) toast($, `Hardware Lock ignored the lockRoot option "${l.rejected}": it must be an absolute local path. Using ${l.root}.`, 15_000)
     } catch (err) {
       toast($, `Hardware Lock could not start (${err instanceof Error ? err.message : String(err)}).`, 15_000)
     }
@@ -580,13 +581,15 @@ export const register: Register = (on, options) => {
     const matched = matchHeavy(command, cfg.patterns)
     if (matched === undefined) return next(e)
     let holder: Owner | null = null
+    let at = 0
     try {
       const l = await layout($)
       const snap = await snapshot($, l)
-      holder = holderOf(snap, await $.clock.now())
+      at = await $.clock.now()
+      holder = holderOf(snap, at)
       if (isMine(holder, await $.session.id())) return next(e)
     } catch { /* cannot tell: treat as not holding, so the check is not silently skipped */ }
-    if (cfg.enforce === 'deny') return { deny: DENY_NO_LOCK(matched, holder) }
+    if (cfg.enforce === 'deny') return { deny: DENY_NO_LOCK(matched, holder, at) }
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError === true) return ran
     return { ...ran, context: [...(ran.context ?? []), WARN_NO_LOCK(matched)] } as typeof ran

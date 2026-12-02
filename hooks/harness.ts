@@ -46,7 +46,7 @@ export type World = {
 }
 
 // A POSIX path reaches a Windows test host with the working drive in front of it; drop it.
-const norm = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/home\/)/, '').replace(/\/+$/, '')
+const norm = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/(?:home|srv)\/)/, '').replace(/\/+$/, '')
 const parentsOf = (p: string): string[] => {
   const out: string[] = []
   let at = p.lastIndexOf('/')

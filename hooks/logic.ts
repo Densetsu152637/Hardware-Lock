@@ -110,6 +110,9 @@ export const isHead = (waiters: readonly Waiter[], sessionId: string, now: numbe
 
 // ---- heavy-run patterns -----------------------------------------------------------------------------------------
 
+/** Where a command starts: the line start or after ; & | (, past spaces and VAR=value prefixes. */
+const AT = String.raw`(?:^|[;&|(])\s*(?:\w+=\S*\s+)*`
+
 /** Heavy local runs: benchmarks, GPU and training, stress and soak, emulators, flashing. Fast test commands are not here. */
 export const DEFAULT_PATTERNS: readonly string[] = [
   // benchmarks
@@ -117,7 +120,7 @@ export const DEFAULT_PATTERNS: readonly string[] = [
   String.raw`--benchmark(?!-(?:disable|skip)\b)\b`,
   String.raw`\bhyperfine\b`,
   String.raw`\bcargo\s+(?:\+\S+\s+)?criterion\b`,
-  String.raw`(?:^|[;&|(]\s*)(?:(?:npx|yarn|bunx)\s+|pnpm\s+(?:exec\s+)?)?vitest\s+bench\b`,
+  String.raw`${AT}(?:(?:npx|yarn|bunx)\s+|pnpm\s+(?:exec\s+)?)?vitest\s+bench\b`,
   String.raw`\bgo\s+test\b.*-bench`,
   String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?bench(mark)?s?\b`,
   // GPU and training (nvidia-smi is a query, not a load)
@@ -126,11 +129,11 @@ export const DEFAULT_PATTERNS: readonly string[] = [
   String.raw`(?:^|[\s;&|(])\./\S*train[\w-]*\.py\b`,
   String.raw`\btorchrun\b`,
   String.raw`\baccelerate\s+launch\b`,
-  String.raw`(?:^|[;&|(]\s*)(?:sudo\s+)?deepspeed\b`,
+  String.raw`${AT}(?:sudo\s+)?deepspeed\b`,
   String.raw`\bnvidia-smi\s+(-lgc|-pl|-ac)\b`,
   // run as a command (at the start, or after ; & | or a subshell), not installed or read
-  String.raw`(?:^|[;&|(]\s*)(?:sudo\s+)?(?:\S*[\\/])?llama-bench(?:\.exe)?\b`,
-  String.raw`(?:^|[;&|(]\s*)(?:sudo\s+)?vllm\s+serve\b`,
+  String.raw`${AT}(?:sudo\s+)?(?:\S*[\\/])?llama-bench(?:\.exe)?\b`,
+  String.raw`${AT}(?:sudo\s+)?vllm\s+serve\b`,
   String.raw`\bdocker\s+(?:container\s+)?run\b[^;&|]*--gpus\b`,
   String.raw`\bpython[\d.]*(?:\.exe)?\s+-m\s+torch\.distributed\.(?:run|launch)\b`,
   // stress and soak
@@ -142,7 +145,7 @@ export const DEFAULT_PATTERNS: readonly string[] = [
   String.raw`\bxcrun\s+simctl\s+boot\b`,
   // flashing attached devices
   String.raw`\bespflash\b`,
-  String.raw`(?:^|[;&|(]\s*)(?:sudo\s+)?(?:python[\d.]*(?:\.exe)?\s+(?:-m\s+)?)?esptool(?:\.py)?\b`,
+  String.raw`${AT}(?:sudo\s+)?(?:python[\d.]*(?:\.exe)?\s+(?:-m\s+)?)?esptool(?:\.py)?\b`,
   String.raw`\bavrdude\b`,
   String.raw`\bopenocd\b`,
   String.raw`\bdfu-util\b`,
@@ -174,12 +177,19 @@ export const isWindowsPath = (path: string): boolean => /^[A-Za-z]:[\\/]/.test(p
 
 const fwd = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
 
-export type Layout = { root: string; lock: string; owner: string; waiters: string; isWindows: boolean }
+export type Layout = { root: string; lock: string; owner: string; waiters: string; isWindows: boolean; /** A lockRoot option that was refused (not an absolute local path), so the default folder is used. */ rejected?: string }
 
-/** Paths under `<home>/.claude/hardware-lock`, in forward slashes (the engine's file calls take them on every platform). */
+/**
+ * Paths under `<lockRoot>`, else `<home>/.claude/hardware-lock`, in forward slashes (the engine's file calls take them on
+ * every platform). A lockRoot must be an absolute local path (`C:\\dir` or `C:/dir` on Windows, `/dir` elsewhere): a
+ * relative path, `~`, or a network (UNC) path is refused and the default folder is used, with `rejected` naming it.
+ */
 export const layoutOf = (home: string, lockRoot = ''): Layout => {
-  const root = lockRoot.trim() ? fwd(lockRoot.trim()) : `${fwd(home)}/.claude/hardware-lock`
-  return { root, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`, isWindows: isWindowsPath(lockRoot.trim() || home) }
+  const asked = lockRoot.trim()
+  const isWindows = isWindowsPath(home) || isWindowsPath(asked)
+  const isLocal = isWindows ? /^[A-Za-z]:[\\/]/.test(asked) : /^\/(?!\/)/.test(asked)
+  const root = asked && isLocal ? fwd(asked) : `${fwd(home)}/.claude/hardware-lock`
+  return { root, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`, isWindows, ...(asked && !isLocal ? { rejected: asked } : {}) }
 }
 
 /** The path as the shell commands want it: backslashes on Windows. */
@@ -223,10 +233,11 @@ export const holderText = (o: Owner, now: number): string => {
   return `session ${o.sessionId} holds it for ${o.hardware || 'hardware'}${o.reason ? ` (${o.reason})` : ''}, ${end}`
 }
 
-export const DENY_NO_LOCK = (matched: string, holder?: Owner | null): string =>
+export const DENY_NO_LOCK = (matched: string, holder?: Owner | null, now = 0): string =>
   `${TAG} This command looks like a heavy hardware run (matched ${matched}), and this session does not hold the hardware lock` +
   (holder
-    ? `; it is held by ${holder.sessionId.startsWith('(') ? 'a session whose record is not readable yet' : `session ${holder.sessionId}`} for ${holder.hardware || 'hardware'} until about ${clock(holder.expectedEndAt)}. `
+    ? `; it is held by ${holder.sessionId.startsWith('(') ? 'a session whose record is not readable yet' : `session ${holder.sessionId}`} for ${holder.hardware || 'hardware'}` +
+      `${holder.expectedEndAt > now ? ` until about ${clock(holder.expectedEndAt)}` : `, past its expected end (${clock(holder.expectedEndAt)}) and still alive`}. `
     : '. ') +
   'Call the hardware_lock tool with action "acquire" (hardware: what you will load, reason, expectedMinutes) and run the command only once it returns acquired: true. ' +
   'If it says another session holds the lock, do other ready work meanwhile; you are queued and will be told when the lock frees. Call action "release" when the run is done.'
