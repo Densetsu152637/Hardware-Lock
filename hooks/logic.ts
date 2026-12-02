@@ -111,7 +111,7 @@ export const isHead = (waiters: readonly Waiter[], sessionId: string, now: numbe
 // ---- heavy-run patterns -----------------------------------------------------------------------------------------
 
 /** Where a command starts: the line start or after ; & | (, past spaces and VAR=value prefixes. */
-const AT = String.raw`(?:^|[;&|(])\s*(?:\w+=\S*\s+)*`
+const AT = String.raw`(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*`
 
 /** Heavy local runs: benchmarks, GPU and training, stress and soak, emulators, flashing. Fast test commands are not here. */
 export const DEFAULT_PATTERNS: readonly string[] = [
@@ -137,8 +137,10 @@ export const DEFAULT_PATTERNS: readonly string[] = [
   String.raw`\bdocker\s+(?:container\s+)?run\b[^;&|]*--gpus\b`,
   String.raw`\bpython[\d.]*(?:\.exe)?\s+-m\s+torch\.distributed\.(?:run|launch)\b`,
   // stress and soak
-  String.raw`\bstress-ng\b`,
-  String.raw`\b(stress|soak|load)[-_ ]test(s|ing)?\b`,
+  // load generators run as commands, and stress/soak/load test scripts; not the English phrase
+  String.raw`${AT}(?:sudo\s+)?(?:stress-ng|stress|locust|wrk|ab\s+-n|(?:k6|artillery)\s+run|vegeta\s+attack)(?![\w-])`,
+  String.raw`\b(?:npm\s+run|pnpm(?:\s+run)?|yarn(?:\s+run)?|bun\s+run)\s+(?:stress|soak|load)[-:]?tests?\b`,
+  String.raw`\b(?:stress|soak|load)[-_]test\.(?:py|sh|ps1|js|ts)\b`,
   // emulators and simulators
   String.raw`\bemulator(\.exe)?\s+(-avd|@)`,
   String.raw`\bflutter\s+run\b`,
@@ -167,9 +169,62 @@ export const parsePatterns = (option: string): { patterns: RegExp[]; invalid: st
   return { patterns, invalid }
 }
 
-/** The first pattern the command matches, as its source, or undefined. */
-export const matchHeavy = (command: string, patterns: readonly RegExp[]): string | undefined =>
-  patterns.find(p => p.test(command))?.source
+/** A quoted string directly after these is a command that runs: \`bash -c "..."\`, \`python -c '...'\`, \`powershell -Command "..."\`, \`node -e "..."\`. */
+const RUNS_QUOTE = /(?:^|\s)(?:-[A-Za-z]*c|-Command|-e)\s*$/i
+
+/**
+ * The command with prose removed, so that words in text do not look like a run: heredoc bodies (\`<<EOF\`, \`<<'EOF'\`,
+ * \`<<-EOF\`), PowerShell here-strings (\`@' ... '@\`, \`@" ... "@\`) and the contents of quoted strings go, the command words
+ * stay. A quoted argument that directly follows -c, -Command or -e is a command that runs, so it is kept. Anything not
+ * well formed (an unclosed quote or heredoc) returns the text unchanged: matching the raw text is the safe side.
+ */
+export const stripProse = (command: string): string => {
+  let text = command.replace(/\r\n/g, '\n')
+  // Here-documents: remove the body and its closing line, keep the line that opens them.
+  for (let from = 0; ;) {
+    const open = /(?<!<)<<(-?)[ \t]*(['"]?)([A-Za-z_]\w*)\2/g
+    open.lastIndex = from
+    const m = open.exec(text)
+    if (!m) break
+    const bodyAt = text.indexOf('\n', m.index + m[0].length)
+    if (bodyAt < 0) return command
+    const lines = text.slice(bodyAt + 1).split('\n')
+    const end = lines.findIndex(l => (m[1] ? l.trimStart() : l) === m[3])
+    if (end < 0) return command
+    const after = bodyAt + 1 + lines.slice(0, end + 1).join('\n').length
+    text = text.slice(0, bodyAt + 1) + text.slice(after + 1)
+    from = bodyAt + 1
+  }
+  // PowerShell here-strings.
+  for (let from = 0; ;) {
+    const open = /@(['"])[ \t]*\n/g
+    open.lastIndex = from
+    const m = open.exec(text)
+    if (!m) break
+    const close = text.indexOf(`\n${m[1]}@`, m.index + m[0].length - 1)
+    if (close < 0) return command
+    text = text.slice(0, m.index + m[0].length) + text.slice(close + 1)
+    from = m.index + m[0].length + 2
+  }
+  // Quoted strings.
+  let out = ''
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i] as string
+    if (c !== '"' && c !== "'") { out += c; continue }
+    let j = i + 1
+    while (j < text.length && text[j] !== c) j += text[j] === '\\' && c === '"' ? 2 : 1
+    if (j >= text.length) return command
+    out += RUNS_QUOTE.test(out) ? text.slice(i + 1, j) : ''
+    i = j
+  }
+  return out
+}
+
+/** The first pattern the command matches (prose removed first), as its source, or undefined. */
+export const matchHeavy = (command: string, patterns: readonly RegExp[]): string | undefined => {
+  const text = stripProse(command)
+  return patterns.find(p => p.test(text))?.source
+}
 
 // ---- paths and commands -----------------------------------------------------------------------------------------
 
