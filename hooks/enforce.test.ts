@@ -1,0 +1,125 @@
+import { expect, test } from 'claude-code/testing'
+
+import { bash, holdAs, lock, rig, shell } from './harness'
+
+const HEAVY = [
+  'cargo bench --bench parse',
+  'hyperfine "./target/release/app"',
+  'go test ./... -bench=.',
+  'python train.py --epochs 3',
+  'torchrun --nproc_per_node=2 main.py',
+  'accelerate launch run.py',
+  'stress-ng --cpu 8 --timeout 60s',
+  'emulator -avd Pixel_8',
+  'flutter run -d emulator-5554',
+  'esptool.py --port COM3 write_flash 0x0 fw.bin',
+  'avrdude -c usbasp -p m328p -U flash:w:main.hex',
+  'pytest tests/ --benchmark-only',
+]
+
+const ORDINARY = [
+  'npm test',
+  'cargo test --workspace',
+  'cargo build --release',
+  'pytest -q',
+  'git commit -m "tidy the notes"',
+  'nvidia-smi',
+  'ls -la',
+  'go test ./...',
+  'npx tsc -p .',
+]
+
+test('enforce: heavy commands are denied with instructions while the session does not hold the lock', async ($, on) => {
+  const seen = shell(on)
+  await rig($, on)
+  for (const command of HEAVY) {
+    const done = await bash($, command)
+    expect(done.deny, command).toContain('hardware_lock')
+    expect(done.deny, command).toContain('acquire')
+  }
+  expect(seen.ran).toEqual([])
+})
+
+test('enforce: PowerShell is checked as Bash is', async ($, on) => {
+  const seen = shell(on)
+  await rig($, on)
+  expect((await bash($, 'cargo bench', 'PowerShell')).deny).toContain('hardware_lock')
+  expect(seen.ran).toEqual([])
+})
+
+test('enforce: ordinary commands pass untouched', async ($, on) => {
+  const seen = shell(on)
+  await rig($, on)
+  for (const command of ORDINARY) expect((await bash($, command)).deny, command).toBeUndefined()
+  expect(seen.ran).toEqual(ORDINARY)
+})
+
+test('enforce: with the lock this session may run a heavy command', async ($, on) => {
+  const seen = shell(on)
+  await rig($, on)
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'train' })
+  const done = await bash($, 'python train.py')
+  expect(done.deny).toBeUndefined()
+  expect(seen.ran).toEqual(['python train.py'])
+})
+
+test('enforce: a lock held by another session does not let this one through', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  holdAs(w, 'other', 1_000)
+  expect((await bash($, 'cargo bench')).deny).toContain('hardware_lock')
+})
+
+test('enforce: after release the next heavy command is denied again', async ($, on) => {
+  shell(on)
+  await rig($, on)
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'release' })
+  expect((await bash($, 'cargo bench')).deny).toContain('hardware_lock')
+})
+
+test('enforce: a subagent of the session counts as the session', async ($, on) => {
+  shell(on)
+  await rig($, on)
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const done = (await $.tool.call({ tool: 'Bash', command: 'cargo bench', agentId: 'a1' } as never)) as { deny?: string }
+  expect(done.deny).toBeUndefined()
+})
+
+test('enforce off: nothing is checked, the tool still works', { options: { enforce: 'off' } }, async ($, on) => {
+  const seen = shell(on)
+  await rig($, on)
+  expect((await bash($, 'cargo bench')).deny).toBeUndefined()
+  expect(seen.ran).toEqual(['cargo bench'])
+  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
+})
+
+test('enforce warn: the heavy command runs, with a reminder attached', { options: { enforce: 'warn' } }, async ($, on) => {
+  const seen = shell(on)
+  await rig($, on)
+  const done = await bash($, 'cargo bench')
+  expect(done.deny).toBeUndefined()
+  expect(seen.ran).toEqual(['cargo bench'])
+  expect(JSON.stringify(done.context)).toContain('hardware lock')
+})
+
+test('enforce warn: no reminder with the lock, none for an ordinary command', { options: { enforce: 'warn' } }, async ($, on) => {
+  shell(on)
+  await rig($, on)
+  expect((await bash($, 'npm test')).context).toBeUndefined()
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  expect((await bash($, 'cargo bench')).context).toBeUndefined()
+})
+
+test('heavyPatterns: a value replaces the built-in set; lines and semicolons both separate', { options: { heavyPatterns: 'make\\s+perf\n\\bmy-rig\\b; render-farm' } }, async ($, on) => {
+  shell(on)
+  await rig($, on)
+  for (const command of ['make perf', 'my-rig --go', 'render-farm submit']) expect((await bash($, command)).deny, command).toContain('hardware_lock')
+  expect((await bash($, 'cargo bench')).deny).toBeUndefined()
+})
+
+test('heavyPatterns: an invalid regex is ignored, the rest still apply', { options: { heavyPatterns: '(unclosed; hot-loop' } }, async ($, on) => {
+  const w = (shell(on), await rig($, on))
+  expect((await bash($, 'hot-loop now')).deny).toContain('hardware_lock')
+  expect(w.toasts.some(t => t.includes('invalid'))).toBe(true)
+})

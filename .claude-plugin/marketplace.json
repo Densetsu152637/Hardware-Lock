@@ -1,0 +1,13 @@
+{
+  "name": "hardware-lock",
+  "owner": {
+    "name": "Densetsu152637"
+  },
+  "description": "hardware-lock: a Claude Code mod that gives the machine one lease for heavy hardware runs, shared by every session, so sessions queue without messaging each other.",
+  "plugins": [
+    {
+      "name": "hardware-lock",
+      "source": "./"
+    }
+  ]
+}

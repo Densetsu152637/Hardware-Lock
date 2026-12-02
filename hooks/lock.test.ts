@@ -1,0 +1,173 @@
+import { expect, test } from 'claude-code/testing'
+
+import { HOME_POSIX, MIN, NOW, SID, freeLock, holdAs, lock, ownerOf, rig, shell, waiterFile } from './harness'
+
+test('acquire: a free lock is taken; owner.json names this session, and mkdir made it exclusively', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  const got = await lock($, { action: 'acquire', hardware: 'GPU', reason: 'bench run', expectedMinutes: 10 })
+  expect(got.acquired).toBe(true)
+  const owner = ownerOf(w)
+  expect(owner?.sessionId).toBe(SID)
+  expect(owner?.hardware).toBe('GPU')
+  expect(JSON.parse(w.files.get(w.owner) as string)).toMatchObject({ reason: 'bench run', acquiredAt: NOW, expectedEndAt: NOW + 10 * MIN, heartbeatAt: NOW })
+  expect(w.ran.some(c => c.startsWith('cmd /c mkdir') && c.endsWith('hardware-lock\\lock'))).toBe(true)
+  expect(w.statuses.at(-1)).toContain('GPU')
+})
+
+test('acquire: held by a live other session returns the holder, registers a waiter, and leaves the lock alone', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  holdAs(w, 'other', 10_000)
+  const got = await lock($, { action: 'acquire', hardware: 'Android emulator', reason: 'ui tests' })
+  expect(got.acquired).toBe(false)
+  expect(got.holder).toMatchObject({ sessionId: 'other', hardware: 'GPU', reason: 'training' })
+  expect(got.queued).toBe(true)
+  expect(ownerOf(w)?.sessionId).toBe('other')
+  expect(waiterFile(w, SID)).toMatchObject({ sessionId: SID, hardware: 'Android emulator', registeredAt: NOW })
+})
+
+test('acquire: two sessions racing, the one whose mkdir comes second loses', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  w.beforeMkdir = () => holdAs(w, 'rival')
+  const got = await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  expect(got.acquired).toBe(false)
+  expect(got.holder.sessionId).toBe('rival')
+  expect(ownerOf(w)?.sessionId).toBe('rival')
+})
+
+test('acquire: asking again while holding is a refresh, not a second lock', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'a', expectedMinutes: 5 })
+  const again = await lock($, { action: 'acquire', hardware: 'GPU', reason: 'b', expectedMinutes: 40 })
+  expect(again.acquired).toBe(true)
+  expect(JSON.parse(w.files.get(w.owner) as string)).toMatchObject({ reason: 'b', expectedEndAt: NOW + 40 * MIN })
+})
+
+test('stale: a holder with no heartbeat for over 2 minutes is taken over through a tombstone rename', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  holdAs(w, 'dead', 3 * MIN)
+  const got = await lock($, { action: 'acquire', hardware: 'GPU', reason: 'take over' })
+  expect(got.acquired).toBe(true)
+  expect(ownerOf(w)?.sessionId).toBe(SID)
+  expect(w.ran.some(c => c.startsWith('cmd /c move') && c.includes('stale-'))).toBe(true)
+  expect([...w.dirs.keys()].filter(d => d.includes('stale-'))).toEqual([])
+})
+
+test('stale: a heartbeat 100 s old is still live', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  holdAs(w, 'slow', 100_000)
+  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(false)
+})
+
+test('stale: a lock directory with no owner.json is a holder mid-creation until it is 2 minutes old', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  w.dirs.set(w.lock, NOW - 10_000)
+  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(false)
+  freeLock(w)
+  w.dirs.set(w.lock, NOW - 3 * MIN)
+  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
+  expect(ownerOf(w)?.sessionId).toBe(SID)
+})
+
+test('heartbeat: the holder refreshes heartbeatAt every 30 seconds, keeping the lock live past 2 minutes', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'long run', expectedMinutes: 60 })
+  await w.clock.advance(31_000)
+  expect(ownerOf(w)?.heartbeatAt).toBe(NOW + 30_000)
+  await w.clock.advance(5 * MIN)
+  expect(ownerOf(w)?.heartbeatAt).toBeGreaterThan(NOW + 5 * MIN - 31_000)
+  expect(ownerOf(w)?.sessionId).toBe(SID)
+  expect(w.files.has(`${w.lock}/owner.tmp`)).toBe(false)
+})
+
+test('heartbeat: a lock cleared by someone else is noticed, not recreated, and the model is told', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  freeLock(w)
+  await w.clock.advance(31_000)
+  expect(w.dirs.has(w.lock)).toBe(false)
+  expect(w.session.appended().length).toBe(1)
+  await w.clock.advance(5 * MIN)
+  expect(w.session.appended().length).toBe(1)
+})
+
+test('release: the holder frees the lock and the heartbeat stops', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const out = await lock($, { action: 'release' })
+  expect(out.released).toBe(true)
+  expect(w.dirs.has(w.lock)).toBe(false)
+  const before = w.ran.length
+  await w.clock.advance(2 * MIN)
+  expect(w.ran.length).toBe(before)
+})
+
+test('release: a session that does not hold the lock cannot release another one\'s', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  holdAs(w, 'other', 5_000)
+  const out = await lock($, { action: 'release' })
+  expect(out.released).toBe(false)
+  expect(out.holder.sessionId).toBe('other')
+  expect(ownerOf(w)?.sessionId).toBe('other')
+})
+
+test('release: nothing held is not an error', async ($, on) => {
+  shell(on)
+  await rig($, on)
+  expect((await lock($, { action: 'release' })).released).toBe(false)
+})
+
+test('status: shows the holder and the live waiters', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  holdAs(w, 'other', 5_000)
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const st = await lock($, { action: 'status' })
+  expect(st.held).toBe(true)
+  expect(st.heldByThisSession).toBe(false)
+  expect(st.holder.sessionId).toBe('other')
+  expect(st.waiters.map((x: { sessionId: string }) => x.sessionId)).toEqual([SID])
+})
+
+test('session end: releases the lock this session holds and drops its waiter entry', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await $.session.end({ sessionId: SID, reason: 'other' } as never)
+  expect(w.dirs.has(w.lock)).toBe(false)
+  holdAs(w, 'other', 1000)
+  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  expect(waiterFile(w, SID)).toBeDefined()
+  await $.session.end({ sessionId: SID, reason: 'other' } as never)
+  expect(waiterFile(w, SID)).toBeUndefined()
+  expect(ownerOf(w)?.sessionId).toBe('other')
+})
+
+test('posix: the lock root is created first and the lock with a plain mkdir', async ($, on) => {
+  shell(on)
+  const w = await rig($, on, { home: HOME_POSIX })
+  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
+  expect(w.ran).toContain('mkdir -p /home/me/.claude/hardware-lock')
+  expect(w.ran).toContain('mkdir /home/me/.claude/hardware-lock/lock')
+  await lock($, { action: 'release' })
+  expect(w.dirs.has(w.lock)).toBe(false)
+})
+
+test('a resumed session that already holds the lock keeps heartbeating it', async ($, on) => {
+  shell(on)
+  const w = await rig($, on, { start: false })
+  holdAs(w, SID, 10_000)
+  await $.session.start({ source: 'resume', cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await w.clock.advance(31_000)
+  expect(ownerOf(w)?.heartbeatAt).toBe(NOW + 30_000)
+})

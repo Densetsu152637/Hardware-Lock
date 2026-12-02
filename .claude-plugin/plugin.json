@@ -1,0 +1,31 @@
+{
+  "name": "hardware-lock",
+  "version": "0.1.0",
+  "description": "Hardware Lock: a machine-wide lease for heavy local runs (benchmarks, GPU and training jobs, stress tests, emulators, attached devices). A session acquires it with the hardware_lock tool before such a run, other sessions are told it is held and wait without spending turns, and the one waiting is woken when it frees. A stale holder (no heartbeat for 2 minutes) is taken over. A tool.call hook refuses heavy-looking Bash and PowerShell commands while the session does not hold the lock.",
+  "author": {
+    "name": "Densetsu152637",
+    "url": "https://github.com/Densetsu152637"
+  },
+  "userConfig": {
+    "enforce": {
+      "type": "string",
+      "title": "Enforcement",
+      "description": "deny: a Bash or PowerShell command that matches a heavy-run pattern is refused while this session does not hold the hardware lock, with instructions to acquire it. warn: the command runs, with a reminder. off: no check; the hardware_lock tool and /hwlock still work.",
+      "default": "deny",
+      "options": [
+        "deny",
+        "warn",
+        "off"
+      ]
+    },
+    "heavyPatterns": {
+      "type": "string",
+      "title": "Heavy-run patterns",
+      "description": "Regular expressions (case-insensitive), separated by newlines or semicolons, tested against each Bash and PowerShell command. Empty: the built-in set for benchmarks (cargo bench, hyperfine, go test -bench), GPU training (train.py, torchrun, accelerate launch), stress and soak runs, emulators (emulator -avd, flutter run) and flashing (esptool, avrdude, fastboot flash). A value here replaces the built-in set.",
+      "default": ""
+    }
+  },
+  "homepage": "https://github.com/Densetsu152637/Hardware-Lock",
+  "repository": "https://github.com/Densetsu152637/Hardware-Lock",
+  "license": "MIT"
+}

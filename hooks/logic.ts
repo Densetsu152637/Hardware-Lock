@@ -1,0 +1,215 @@
+// Pure logic of Hardware Lock: shapes, staleness, pattern matching and the texts the model reads. No engine calls.
+
+export const TAG = '[Hardware Lock]'
+
+/** The holder rewrites `heartbeatAt` this often. */
+export const HEARTBEAT_MS = 30_000
+/** A lock whose heartbeat is older than this is stale and may be taken over; the same bound applies to a waiter. */
+export const STALE_MS = 2 * 60_000
+/** A waiting session looks at the lock this often (a file read; no model tokens). */
+export const POLL_MS = 15_000
+/** The longest a session may say it will hold the lock; a longer `expectedMinutes` is cut to it. */
+export const MAX_EXPECTED_MIN = 24 * 60
+export const DEFAULT_EXPECTED_MIN = 30
+
+export type Owner = {
+  sessionId: string
+  hardware: string
+  reason: string
+  acquiredAt: number
+  expectedEndAt: number
+  heartbeatAt: number
+}
+
+export type Waiter = {
+  sessionId: string
+  hardware: string
+  reason: string
+  /** Queue order: the earliest live waiter is woken first. */
+  registeredAt: number
+  /** Refreshed at every poll while waiting; stops once the waiter has been woken, so it ages out unless it acquires. */
+  heartbeatAt: number
+  /** Set when this waiter was told the lock is free. */
+  notifiedAt?: number
+}
+
+const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+const str = (v: unknown): v is string => typeof v === 'string'
+
+export const parseOwner = (text: string): Owner | null => {
+  try {
+    const o = JSON.parse(text) as Partial<Owner> | null
+    if (o && typeof o === 'object' && str(o.sessionId) && num(o.heartbeatAt) && num(o.acquiredAt)) {
+      return {
+        sessionId: o.sessionId,
+        hardware: str(o.hardware) ? o.hardware : '',
+        reason: str(o.reason) ? o.reason : '',
+        acquiredAt: o.acquiredAt,
+        expectedEndAt: num(o.expectedEndAt) ? o.expectedEndAt : o.acquiredAt,
+        heartbeatAt: o.heartbeatAt,
+      }
+    }
+  } catch { /* not JSON */ }
+  return null
+}
+
+export const parseWaiter = (text: string): Waiter | null => {
+  try {
+    const w = JSON.parse(text) as Partial<Waiter> | null
+    if (w && typeof w === 'object' && str(w.sessionId) && num(w.registeredAt) && num(w.heartbeatAt)) {
+      return {
+        sessionId: w.sessionId,
+        hardware: str(w.hardware) ? w.hardware : '',
+        reason: str(w.reason) ? w.reason : '',
+        registeredAt: w.registeredAt,
+        heartbeatAt: w.heartbeatAt,
+        notifiedAt: num(w.notifiedAt) ? w.notifiedAt : undefined,
+      }
+    }
+  } catch { /* not JSON */ }
+  return null
+}
+
+/**
+ * A lock is stale when its owner's heartbeat is older than STALE_MS. A lock directory with no readable owner is a
+ * holder caught between creating the directory and writing `owner.json`, so it is stale only once the directory itself
+ * is older than STALE_MS (`dirMtime`); with no time known it is not stale.
+ */
+export const isStale = (owner: Owner | null, dirMtime: number | undefined, now: number): boolean => {
+  if (owner) return now - owner.heartbeatAt > STALE_MS
+  return dirMtime !== undefined && now - dirMtime > STALE_MS
+}
+
+export const isLiveWaiter = (w: Waiter, now: number): boolean => now - w.heartbeatAt <= STALE_MS
+
+/** Live waiters in queue order. */
+export const queueOf = (waiters: readonly Waiter[], now: number): Waiter[] =>
+  waiters.filter(w => isLiveWaiter(w, now)).sort((a, b) => a.registeredAt - b.registeredAt || a.sessionId.localeCompare(b.sessionId))
+
+/** Whether `sessionId` is first in line: no live waiter ahead of it. */
+export const isHead = (waiters: readonly Waiter[], sessionId: string, now: number): boolean => {
+  const q = queueOf(waiters, now)
+  return q.length === 0 || q[0]?.sessionId === sessionId
+}
+
+// ---- heavy-run patterns -----------------------------------------------------------------------------------------
+
+/** Heavy local runs: benchmarks, GPU and training, stress and soak, emulators, flashing. Fast test commands are not here. */
+export const DEFAULT_PATTERNS: readonly string[] = [
+  // benchmarks
+  String.raw`\bcargo\s+bench\b`,
+  String.raw`--benchmark\b`,
+  String.raw`\bhyperfine\b`,
+  String.raw`\bgo\s+test\b.*-bench`,
+  String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?bench(mark)?s?\b`,
+  // GPU and training (nvidia-smi is a query, not a load)
+  String.raw`\btrain[\w-]*\.py\b`,
+  String.raw`\btorchrun\b`,
+  String.raw`\baccelerate\s+launch\b`,
+  String.raw`\bdeepspeed\b`,
+  String.raw`\bnvidia-smi\s+(-lgc|-pl|-ac)\b`,
+  // stress and soak
+  String.raw`\bstress-ng\b`,
+  String.raw`\b(stress|soak|load)[-_ ]test(s|ing)?\b`,
+  // emulators and simulators
+  String.raw`\bemulator(\.exe)?\s+(-avd|@)`,
+  String.raw`\bflutter\s+run\b`,
+  String.raw`\bxcrun\s+simctl\s+boot\b`,
+  // flashing attached devices
+  String.raw`\bespflash\b`,
+  String.raw`\besptool(\.py)?\b`,
+  String.raw`\bavrdude\b`,
+  String.raw`\bopenocd\b`,
+  String.raw`\bdfu-util\b`,
+  String.raw`\bprobe-rs\b`,
+  String.raw`\bcargo\s+flash\b`,
+  String.raw`\bfastboot\s+flash\b`,
+  String.raw`\bflash\s+\S*\.(bin|hex|elf|uf2|img)\b`,
+]
+
+/** The patterns of the option: split on newlines and semicolons, blanks dropped; an empty option is the built-in set. */
+export const parsePatterns = (option: string): { patterns: RegExp[]; invalid: string[] } => {
+  const texts = option.split(/[\r\n;]+/).map(t => t.trim()).filter(Boolean)
+  const source = texts.length > 0 ? texts : [...DEFAULT_PATTERNS]
+  const patterns: RegExp[] = []
+  const invalid: string[] = []
+  for (const text of source) {
+    try { patterns.push(new RegExp(text, 'i')) } catch { invalid.push(text) }
+  }
+  return { patterns, invalid }
+}
+
+/** The first pattern the command matches, as its source, or undefined. */
+export const matchHeavy = (command: string, patterns: readonly RegExp[]): string | undefined =>
+  patterns.find(p => p.test(command))?.source
+
+// ---- paths and commands -----------------------------------------------------------------------------------------
+
+export const isWindowsPath = (path: string): boolean => /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')
+
+const fwd = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
+
+export type Layout = { root: string; lock: string; owner: string; waiters: string; isWindows: boolean }
+
+/** Paths under `<home>/.claude/hardware-lock`, in forward slashes (the engine's file calls take them on every platform). */
+export const layoutOf = (home: string): Layout => {
+  const root = `${fwd(home)}/.claude/hardware-lock`
+  return { root, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`, isWindows: isWindowsPath(home) }
+}
+
+/** The path as the shell commands want it: backslashes on Windows. */
+export const native = (path: string, isWindows: boolean): string => (isWindows ? path.replace(/\//g, '\\') : path)
+
+export const waiterPath = (l: Layout, sessionId: string): string => `${l.waiters}/${safeId(sessionId)}.json`
+export const safeId = (id: string): string => id.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128) || '_'
+
+/** Exclusive create: succeeds for exactly one of any number of concurrent callers, and fails if the path exists. */
+export const mkdirArgv = (path: string, isWindows: boolean): string[] =>
+  isWindows ? ['cmd', '/c', 'mkdir', native(path, true)] : ['mkdir', path]
+
+/** Renames `from` to `to`; `overwrite` replaces an existing file (never use it for directories). */
+export const moveArgv = (from: string, to: string, isWindows: boolean, overwrite = false): string[] =>
+  isWindows
+    ? ['cmd', '/c', 'move', ...(overwrite ? ['/y'] : []), native(from, true), native(to, true)]
+    : ['mv', ...(overwrite ? ['-f'] : []), from, to]
+
+export const removeDirArgv = (path: string, isWindows: boolean): string[] =>
+  isWindows ? ['cmd', '/c', 'rmdir', '/s', '/q', native(path, true)] : ['rm', '-rf', path]
+
+export const removeFileArgv = (path: string, isWindows: boolean): string[] =>
+  isWindows ? ['cmd', '/c', 'del', '/f', '/q', native(path, true)] : ['rm', '-f', path]
+
+// ---- texts ------------------------------------------------------------------------------------------------------
+
+export const clock = (ms: number): string => {
+  const d = new Date(ms)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+export const minutes = (ms: number): string => {
+  const m = Math.max(Math.round(ms / 60_000), 0)
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`
+}
+
+export const holderText = (o: Owner, now: number): string => {
+  const left = o.expectedEndAt - now
+  const end = left > 0 ? `expected to finish in about ${minutes(left)} (${clock(o.expectedEndAt)})` : `past its expected end (${clock(o.expectedEndAt)}) and still alive`
+  return `session ${o.sessionId} holds it for ${o.hardware || 'hardware'}${o.reason ? ` (${o.reason})` : ''}, ${end}`
+}
+
+export const DENY_NO_LOCK = (matched: string): string =>
+  `${TAG} This command looks like a heavy hardware run (matched ${matched}), and this session does not hold the hardware lock. ` +
+  'Call the hardware_lock tool with action "acquire" (hardware: what you will load, reason, expectedMinutes) and run the command only once it returns acquired: true. ' +
+  'If it says another session holds the lock, do other ready work meanwhile; you are queued and will be told when the lock frees. Call action "release" when the run is done.'
+
+export const WARN_NO_LOCK = (matched: string): string =>
+  `${TAG} This command looks like a heavy hardware run (matched ${matched}) and this session does not hold the hardware lock. ` +
+  'Acquire it first with the hardware_lock tool (action "acquire") and release it when done, so concurrent sessions do not skew each other\'s measurements.'
+
+export const FREED_PROMPT =
+  `${TAG} The hardware lock you waited for is free. Acquire it now with the hardware_lock tool (action "acquire") and continue the run you were holding for; ` +
+  'if another session took it first, keep working on other ready tasks and you will be told again. Release it when the run is done.'
+
+export const FREED_NOTE =
+  `${TAG} The hardware lock you waited for is now free. When you reach the run that needs it, call hardware_lock with action "acquire"; release it when the run is done.`
