@@ -171,3 +171,13 @@ test('a resumed session that already holds the lock keeps heartbeating it', asyn
   await w.clock.advance(31_000)
   expect(ownerOf(w)?.heartbeatAt).toBe(NOW + 30_000)
 })
+
+test('lockRoot: the lock and its queue live under the configured folder, spaces and all', { options: { lockRoot: 'C:/Temp/hw lock' } }, async ($, on) => {
+  shell(on)
+  const w = await rig($, on, { lockRoot: 'C:/Temp/hw lock' })
+  expect(w.lock).toBe('C:/Temp/hw lock/lock')
+  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
+  expect(ownerOf(w)?.sessionId).toBe(SID)
+  expect(w.ran.some(c => c.startsWith('cmd /c mkdir') && c.endsWith('lock') && c.includes('hw lock'))).toBe(true)
+  expect([...w.files.keys(), ...w.dirs.keys()].filter(p => p.includes('.claude'))).toEqual([])
+})

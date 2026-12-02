@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { bash, holdAs, lock, rig, shell } from './harness'
+import { clock } from './logic'
+import { MIN, NOW, bash, freeLock, holdAs, lock, rig, shell } from './harness'
 
 const HEAVY = [
   'cargo bench --bench parse',
@@ -15,6 +16,15 @@ const HEAVY = [
   'esptool.py --port COM3 write_flash 0x0 fw.bin',
   'avrdude -c usbasp -p m328p -U flash:w:main.hex',
   'pytest tests/ --benchmark-only',
+  './build/bin/llama-bench -m model.gguf',
+  'cd repo && llama-bench -m model.gguf',
+  'docker run --rm --gpus all nvidia/cuda nvidia-smi',
+  'python -m torch.distributed.run --nproc_per_node=2 main.py',
+  'npx vitest bench',
+  'pnpm vitest bench --run',
+  'cargo criterion',
+  'cargo +nightly criterion --bench parse',
+  'vllm serve meta-llama/Llama-3-8B',
   'cargo +nightly bench',
   'python3 -u scripts/train_model.py --lr 1e-4',
   './train.py',
@@ -41,6 +51,16 @@ const ORDINARY = [
   'git diff -- scripts/train_model.py',
   'pip install deepspeed',
   'pip install esptool',
+  'pip install vllm',
+  'pip install llama-cpp-python',
+  'cat llama-bench.md',
+  'git add vitest.config.ts',
+  'npm install --save-dev vitest',
+  'cargo install cargo-criterion',
+  'cat docs/vllm-serve.md',
+  'docker run --rm hello-world',
+  'docker build -t app .',
+  'vitest run',
   'python -m pip install esptool',
 ]
 
@@ -82,7 +102,11 @@ test('enforce: a lock held by another session does not let this one through', as
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 1_000)
-  expect((await bash($, 'cargo bench')).deny).toContain('hardware_lock')
+  const deny = (await bash($, 'cargo bench')).deny as string
+  expect(deny).toContain('hardware_lock')
+  expect(deny).toContain(`held by session other for GPU until about ${clock(NOW + 20 * MIN)}`)
+  freeLock(w)
+  expect(((await bash($, 'cargo bench')).deny as string)).not.toContain('held by')
 })
 
 test('enforce: after release the next heavy command is denied again', async ($, on) => {

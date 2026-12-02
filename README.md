@@ -20,9 +20,10 @@ Set in the plugin's settings.
 | Option | Default | Meaning |
 | - | - | - |
 | `enforce` | `deny` | `deny`: a heavy command is refused while the session does not hold the lock. `warn`: it runs, with a reminder. `off`: no check (the tool and `/hwlock` still work). |
+| `lockRoot` | empty | Folder for the lock and the waiter queue. Empty: `.claude/hardware-lock` under your home folder. Every session that should share the lock needs the same value. |
 | `heavyPatterns` | empty | Regular expressions (case-insensitive), separated by newlines or `;`, tested against each Bash and PowerShell command. Empty uses the built-in set; a value replaces it. An invalid entry is ignored, with a toast. |
 
-The built-in set covers `cargo bench`, `--benchmark`, `hyperfine`, `go test ... -bench`, `npm run bench`, `train*.py`, `torchrun`, `accelerate launch`, `deepspeed`, `stress-ng`, `stress test` and `soak test`, `emulator -avd`, `flutter run`, `espflash`, `esptool`, `avrdude`, `openocd`, `dfu-util`, `probe-rs`, `cargo flash`, `fastboot flash`, and `flash <image>.bin|hex|elf|uf2|img`. `nvidia-smi` as a query is not matched; neither are ordinary `npm test`, `cargo test` or `pytest`.
+The built-in set covers `cargo bench`, `--benchmark`, `hyperfine`, `go test ... -bench`, `npm run bench`, `train*.py`, `torchrun`, `accelerate launch`, `deepspeed`, `cargo criterion`, `vitest bench`, `llama-bench`, `vllm serve`, `docker run --gpus`, `python -m torch.distributed.run`, `stress-ng`, `stress test` and `soak test`, `emulator -avd`, `flutter run`, `espflash`, `esptool`, `avrdude`, `openocd`, `dfu-util`, `probe-rs`, `cargo flash`, `fastboot flash`, and `flash <image>.bin|hex|elf|uf2|img`. `nvidia-smi` as a query is not matched; neither are ordinary `npm test`, `cargo test` or `pytest`.
 
 ## The tool
 
@@ -64,6 +65,18 @@ Waiters are files under `~/.claude/hardware-lock/waiters/`; the earliest live wa
 
 ## Development
 
-Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` checks the manifests and type-checks the hooks. Type declarations are laid in `.claude-plugin/types/` by the engine and are not committed.
+Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` checks the manifests and type-checks the hooks. Type declarations are laid in `.claude-plugin/types/` by the engine and are not committed. The tests run against an in-memory file system and process runner, so the real `cmd` and file-system behaviour is covered only by the manual check below.
+
+### Manual two-session smoke check (Windows)
+
+Use a scratch lock folder so your real lock is untouched: set the `lockRoot` option to a path with a space, for example `C:\Temp\hw lock test`, in both sessions (the same value in each), then restart or reload them. Without `lockRoot` the folder is `.claude\hardware-lock` under `USERPROFILE`, and the only way to move that is to redirect `USERPROFILE`, which also moves Claude Code's own configuration folder; prefer `lockRoot`.
+
+1. Start two Claude Code sessions, A and B, with the mod loaded. In each, run `/hwlock`: both report the lock free and the same root.
+2. Ask both to call `hardware_lock` with `acquire` at about the same time. Exactly one gets `acquired: true`; the other gets `acquired: false` with the holder and `queued: true`. `/hwlock` in either shows one holder and one waiter.
+3. In the loser, run a command that matches a heavy pattern (for example `cargo bench`): it is refused. In the winner the same command is allowed.
+4. Have the winner call `release`. Within about 15 seconds the loser is woken (a note if a turn is running, a prompt if idle) and can acquire.
+5. With the loser now holding the lock, end its process from Task Manager (kill, not `/exit`). In the other session, queue with `acquire`; after about 2 minutes the waiter is woken and takes the lock over. Check that the lock folder holds no `stale-*` directory a minute or so later.
+6. With one session holding the lock, type `/hwlock break` in the other, in the desktop app: the lock is cleared, and the holder is told it lost the lock at its next heartbeat (within 30 seconds).
+7. Close both sessions normally and confirm the lock folder has no `lock` directory.
 
 MIT licensed.

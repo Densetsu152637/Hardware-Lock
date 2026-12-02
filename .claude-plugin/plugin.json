@@ -18,6 +18,12 @@
         "off"
       ]
     },
+    "lockRoot": {
+      "type": "string",
+      "title": "Lock folder",
+      "description": "Folder that holds the lock and the waiter queue. Empty: .claude/hardware-lock under your home folder. Every session that should share the lock needs the same value; a path with spaces is fine.",
+      "default": ""
+    },
     "heavyPatterns": {
       "type": "string",
       "title": "Heavy-run patterns",

@@ -54,13 +54,13 @@ const parentsOf = (p: string): string[] => {
   return out
 }
 
-export type Options = { home?: string; start?: boolean; toolName?: string }
+export type Options = { home?: string; start?: boolean; toolName?: string; lockRoot?: string }
 
 export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World> => {
   const home = opts.home ?? HOME_WIN
   const clock = mock.clock(on, { now: NOW })
   const session = mock.session(on)
-  const root = `${norm(home)}/.claude/hardware-lock`
+  const root = opts.lockRoot ? norm(opts.lockRoot) : `${norm(home)}/.claude/hardware-lock`
   const w: World = {
     clock, session, files: new Map(), dirs: new Map(), ran: [], submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
     root, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`,

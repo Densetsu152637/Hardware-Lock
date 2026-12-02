@@ -116,6 +116,8 @@ export const DEFAULT_PATTERNS: readonly string[] = [
   String.raw`\bcargo\s+(?:\+\S+\s+)?bench\b`,
   String.raw`--benchmark(?!-(?:disable|skip)\b)\b`,
   String.raw`\bhyperfine\b`,
+  String.raw`\bcargo\s+(?:\+\S+\s+)?criterion\b`,
+  String.raw`(?:^|[;&|(]\s*)(?:(?:npx|yarn|bunx)\s+|pnpm\s+(?:exec\s+)?)?vitest\s+bench\b`,
   String.raw`\bgo\s+test\b.*-bench`,
   String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?bench(mark)?s?\b`,
   // GPU and training (nvidia-smi is a query, not a load)
@@ -126,6 +128,11 @@ export const DEFAULT_PATTERNS: readonly string[] = [
   String.raw`\baccelerate\s+launch\b`,
   String.raw`(?:^|[;&|(]\s*)(?:sudo\s+)?deepspeed\b`,
   String.raw`\bnvidia-smi\s+(-lgc|-pl|-ac)\b`,
+  // run as a command (at the start, or after ; & | or a subshell), not installed or read
+  String.raw`(?:^|[;&|(]\s*)(?:sudo\s+)?(?:\S*[\\/])?llama-bench(?:\.exe)?\b`,
+  String.raw`(?:^|[;&|(]\s*)(?:sudo\s+)?vllm\s+serve\b`,
+  String.raw`\bdocker\s+(?:container\s+)?run\b[^;&|]*--gpus\b`,
+  String.raw`\bpython[\d.]*(?:\.exe)?\s+-m\s+torch\.distributed\.(?:run|launch)\b`,
   // stress and soak
   String.raw`\bstress-ng\b`,
   String.raw`\b(stress|soak|load)[-_ ]test(s|ing)?\b`,
@@ -170,9 +177,9 @@ const fwd = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
 export type Layout = { root: string; lock: string; owner: string; waiters: string; isWindows: boolean }
 
 /** Paths under `<home>/.claude/hardware-lock`, in forward slashes (the engine's file calls take them on every platform). */
-export const layoutOf = (home: string): Layout => {
-  const root = `${fwd(home)}/.claude/hardware-lock`
-  return { root, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`, isWindows: isWindowsPath(home) }
+export const layoutOf = (home: string, lockRoot = ''): Layout => {
+  const root = lockRoot.trim() ? fwd(lockRoot.trim()) : `${fwd(home)}/.claude/hardware-lock`
+  return { root, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`, isWindows: isWindowsPath(lockRoot.trim() || home) }
 }
 
 /** The path as the shell commands want it: backslashes on Windows. */
@@ -216,8 +223,11 @@ export const holderText = (o: Owner, now: number): string => {
   return `session ${o.sessionId} holds it for ${o.hardware || 'hardware'}${o.reason ? ` (${o.reason})` : ''}, ${end}`
 }
 
-export const DENY_NO_LOCK = (matched: string): string =>
-  `${TAG} This command looks like a heavy hardware run (matched ${matched}), and this session does not hold the hardware lock. ` +
+export const DENY_NO_LOCK = (matched: string, holder?: Owner | null): string =>
+  `${TAG} This command looks like a heavy hardware run (matched ${matched}), and this session does not hold the hardware lock` +
+  (holder
+    ? `; it is held by ${holder.sessionId.startsWith('(') ? 'a session whose record is not readable yet' : `session ${holder.sessionId}`} for ${holder.hardware || 'hardware'} until about ${clock(holder.expectedEndAt)}. `
+    : '. ') +
   'Call the hardware_lock tool with action "acquire" (hardware: what you will load, reason, expectedMinutes) and run the command only once it returns acquired: true. ' +
   'If it says another session holds the lock, do other ready work meanwhile; you are queued and will be told when the lock frees. Call action "release" when the run is done.'
 

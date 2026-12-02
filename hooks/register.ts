@@ -45,7 +45,7 @@ const freshState = () => ({
 
 let s = freshState()
 
-const cfg = { enforce: 'deny' as 'deny' | 'warn' | 'off', patterns: [] as RegExp[], invalid: [] as string[] }
+const cfg = { enforce: 'deny' as 'deny' | 'warn' | 'off', patterns: [] as RegExp[], invalid: [] as string[], lockRoot: '' }
 
 const toast = ($: EngineInterface, text: string, timeoutMs = 8000) => {
   try { $.ui.toast(text, { timeoutMs }) } catch { /* a surface without toasts */ }
@@ -66,8 +66,8 @@ let layoutCache: Layout | null = null
 const layout = async ($: EngineInterface): Promise<Layout> => {
   if (layoutCache) return layoutCache
   const home = ((await $.env.get('USERPROFILE')) || (await $.env.get('HOME')) || '').trim()
-  if (!home) throw new Error('no home directory (USERPROFILE and HOME are unset)')
-  layoutCache = layoutOf(home)
+  if (!home && !cfg.lockRoot) throw new Error('no home directory (USERPROFILE and HOME are unset) and no lockRoot option')
+  layoutCache = layoutOf(home, cfg.lockRoot)
   return layoutCache
 }
 
@@ -491,6 +491,7 @@ export const register: Register = (on, options) => {
   const parsed = parsePatterns(String(options.heavyPatterns ?? ''))
   cfg.patterns = parsed.patterns
   cfg.invalid = parsed.invalid
+  cfg.lockRoot = String(options.lockRoot ?? '').trim()
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
@@ -578,12 +579,14 @@ export const register: Register = (on, options) => {
     if (typeof command !== 'string') return next(e)
     const matched = matchHeavy(command, cfg.patterns)
     if (matched === undefined) return next(e)
+    let holder: Owner | null = null
     try {
       const l = await layout($)
       const snap = await snapshot($, l)
-      if (isMine(holderOf(snap, await $.clock.now()), await $.session.id())) return next(e)
+      holder = holderOf(snap, await $.clock.now())
+      if (isMine(holder, await $.session.id())) return next(e)
     } catch { /* cannot tell: treat as not holding, so the check is not silently skipped */ }
-    if (cfg.enforce === 'deny') return { deny: DENY_NO_LOCK(matched) }
+    if (cfg.enforce === 'deny') return { deny: DENY_NO_LOCK(matched, holder) }
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError === true) return ran
     return { ...ran, context: [...(ran.context ?? []), WARN_NO_LOCK(matched)] } as typeof ran
