@@ -110,8 +110,8 @@ export const isHead = (waiters: readonly Waiter[], sessionId: string, now: numbe
 
 // ---- heavy-run patterns -----------------------------------------------------------------------------------------
 
-/** Where a command starts: the line start or after ; & | (, past spaces and VAR=value prefixes. */
-const AT = String.raw`(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*`
+/** Where a command starts: the line start or after ; & | (, past spaces, VAR=value prefixes and wrappers such as sudo, time, nohup, nice, env, timeout N. */
+const AT = String.raw`(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:(?:sudo|time|nohup|nice(?:\s+-n\s+\S+)?|env|timeout\s+\S+)\s+(?:\w+=\S*\s+)*)*`
 
 /** Heavy local runs: benchmarks, GPU and training, stress and soak, emulators, flashing. Fast test commands are not here. */
 export const DEFAULT_PATTERNS: readonly string[] = [
@@ -125,7 +125,7 @@ export const DEFAULT_PATTERNS: readonly string[] = [
   String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?bench(mark)?s?\b`,
   // GPU and training (nvidia-smi is a query, not a load)
   // a script is run, not mentioned: through an interpreter, or as ./script
-  String.raw`(?:\bpython[\d.]*(?:\.exe)?|\bpy|\buv\s+run|\bpoetry\s+run(?:\s+python[\d.]*)?)\s+(?:-\S+\s+)*\S*train[\w-]*\.py\b`,
+  String.raw`(?:(?<![\w.-])python[\d.]*(?:\.exe)?|(?<![\w.-])py|\buv\s+run|\bpoetry\s+run(?:\s+python[\d.]*)?)\s+(?:-\S+\s+)*\S*train[\w-]*\.py\b`,
   String.raw`(?:^|[\s;&|(])\./\S*train[\w-]*\.py\b`,
   String.raw`\btorchrun\b`,
   String.raw`\baccelerate\s+launch\b`,
@@ -140,7 +140,7 @@ export const DEFAULT_PATTERNS: readonly string[] = [
   // load generators run as commands, and stress/soak/load test scripts; not the English phrase
   String.raw`${AT}(?:sudo\s+)?(?:stress-ng|stress|locust|wrk|ab\s+-n|(?:k6|artillery)\s+run|vegeta\s+attack)(?![\w-])`,
   String.raw`\b(?:npm\s+run|pnpm(?:\s+run)?|yarn(?:\s+run)?|bun\s+run)\s+(?:stress|soak|load)[-:]?tests?\b`,
-  String.raw`\b(?:stress|soak|load)[-_]test\.(?:py|sh|ps1|js|ts)\b`,
+  String.raw`(?:(?<![\w.-])(?:python[\d.]*(?:\.exe)?|py|bash|sh|zsh|pwsh|powershell(?:\.exe)?|node|tsx|bun|uv\s+run)\s+(?:-\S+\s+)*|(?:^|[\s;&|(])\./)\S*(?:stress|soak|load)[-_]test\.(?:py|sh|ps1|js|ts)\b`,
   // emulators and simulators
   String.raw`\bemulator(\.exe)?\s+(-avd|@)`,
   String.raw`\bflutter\s+run\b`,
@@ -169,20 +169,37 @@ export const parsePatterns = (option: string): { patterns: RegExp[]; invalid: st
   return { patterns, invalid }
 }
 
-/** A quoted string directly after these is a command that runs: \`bash -c "..."\`, \`python -c '...'\`, \`powershell -Command "..."\`, \`node -e "..."\`. */
-const RUNS_QUOTE = /(?:^|\s)(?:-[A-Za-z]*c|-Command|-e)\s*$/i
+// A line that writes its here-document to a file or prints it is data; one that names or pipes into a shell, an
+// interpreter or an evaluator (or runs the text some other way) is a command. (A name must not be part of a file name.)
+const INTERP = /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|python[\d.]*|py|node|deno|perl|ruby|iex|Invoke-Expression|eval)(?:\.exe)?(?![\w.-])/i
+const WRITES = /\b(?:cat|tee)\b|>|Set-Content|Out-File|Add-Content/i
+/** A quoted string in these places is run, or names what runs: kept. */
+const QUOTE_RUNS = [
+  // a command word itself, past wrappers and VAR=value: "cargo" bench, & "C:\Program Files\x\tool.exe"
+  new RegExp(`${AT}$`),
+  // cmd /c "..." and /k "..."
+  /(?:^|\s)\/[ck]\s*$/i,
+  // eval "...", iex "...", Start-Process "...", -ArgumentList "...", bash <<< "..."
+  /(?:^|[\s;&|(])(?:eval|iex|Invoke-Expression|Start-Process|<<<|-ArgumentList)\s*$/i,
+  // an interpreter and its flags: bash -c "...", python -c '...', powershell -Command "...", python "script.py"
+  /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|python[\d.]*|py|node|deno|perl|ruby)(?:\.exe)?(?:\s+-\S+)*\s*$/i,
+]
 
 /**
- * The command with prose removed, so that words in text do not look like a run: heredoc bodies (\`<<EOF\`, \`<<'EOF'\`,
- * \`<<-EOF\`), PowerShell here-strings (\`@' ... '@\`, \`@" ... "@\`) and the contents of quoted strings go, the command words
- * stay. A quoted argument that directly follows -c, -Command or -e is a command that runs, so it is kept. Anything not
- * well formed (an unclosed quote or heredoc) returns the text unchanged: matching the raw text is the safe side.
+ * The command with prose removed, so that words in text do not look like a run. Removed: the body of a here-document or
+ * PowerShell here-string whose line only writes it to a file or prints it, and the contents of quoted strings. Kept: a
+ * body whose line names or pipes into a shell or interpreter (or an evaluator), a quoted string that is itself run
+ * (QUOTE_RUNS, or a double-quoted string with a command substitution in it), and every command word. Anything not well
+ * formed (an unclosed quote or heredoc) returns the text unchanged: matching the raw text is the safe side.
  */
 export const stripProse = (command: string): string => {
   let text = command.replace(/\r\n/g, '\n')
-  // Here-documents: remove the body and its closing line, keep the line that opens them.
+  // Kept bodies sit behind a marker while quotes are processed, so quotes inside them are not parsed.
+  const kept: string[] = []
+  const hold = (body: string) => `\u0000${kept.push(body) - 1}\u0000`
+  // Here-documents.
   for (let from = 0; ;) {
-    const open = /(?<!<)<<(-?)[ \t]*(['"]?)([A-Za-z_]\w*)\2/g
+    const open = /(?<!<)<<(?!<)(-?)[ \t]*(['"]?)([A-Za-z_]\w*)\2/g
     open.lastIndex = from
     const m = open.exec(text)
     if (!m) break
@@ -191,9 +208,12 @@ export const stripProse = (command: string): string => {
     const lines = text.slice(bodyAt + 1).split('\n')
     const end = lines.findIndex(l => (m[1] ? l.trimStart() : l) === m[3])
     if (end < 0) return command
-    const after = bodyAt + 1 + lines.slice(0, end + 1).join('\n').length
-    text = text.slice(0, bodyAt + 1) + text.slice(after + 1)
-    from = bodyAt + 1
+    const body = lines.slice(0, end + 1).join('\n')
+    const header = text.slice(text.lastIndexOf('\n', m.index) + 1, bodyAt)
+    const isData = WRITES.test(header) && !INTERP.test(header)
+    const marker = isData ? '' : `${hold(body)}\n`
+    text = text.slice(0, bodyAt + 1) + marker + text.slice(bodyAt + 1 + body.length + 1)
+    from = bodyAt + 1 + marker.length
   }
   // PowerShell here-strings.
   for (let from = 0; ;) {
@@ -203,8 +223,14 @@ export const stripProse = (command: string): string => {
     if (!m) break
     const close = text.indexOf(`\n${m[1]}@`, m.index + m[0].length - 1)
     if (close < 0) return command
-    text = text.slice(0, m.index + m[0].length) + text.slice(close + 1)
-    from = m.index + m[0].length + 2
+    const end = close + 3
+    const lineEnd = text.indexOf('\n', end)
+    const header = text.slice(text.lastIndexOf('\n', m.index) + 1, m.index) + text.slice(end, lineEnd < 0 ? text.length : lineEnd)
+    const outside = text.slice(0, m.index) + text.slice(end)
+    const isData = (WRITES.test(header) || /^\s*\$\w+\s*=\s*$/.test(text.slice(text.lastIndexOf('\n', m.index) + 1, m.index))) && !INTERP.test(outside)
+    const marker = isData ? '' : hold(text.slice(m.index, end))
+    text = text.slice(0, m.index) + marker + text.slice(end)
+    from = m.index + marker.length
   }
   // Quoted strings.
   let out = ''
@@ -214,10 +240,12 @@ export const stripProse = (command: string): string => {
     let j = i + 1
     while (j < text.length && text[j] !== c) j += text[j] === '\\' && c === '"' ? 2 : 1
     if (j >= text.length) return command
-    out += RUNS_QUOTE.test(out) ? text.slice(i + 1, j) : ''
+    const inner = text.slice(i + 1, j)
+    if (QUOTE_RUNS[0]?.test(out)) out += inner.replace(/\s+/g, '_') // a path with spaces stays one word
+    else if (QUOTE_RUNS.slice(1).some(r => r.test(out)) || (c === '"' && /\$\(|`/.test(inner))) out += inner
     i = j
   }
-  return out
+  return out.replace(/\u0000(\d+)\u0000/g, (_, n: string) => kept[Number(n)] ?? '')
 }
 
 /** The first pattern the command matches (prose removed first), as its source, or undefined. */

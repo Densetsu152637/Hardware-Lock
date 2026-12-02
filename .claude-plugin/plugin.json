@@ -1,6 +1,6 @@
 {
   "name": "hardware-lock",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Hardware Lock: a machine-wide lease for heavy local runs (benchmarks, GPU and training jobs, stress tests, emulators, attached devices). A session acquires it with the hardware_lock tool before such a run, other sessions are told it is held and wait without spending turns, and the one waiting is woken when it frees. A stale holder (no heartbeat for 2 minutes) is taken over. A tool.call hook refuses heavy-looking Bash and PowerShell commands while the session does not hold the lock.",
   "author": {
     "name": "Densetsu152637",
