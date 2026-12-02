@@ -1,13 +1,14 @@
 import { expect, test } from 'claude-code/testing'
 
 import { stripProse } from './logic'
-import { bash, rig, shell } from './harness'
+import { classify, compileRules } from './resources'
 
-test('prose: an unclosed quote or heredoc is matched as raw text, so the check is never skipped by a parse failure', async ($, on) => {
-  shell(on)
-  await rig($, on)
+const rules = compileRules([])
+const needs = (command: string) => classify(command, rules, { builds: true })
+
+test('prose: an unclosed quote or heredoc is matched as raw text, so the check is never skipped by a parse failure', () => {
   for (const command of ['echo "unclosed cargo bench', 'cat <<EOF\ncargo bench\n(no terminator)', `echo 'it's cargo bench`]) {
-    expect((await bash($, command)).deny, command).toContain('hardware_lock')
+    expect(needs(command).resources, command).toContain('cpu')
   }
 })
 

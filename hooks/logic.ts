@@ -28,6 +28,10 @@ export type Owner = {
   heartbeatAt: number
   /** Random per acquisition: proves a record is this holder's and not a later one's. */
   token: string
+  /** The subagent that holds it ('' for the main loop of the session). */
+  agentId: string
+  /** Held by the main loop with shareWithSubagents: its subagents are covered by it. */
+  shared: boolean
 }
 
 export type Waiter = {
@@ -38,8 +42,12 @@ export type Waiter = {
   registeredAt: number
   /** Refreshed at every poll while waiting; stops once the waiter has been woken, so it ages out unless it acquires. */
   heartbeatAt: number
-  /** Set when this waiter was told the lock is free. */
+  /** Set when this waiter was told the resources are free. */
   notifiedAt?: number
+  /** The subagent that waits ('' for the main loop). */
+  agentId: string
+  /** The resources it waits for, all of them at once. */
+  resources: string[]
 }
 
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
@@ -57,6 +65,8 @@ export const parseOwner = (text: string): Owner | null => {
         expectedEndAt: num(o.expectedEndAt) ? o.expectedEndAt : o.acquiredAt,
         heartbeatAt: o.heartbeatAt,
         token: str(o.token) ? o.token : '',
+        agentId: str(o.agentId) ? o.agentId : '',
+        shared: o.shared === true,
       }
     }
   } catch { /* not JSON */ }
@@ -66,7 +76,7 @@ export const parseOwner = (text: string): Owner | null => {
 /** The holder of a lock directory whose owner.json is missing or unreadable and which is not stale yet. */
 export const unknownOwner = (mtime: number | undefined, now: number): Owner => ({
   sessionId: '(unreadable)', hardware: 'unknown hardware', reason: 'owner not readable yet', acquiredAt: mtime ?? now,
-  expectedEndAt: (mtime ?? now) + STALE_MS, heartbeatAt: mtime ?? now, token: '',
+  expectedEndAt: (mtime ?? now) + STALE_MS, heartbeatAt: mtime ?? now, token: '', agentId: '', shared: false,
 })
 
 export const parseWaiter = (text: string): Waiter | null => {
@@ -80,6 +90,8 @@ export const parseWaiter = (text: string): Waiter | null => {
         registeredAt: w.registeredAt,
         heartbeatAt: w.heartbeatAt,
         notifiedAt: num(w.notifiedAt) ? w.notifiedAt : undefined,
+        agentId: str(w.agentId) ? w.agentId : '',
+        resources: Array.isArray(w.resources) ? w.resources.filter(str) : [],
       }
     }
   } catch { /* not JSON */ }
@@ -111,63 +123,7 @@ export const isHead = (waiters: readonly Waiter[], sessionId: string, now: numbe
 // ---- heavy-run patterns -----------------------------------------------------------------------------------------
 
 /** Where a command starts: the line start or after ; & | (, past spaces, VAR=value prefixes and wrappers such as sudo, time, nohup, nice, env, timeout N. */
-const AT = String.raw`(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:(?:sudo|time|nohup|nice(?:\s+-n\s+\S+)?|env|timeout\s+\S+)\s+(?:\w+=\S*\s+)*)*`
-
-/** Heavy local runs: benchmarks, GPU and training, stress and soak, emulators, flashing. Fast test commands are not here. */
-export const DEFAULT_PATTERNS: readonly string[] = [
-  // benchmarks
-  String.raw`\bcargo\s+(?:\+\S+\s+)?bench\b`,
-  String.raw`--benchmark(?!-(?:disable|skip)\b)\b`,
-  String.raw`\bhyperfine\b`,
-  String.raw`\bcargo\s+(?:\+\S+\s+)?criterion\b`,
-  String.raw`${AT}(?:(?:npx|yarn|bunx)\s+|pnpm\s+(?:exec\s+)?)?vitest\s+bench\b`,
-  String.raw`\bgo\s+test\b.*-bench`,
-  String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?bench(mark)?s?\b`,
-  // GPU and training (nvidia-smi is a query, not a load)
-  // a script is run, not mentioned: through an interpreter, or as ./script
-  String.raw`(?:(?<![\w.-])python[\d.]*(?:\.exe)?|(?<![\w.-])py|\buv\s+run|\bpoetry\s+run(?:\s+python[\d.]*)?)\s+(?:-\S+\s+)*\S*train[\w-]*\.py\b`,
-  String.raw`(?:^|[\s;&|(])\./\S*train[\w-]*\.py\b`,
-  String.raw`\btorchrun\b`,
-  String.raw`\baccelerate\s+launch\b`,
-  String.raw`${AT}(?:sudo\s+)?deepspeed\b`,
-  String.raw`\bnvidia-smi\s+(-lgc|-pl|-ac)\b`,
-  // run as a command (at the start, or after ; & | or a subshell), not installed or read
-  String.raw`${AT}(?:sudo\s+)?(?:\S*[\\/])?llama-bench(?:\.exe)?\b`,
-  String.raw`${AT}(?:sudo\s+)?vllm\s+serve\b`,
-  String.raw`\bdocker\s+(?:container\s+)?run\b[^;&|]*--gpus\b`,
-  String.raw`\bpython[\d.]*(?:\.exe)?\s+-m\s+torch\.distributed\.(?:run|launch)\b`,
-  // stress and soak
-  // load generators run as commands, and stress/soak/load test scripts; not the English phrase
-  String.raw`${AT}(?:sudo\s+)?(?:stress-ng|stress|locust|wrk|ab\s+-n|(?:k6|artillery)\s+run|vegeta\s+attack)(?![\w-])`,
-  String.raw`\b(?:npm\s+run|pnpm(?:\s+run)?|yarn(?:\s+run)?|bun\s+run)\s+(?:stress|soak|load)[-:]?tests?\b`,
-  String.raw`(?:(?<![\w.-])(?:python[\d.]*(?:\.exe)?|py|bash|sh|zsh|pwsh|powershell(?:\.exe)?|node|tsx|bun|uv\s+run)\s+(?:-\S+\s+)*|(?:^|[\s;&|(])\./)\S*(?:stress|soak|load)[-_]test\.(?:py|sh|ps1|js|ts)\b`,
-  // emulators and simulators
-  String.raw`\bemulator(\.exe)?\s+(-avd|@)`,
-  String.raw`\bflutter\s+run\b`,
-  String.raw`\bxcrun\s+simctl\s+boot\b`,
-  // flashing attached devices
-  String.raw`\bespflash\b`,
-  String.raw`${AT}(?:sudo\s+)?(?:python[\d.]*(?:\.exe)?\s+(?:-m\s+)?)?esptool(?:\.py)?\b`,
-  String.raw`\bavrdude\b`,
-  String.raw`\bopenocd\b`,
-  String.raw`\bdfu-util\b`,
-  String.raw`\bprobe-rs\b`,
-  String.raw`\bcargo\s+(?:\+\S+\s+)?flash\b`,
-  String.raw`\bfastboot\s+flash\b`,
-  String.raw`\bflash\s+\S*\.(bin|hex|elf|uf2|img)\b`,
-]
-
-/** The patterns of the option: split on newlines and semicolons, blanks dropped; an empty option is the built-in set. */
-export const parsePatterns = (option: string): { patterns: RegExp[]; invalid: string[] } => {
-  const texts = option.split(/[\r\n;]+/).map(t => t.trim()).filter(Boolean)
-  const source = texts.length > 0 ? texts : [...DEFAULT_PATTERNS]
-  const patterns: RegExp[] = []
-  const invalid: string[] = []
-  for (const text of source) {
-    try { patterns.push(new RegExp(text, 'i')) } catch { invalid.push(text) }
-  }
-  return { patterns, invalid }
-}
+export const AT = String.raw`(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:(?:sudo|time|nohup|nice(?:\s+-n\s+\S+)?|env|timeout\s+\S+)\s+(?:\w+=\S*\s+)*)*`
 
 // A line that writes its here-document to a file or prints it is data; one that names or pipes into a shell, an
 // interpreter or an evaluator (or runs the text some other way) is a command. The name is a whole word that starts a
@@ -251,19 +207,13 @@ export const stripProse = (command: string): string => {
   return out.replace(/\u0000(\d+)\u0000/g, (_, n: string) => kept[Number(n)] ?? '')
 }
 
-/** The first pattern the command matches (prose removed first), as its source, or undefined. */
-export const matchHeavy = (command: string, patterns: readonly RegExp[]): string | undefined => {
-  const text = stripProse(command)
-  return patterns.find(p => p.test(text))?.source
-}
-
 // ---- paths and commands -----------------------------------------------------------------------------------------
 
 export const isWindowsPath = (path: string): boolean => /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')
 
 const fwd = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
 
-export type Layout = { root: string; lock: string; owner: string; waiters: string; isWindows: boolean; /** A lockRoot option that was refused (not an absolute local path), so the default folder is used. */ rejected?: string }
+export type Layout = { root: string; /** The folder of the per-resource locks. */ locks: string; /** The single lock of 0.1.x, read only. */ lock: string; owner: string; waiters: string; isWindows: boolean; /** A lockRoot option that was refused (not an absolute local path), so the default folder is used. */ rejected?: string }
 
 /**
  * Paths under `<lockRoot>`, else `<home>/.claude/hardware-lock`, in forward slashes (the engine's file calls take them on
@@ -275,13 +225,18 @@ export const layoutOf = (home: string, lockRoot = ''): Layout => {
   const isWindows = isWindowsPath(home) || isWindowsPath(asked)
   const isLocal = isWindows ? /^[A-Za-z]:[\\/]/.test(asked) : /^\/(?!\/)/.test(asked)
   const root = asked && isLocal ? fwd(asked) : `${fwd(home)}/.claude/hardware-lock`
-  return { root, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`, isWindows, ...(asked && !isLocal ? { rejected: asked } : {}) }
+  return { root, locks: `${root}/locks`, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`, isWindows, ...(asked && !isLocal ? { rejected: asked } : {}) }
 }
 
 /** The path as the shell commands want it: backslashes on Windows. */
 export const native = (path: string, isWindows: boolean): string => (isWindows ? path.replace(/\//g, '\\') : path)
 
-export const waiterPath = (l: Layout, sessionId: string): string => `${l.waiters}/${safeId(sessionId)}.json`
+/** The file of a waiter: one per owner (a session, or one of its subagents). */
+export const waiterPath = (l: Layout, ownerKey: string): string => `${l.waiters}/${safeId(ownerKey)}.json`
+
+/** Who holds or waits: the session, and the subagent in it ('' for the main loop). */
+export type Who = { sessionId: string; agentId: string }
+export const ownerKeyOf = (w: Who): string => (w.agentId ? `${w.sessionId}.${w.agentId}` : w.sessionId)
 export const safeId = (id: string): string => id.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128) || '_'
 
 /** Exclusive create: succeeds for exactly one of any number of concurrent callers, and fails if the path exists. */
@@ -316,25 +271,22 @@ export const minutes = (ms: number): string => {
 export const holderText = (o: Owner, now: number): string => {
   const left = o.expectedEndAt - now
   const end = left > 0 ? `expected to finish in about ${minutes(left)} (${clock(o.expectedEndAt)})` : `past its expected end (${clock(o.expectedEndAt)}) and still alive`
-  return `session ${o.sessionId} holds it for ${o.hardware || 'hardware'}${o.reason ? ` (${o.reason})` : ''}, ${end}`
+  return `${o.sessionId.startsWith('(') ? 'a session whose record is not readable yet' : `session ${o.sessionId}${o.agentId ? ` (agent ${o.agentId})` : ''}`} holds it for ${o.hardware || 'hardware'}${o.reason ? ` (${o.reason})` : ''}, ${end}`
 }
 
-export const DENY_NO_LOCK = (matched: string, holder?: Owner | null, now = 0): string =>
-  `${TAG} This command looks like a heavy hardware run (matched ${matched}), and this session does not hold the hardware lock` +
-  (holder
-    ? `; it is held by ${holder.sessionId.startsWith('(') ? 'a session whose record is not readable yet' : `session ${holder.sessionId}`} for ${holder.hardware || 'hardware'}` +
-      `${holder.expectedEndAt > now ? ` until about ${clock(holder.expectedEndAt)}` : `, past its expected end (${clock(holder.expectedEndAt)}) and still alive`}. `
-    : '. ') +
-  'Call the hardware_lock tool with action "acquire" (hardware: what you will load, reason, expectedMinutes) and run the command only once it returns acquired: true. ' +
-  'If it says another session holds the lock, do other ready work meanwhile; you are queued and will be told when the lock frees. Call action "release" when the run is done.'
+/** The deny text of the hook: what the command needs, and who holds what. */
+export const denyHeld = (labels: string, held: { resource: string; holder: Owner }[], now: number): string =>
+  `${TAG} This command needs exclusive use of hardware (${labels}), and ` +
+  held.map(h => `${h.resource} is held: ${holderText(h.holder, now)}`).join('; ') +
+  '. Do other ready work meanwhile, or call the hardware_lock tool with action "acquire" for the resources to queue and be told when they are free. Do not poll, and do not run the command another way.'
 
-export const WARN_NO_LOCK = (matched: string): string =>
-  `${TAG} This command looks like a heavy hardware run (matched ${matched}) and this session does not hold the hardware lock. ` +
-  'Acquire it first with the hardware_lock tool (action "acquire") and release it when done, so concurrent sessions do not skew each other\'s measurements.'
+export const warnUnlocked = (labels: string): string =>
+  `${TAG} This command needs exclusive use of hardware (${labels}), and the lock is not enforced (enforce is "warn"): it ran without taking the lock, so other sessions' measurements may be skewed.`
 
-export const FREED_PROMPT =
-  `${TAG} The hardware lock you waited for is free, and this session is no longer queued. Acquire it now with the hardware_lock tool (action "acquire") and continue the run you were holding for; ` +
+export const freedPrompt = (resources: string[]): string =>
+  `${TAG} The hardware you waited for (${resources.join(', ')}) is free, and this session is no longer queued. Acquire it now with the hardware_lock tool (action "acquire", the same resources) and continue the run you were holding for; ` +
   'if it returns acquired: false because another session took it first, you are queued again and will be told when it frees, so keep working on other ready tasks. Release it when the run is done.'
 
-export const FREED_NOTE =
-  `${TAG} The hardware lock you waited for is now free, and this session is no longer queued. When you reach the run that needs it, call hardware_lock with action "acquire" (if it is taken by then you are queued again); release it when the run is done.`
+export const freedNote = (resources: string[]): string =>
+  `${TAG} The hardware you waited for (${resources.join(', ')}) is now free, and this session is no longer queued. When you reach the run that needs it, call hardware_lock with action "acquire" (if it is taken by then you are queued again); release it when the run is done.`
+

@@ -40,10 +40,31 @@ export type World = {
   /** Runs after the mod writes a file whose path contains the text (a heartbeat already in flight). */
   onWrite?: { match: string; run: () => void }
   root: string
+  locks: string
+  /** The cpu lock: the default resource of the helpers below. */
   lock: string
   owner: string
   waiters: string
+  /** The session's directory. */
+  cwd: string
+  /** What the commands that read the machine answer; null is a failed command. */
+  answers: { disks: string | null; readings: string | null; nvidia: string | null; lsblk: string | null; nproc: string }
 }
+
+export const DISKS_JSON = JSON.stringify([
+  { number: 0, name: 'Samsung SSD 980', media: 'SSD', bus: 'NVMe', letters: ['C'] },
+  { number: 1, name: 'WDC WD40EZRZ', media: 'HDD', bus: 'SATA', letters: ['D', 'E'] },
+])
+export const READINGS_OK = JSON.stringify({ ramFreeKb: 8_000_000, ramTotalKb: 16_000_000, cpu: 10 })
+
+export const LSBLK_JSON = JSON.stringify({ blockdevices: [
+  { name: 'sda', type: 'disk', rota: false, mountpoints: [null], children: [{ name: 'sda1', type: 'part', rota: false, mountpoints: ['/'] }, { name: 'sda2', type: 'part', rota: false, mountpoints: ['/home'] }] },
+  { name: 'sdb', type: 'disk', rota: true, mountpoints: [null], children: [{ name: 'sdb1', type: 'part', rota: true, mountpoints: ['/mnt/data'] }] },
+  { name: 'loop0', type: 'loop', rota: false, mountpoints: ['/snap/core'] },
+] })
+
+/** The lock directory and the owner record of a resource. */
+export const lockDir = (w: { locks: string }, id: string): string => `${w.locks}/${id}`
 
 // A POSIX path reaches a Windows test host with the working drive in front of it; drop it.
 const norm = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/(?:home|srv)\/)/, '').replace(/\/+$/, '')
@@ -54,16 +75,19 @@ const parentsOf = (p: string): string[] => {
   return out
 }
 
-export type Options = { home?: string; start?: boolean; toolName?: string; lockRoot?: string }
+export type Options = { home?: string; start?: boolean; toolName?: string; lockRoot?: string; cwd?: string }
 
 export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World> => {
   const home = opts.home ?? HOME_WIN
   const clock = mock.clock(on, { now: NOW })
   const session = mock.session(on)
+  mock.store(on)
   const root = opts.lockRoot ? norm(opts.lockRoot) : `${norm(home)}/.claude/hardware-lock`
   const w: World = {
     clock, session, files: new Map(), dirs: new Map(), ran: [], submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
-    root, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`,
+    root, locks: `${root}/locks`, lock: `${root}/locks/cpu`, owner: `${root}/locks/cpu/owner.json`, waiters: `${root}/waiters`,
+    cwd: opts.cwd ?? (home.includes('\\') ? 'C:/Projects/app' : '/home/me/app'),
+    answers: { disks: DISKS_JSON, readings: READINGS_OK, nvidia: null, lsblk: null, nproc: '8' },
   }
   const mkdirs = (p: string) => { for (const d of [p, ...parentsOf(p)]) if (!w.dirs.has(d)) w.dirs.set(d, clock.now()) }
   const touch = (d: string | undefined) => { if (d && w.dirs.has(d)) w.dirs.set(d, clock.now()) }
@@ -72,6 +96,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   mock.env(on, home.includes('\\') ? { USERPROFILE: home } : { HOME: home })
   on('session.id', async () => { if (w.stall) await clock.sleep(10 * MIN); return { value: SID } as never })
   on('session.start', async () => ({ cwd: '/repo' }) as never)
+  on('session.cwd', () => ({ value: w.cwd }) as never)
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }) as never)
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }) as never)
@@ -84,7 +109,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
     return { text: e.text }
   })
 
-  on('fs.exists', (_$, e) => { const p = norm(e.path); return { value: w.files.has(p) || w.dirs.has(p) } as never })
+  on('fs.exists', async (_$, e) => { if (w.stall) await clock.sleep(10 * MIN); const p = norm(e.path); return { value: w.files.has(p) || w.dirs.has(p) } as never })
   on('fs.read', (_$, e) => {
     const t = w.files.get(norm(e.path))
     if (t === undefined) throw new Error(`ENOENT ${e.path}`)
@@ -118,6 +143,12 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
     const argv = [...e.argv]
     w.ran.push(argv.join(' '))
     const res = (exitCode: number) => ({ value: { exitCode, stdout: '', stderr: exitCode ? 'failed' : '' } }) as never
+    const answered = (text: string | null) => ({ value: { exitCode: text === null ? 1 : 0, stdout: text ?? '', stderr: '' } }) as never
+    const joined = argv.join(' ')
+    if (argv[0] === 'powershell') return answered(joined.includes('Get-PhysicalDisk') ? w.answers.disks : joined.includes('Win32_OperatingSystem') ? w.answers.readings : null)
+    if (argv[0] === 'nvidia-smi') return answered(w.answers.nvidia)
+    if (argv[0] === 'lsblk') return answered(w.answers.lsblk)
+    if (argv[0] === 'nproc') return answered(w.answers.nproc)
     if (argv[0] === 'cmd' && argv[1] === '/c') argv.splice(0, 2)
     const cmd = argv.shift()
     const args = argv.filter(a => !/^\/[ysqf]$/i.test(a) && !/^-[fr]+$/.test(a) && a !== '-p')
@@ -189,23 +220,24 @@ export const notes = (w: World): string[] =>
 // ---- other sessions, as files ------------------------------------------------------------------------------------
 
 /** Another session holds the lock, its last heartbeat `ageMs` ago. */
-export const holdAs = (w: World, sessionId: string, ageMs = 0, extra: Record<string, unknown> = {}): void => {
+export const holdAs = (w: World, sessionId: string, ageMs = 0, extra: Record<string, unknown> = {}, id = 'cpu'): void => {
   const now = w.clock.now()
   if (!w.dirs.has(w.root)) w.dirs.set(w.root, now)
-  w.dirs.set(w.lock, now - ageMs)
-  w.files.set(w.owner, JSON.stringify({
-    sessionId, token: `tok-${sessionId}`, hardware: 'GPU', reason: 'training', acquiredAt: now - ageMs, expectedEndAt: now + 20 * MIN, heartbeatAt: now - ageMs, ...extra,
+  if (!w.dirs.has(w.locks)) w.dirs.set(w.locks, now)
+  w.dirs.set(lockDir(w, id), now - ageMs)
+  w.files.set(`${lockDir(w, id)}/owner.json`, JSON.stringify({
+    sessionId, agentId: '', token: `tok-${sessionId}-${id}`, hardware: 'GPU', reason: 'training', acquiredAt: now - ageMs, expectedEndAt: now + 20 * MIN, heartbeatAt: now - ageMs, ...extra,
   }))
 }
 
 /** The lock vanishes, as the other session released it. */
-export const freeLock = (w: World): void => {
-  w.dirs.delete(w.lock)
-  w.files.delete(w.owner)
+export const freeLock = (w: World, id = 'cpu'): void => {
+  w.dirs.delete(lockDir(w, id))
+  w.files.delete(`${lockDir(w, id)}/owner.json`)
 }
 
-export const ownerOf = (w: World): { sessionId: string; heartbeatAt: number; hardware: string } | undefined => {
-  const t = w.files.get(w.owner)
+export const ownerOf = (w: World, id = 'cpu'): { sessionId: string; agentId?: string; heartbeatAt: number; hardware: string; token?: string } | undefined => {
+  const t = w.files.get(`${lockDir(w, id)}/owner.json`)
   return t ? JSON.parse(t) : undefined
 }
 
@@ -214,9 +246,9 @@ export const waiterFile = (w: World, id: string): Record<string, unknown> | unde
   return t ? JSON.parse(t) : undefined
 }
 
-export const addWaiter = (w: World, id: string, registeredAt: number, heartbeatAt = w.clock.now()): void => {
+export const addWaiter = (w: World, id: string, registeredAt: number, heartbeatAt = w.clock.now(), resources: string[] = ['cpu']): void => {
   w.dirs.set(w.waiters, w.clock.now())
-  w.files.set(`${w.waiters}/${id}.json`, JSON.stringify({ sessionId: id, hardware: 'GPU', reason: 'other', registeredAt, heartbeatAt }))
+  w.files.set(`${w.waiters}/${id}.json`, JSON.stringify({ sessionId: id, agentId: '', resources, hardware: 'GPU', reason: 'other', registeredAt, heartbeatAt }))
 }
 
 type Answer = { result?: string; deny?: string; context?: readonly string[] }
@@ -244,5 +276,21 @@ export const shell = (on: On): { ran: string[] } => {
   return seen
 }
 
-export const bash = ($: Engine, command: string, tool = 'Bash'): Promise<Answer> =>
-  $.tool.call({ tool, command } as never) as Promise<Answer>
+export const bash = ($: Engine, command: string, tool = 'Bash', extra: Record<string, unknown> = {}): Promise<Answer> =>
+  $.tool.call({ tool, command, ...extra } as never) as Promise<Answer>
+
+/** One resource's row of the tool's status answer. */
+export const rowOf = (status: Record<string, any>, id: string): Record<string, any> | undefined =>
+  (status.resources as Record<string, any>[]).find(r => r.resource === id)
+
+/** The resource locks present on disk, by id. */
+export const heldDirs = (w: World): string[] =>
+  [...w.dirs.keys()].filter(d => d.startsWith(`${w.locks}/`) && !d.slice(w.locks.length + 1).includes('/')).map(d => d.slice(w.locks.length + 1)).sort()
+
+/** The legacy single lock of 0.1.x, as an older session left it. */
+export const legacyLock = (w: World, sessionId: string, ageMs = 0): void => {
+  const now = w.clock.now()
+  w.dirs.set(w.root, now)
+  w.dirs.set(`${w.root}/lock`, now - ageMs)
+  w.files.set(`${w.root}/lock/owner.json`, JSON.stringify({ sessionId, hardware: 'GPU', reason: 'old', acquiredAt: now - ageMs, expectedEndAt: now + 20 * MIN, heartbeatAt: now - ageMs, token: 'old-token' }))
+}

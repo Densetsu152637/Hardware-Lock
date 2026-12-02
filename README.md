@@ -1,11 +1,12 @@
 # Hardware Lock
 
-A Claude Code mod that gives the whole machine one lease for heavy local runs, so concurrent sessions do not skew each other's benchmarks, fight over the GPU, or start two emulators at once, and do not have to message each other to take turns.
+A Claude Code mod that keeps concurrent sessions from fighting over the machine. It gives each kind of hardware its own lease (cpu, ram, gpu, vram, attached devices, and each physical disk), so several jobs hammering one HDD do not throttle it, while jobs that need different hardware run in parallel. Sessions never message each other to take turns.
 
-- **One lease, every session.** A session calls the `hardware_lock` tool with `acquire` before a heavy run (benchmarks, GPU or training jobs, stress and soak tests, emulators, flashing, attached devices) and `release` when it is done. Only one session holds it at a time.
-- **No messages, no wasted turns.** A session that finds the lock held is queued and told to do other ready work. Its own mod polls the lock every 15 seconds (a file read, no model tokens). When the lock frees, a session whose turn is running gets a short note; an idle one gets a short prompt to acquire it and continue. Only sessions that queued are ever woken.
-- **Crash-safe.** The holder refreshes a heartbeat every 30 seconds. A lock with no heartbeat for 2 minutes is stale and the next session takes it over. The lock is released when the session ends.
-- **Enforced, not just requested.** A `tool.call` hook refuses a Bash or PowerShell command that looks like a heavy run while the session does not hold the lock, with instructions to acquire it first. Ordinary tests and builds pass untouched.
+- **One lock per resource.** `cpu`, `ram`, `gpu`, `vram`, `device`, and one `disk-<id>` per physical disk (drive letters on one disk share its lock). A job takes only what it needs.
+- **Locked automatically.** A hook around Bash and PowerShell classifies each command: benchmarks, GPU and training jobs, stress and load tests, emulators, flashing, disk-heavy copies and archives, builds and full test suites. A foreground command takes the locks it needs, runs, and gives them back; a background command keeps them until released. A command whose resources another owner holds is refused, naming the holders. Quick commands get nothing.
+- **All or nothing.** A set of resources is taken whole or not at all, in a fixed order, and what was taken is given back when one is busy, so there is no deadlock. A session queues for a set and its own mod polls (a file read every 15 s, no model tokens); when all of it is free, a running turn gets a short note and an idle session a short prompt. Only sessions that queued are ever woken.
+- **Crash-safe.** The holder refreshes a heartbeat every 30 seconds; a lock with none for 2 minutes is stale and is taken over. Locks are released when the session ends.
+- **Advisory load check.** Before a locked job runs, free RAM, CPU load and free VRAM are read (about a second, cached 10 s); a loaded machine gets a note, never a refusal.
 
 ## Install
 
@@ -13,70 +14,103 @@ A Claude Code mod that gives the whole machine one lease for heavy local runs, s
 /plugin install hardware-lock --marketplace Densetsu152637/Hardware-Lock
 ```
 
+## Resources and classification
+
+| Resource | What it stands for |
+| - | - |
+| `cpu` | Timing and CPU-bound work |
+| `ram` | Memory-hungry jobs |
+| `gpu`, `vram` | The GPU and its memory |
+| `device` | Attached boards, phones, emulator USB |
+| `disk-<id>` | One physical disk: `disk-1` on Windows (the disk number), `disk-sda` on Linux; the label lists its drive letters or mounts and media, such as `D: E: (HDD, WDC WD40EZRZ)` |
+
+Disks are detected at session start (Windows: PowerShell `Get-PhysicalDisk` with `Get-Partition`; Linux: `lsblk -J`), cached 12 hours, and looked at again by `/hwlock status`. If detection fails, one `disk` lock stands for all disks, with a toast.
+
+| Command | Locks |
+| - | - |
+| `cargo bench`, `hyperfine`, `go test -bench`, `npm run bench`, `vitest bench`, `cargo criterion`, `--benchmark` | `cpu` |
+| `train*.py`, `torchrun`, `accelerate launch`, `deepspeed`, `vllm serve`, `llama-bench`, `docker run --gpus`, `torch.distributed` | `gpu`, `vram`, `ram` |
+| `stress`, `stress-ng` | `cpu`, `ram` |
+| `locust`, `wrk`, `ab -n`, `k6 run`, `artillery run`, `vegeta attack`, stress/soak/load test scripts | `cpu` |
+| `emulator -avd`, `flutter run`, simulators | `cpu`, `ram`, `device` |
+| `esptool`, `avrdude`, `openocd`, `dfu-util`, `probe-rs`, `cargo flash`, `fastboot flash`, `flash <image>` | `device` |
+| `robocopy`, `xcopy`, `rsync`, `cp -r`, `dd`, `tar`, `7z`, `zip -r`, `unzip`, `fio`, `diskspd`, `docker build`, `git clone`, `Copy-Item -Recurse`, `Compress-Archive` | the disk(s) of the paths |
+| With `lockBuilds` on: `cargo build/test`, `npm run build`, `npm test`, `pytest` (not `-k`, a file or a test id), `dotnet build/test`, `gradle`, `mvn`, `msbuild`, `make`, `cmake --build`, `go test ./...` | `cpu` and the disk of the paths or of the working directory |
+
+The disk is that of the absolute paths in the command (every one, so a copy between two disks takes both), else that of the session's working directory. A command that matches several rows needs the union. Quoted prose, here-document bodies that are only written or printed, and the like are ignored; text that is executed (`bash -c "..."`, `| bash`, `eval`) is read. Add or exempt rules with `resourcePatterns`.
+
 ## Options
 
 Set in the plugin's settings.
 
 | Option | Default | Meaning |
 | - | - | - |
-| `enforce` | `deny` | `deny`: a heavy command is refused while the session does not hold the lock. `warn`: it runs, with a reminder. `off`: no check (the tool and `/hwlock` still work). |
-| `lockRoot` | empty | Folder for the lock and the waiter queue: an absolute local path (`C:/dir` on Windows, `/dir` elsewhere; relative, `~` and network paths are refused, with a toast, and the default is used). Empty: `.claude/hardware-lock` under your home folder. Every session that should share the lock needs the same value. |
-| `heavyPatterns` | empty | Regular expressions (case-insensitive), separated by newlines or `;`, tested against each Bash and PowerShell command. Empty uses the built-in set; a value replaces it. An invalid entry is ignored, with a toast. |
-
-The built-in set covers `cargo bench`, `--benchmark`, `hyperfine`, `go test ... -bench`, `npm run bench`, `train*.py`, `torchrun`, `accelerate launch`, `deepspeed`, `cargo criterion`, `vitest bench`, `llama-bench`, `vllm serve`, `docker run --gpus`, `python -m torch.distributed.run`, `stress`, `stress-ng`, `locust`, `wrk`, `ab -n`, `k6 run`, `artillery run`, `vegeta attack`, `npm run stress-test` and similar scripts, `soak_test.py` and similar, `emulator -avd`, `flutter run`, `espflash`, `esptool`, `avrdude`, `openocd`, `dfu-util`, `probe-rs`, `cargo flash`, `fastboot flash`, and `flash <image>.bin|hex|elf|uf2|img`. `nvidia-smi` as a query is not matched; neither are ordinary `npm test`, `cargo test` or `pytest`.
+| `enforce` | `deny` | `deny`: commands take locks and are refused when another owner holds one. `warn`: they run without locks, with a note. `off`: no check (the tool and `/hwlock` still work). |
+| `lockBuilds` | `on` | Lock builds and full test suites (`cpu` and the project's disk). `off`: only benchmarks, GPU jobs, emulators, flashing and disk-heavy jobs are locked. |
+| `lockRoot` | empty | Folder for the locks and the waiter queue: an absolute local path (`C:/dir` on Windows, `/dir` elsewhere; relative, `~` and network paths are refused, with a toast, and the default is used). Empty: `.claude/hardware-lock` under your home folder. Every session that should share the locks needs the same value. |
+| `resourcePatterns` | empty | A JSON array checked before the built-in table: `[{"pattern": "regex", "resources": ["gpu", "disk"], "label": "my job"}]`. Resources: `cpu`, `ram`, `gpu`, `vram`, `device`, `disk`. An empty `resources` list exempts a matching command. Invalid entries are ignored, with a toast. Replaces the `heavyPatterns` option of 0.1.x. |
+| `minFreeRamPercent` | `10` | Load check: note when less RAM than this is free. |
+| `minFreeVramMiB` | `1024` | Load check: note when the fullest GPU has less memory free (read with `nvidia-smi` when present). |
+| `maxCpuPercent` | `90` | Load check: note when the CPU is busier than this. |
 
 ## The tool
 
 `mcp__hardware-lock__hardware_lock`, with `action`:
 
-- `acquire` (`hardware`, `reason`, `expectedMinutes`): non-blocking. Returns `{ acquired: true }`, or `{ acquired: false, holder: { sessionId, hardware, reason, expectedEndAt }, queued: true }` and records the session as a waiter. Asking again while holding refreshes the description and end time.
-- `release`: releases the lock this session holds; refuses (and names the holder) if another session holds it.
-- `status`: the holder and the live waiters.
+- `acquire` (`resources`, `reason`, `expectedMinutes`, `shareWithSubagents`): for a long run across several commands, or to queue. `resources` are ids or aliases: `cpu`, `ram`, `gpu`, `vram`, `device`, `disk-<id>`, `disk:D:` (the disk of drive D), `disk:/mnt/x` (the disk of a path), `disk` (the disk of the working directory), `disks`, `all`. Non-blocking: `{ acquired: true }`, or `{ acquired: false, holders: [...], queued: true }` with every holder, nothing taken, and the session queued for the whole set. The 0.1.x `hardware` label alone still works and maps to resources. Asking again for what you hold refreshes its description and end time.
+- `release` (optional `resources`): frees what the owner took with the tool (or kept for a background command); by default all of it.
+- `status`: every resource with its holder and waiters, the disks found, and the live load readings.
 
-A subagent's command counts as its session's: the lock is per session, not per agent.
+**Owners.** The owner of a lock is the session and, inside it, the agent: the main loop, or one subagent. Each agent holds its own locks, so parallel leaves cannot run conflicting jobs, and a lock the main loop holds does not cover a leaf. The main loop can pass its locks to its subagents with `shareWithSubagents: true` on `acquire` (the subagents then run the commands under the main loop's lock; they cannot release it). Leaves are not meant to call the tool: root takes the locks and tells the leaf, or the hook takes them around the leaf's command.
 
 ## The command
 
 `/hwlock` with:
 
-- `status` (default): the holder, the waiters, the options and the lock folder.
-- `release`: releases this session's lock.
-- `break`: force-clears a lock held by another session. A user-only escape hatch for a holder you know is wedged; the holder is told on its next heartbeat that it lost the lock.
+- `status` (default): every resource lock, its holder and waiters, the disks, the load, the options and the lock folder.
+- `release [resources]`: releases this session's locks.
+- `break [resources]`: force-clears locks held by other sessions (all of them with no argument). A user-only escape hatch for a holder you know is wedged; the holder is told on its next heartbeat that it lost the lock. It is refused unless it came from the person's own prompt: the terminal (`composer`), Remote Control (`bridge`) or an SDK host such as the desktop app (`sdk`).
 
 ## How it works
 
-The lock is a directory, `~/.claude/hardware-lock/lock`, created with `mkdir`, which fails if the directory exists: that makes creation exclusive across processes (`cmd /c mkdir` on Windows). The owner record (`owner.json`: `{ sessionId, hardware, reason, acquiredAt, expectedEndAt, heartbeatAt, token }`) is never written inside the directory: it is written to a temporary file in the root and renamed in, so a write can never recreate a lock that was removed, and the rename fails if the directory is gone. The random `token` is read back after acquiring, and the session holds the lock only if it reads its own. The heartbeat rewrites the record the same way, and abandons the write if the session released meanwhile (a generation counter) or the record is no longer its own.
+Each resource lock is a directory, `~/.claude/hardware-lock/locks/<id>`, created with `mkdir`, which fails if the directory exists: that makes creation exclusive across processes (`cmd /c mkdir` on Windows). The owner record (`owner.json`: `{ sessionId, agentId, hardware, reason, acquiredAt, expectedEndAt, heartbeatAt, token, shared }`) is never written inside the directory: it is written to a temporary file in the root and renamed in, so a write can never recreate a lock that was removed, and the rename fails if the directory is gone. The random `token` is read back after acquiring, and an owner holds the lock only if it reads its own. The heartbeat rewrites each record the same way, and abandons the write if the hold was released meanwhile or the record is no longer its own.
 
-A stale lock is renamed to a unique tombstone (`stale-*`; only one contender wins a rename), examined there, and deleted. If what was moved is not stale (a live lock, or one whose owner record is not written yet and whose directory is young) it is put back. A rename that fails while the directory still exists (a virus scanner or indexer on Windows) is retried a few times; if it still fails the session is queued as a waiter instead of getting an error. At session end the mod does one rename (the lock to a tombstone, only if the record is its own) and marks its waiter entry dead; leftover tombstones are swept by the next session that acquires or polls.
+A set is taken in sorted order; when one is held by someone else, the ones just taken are released again and the answer names every holder. A stale lock is renamed to a unique tombstone (`stale-*`; only one contender wins a rename), examined there, and deleted; if what was moved is not stale (a live lock, or one whose owner record is not written yet and whose directory is young) it is put back. A rename that fails while the directory still exists (a virus scanner or indexer on Windows) is retried a few times; if it still fails the session is queued instead of getting an error. At session end the mod does one rename per lock (only if the record is its own) and marks its waiter entries dead; leftover tombstones are swept by the next session that acquires or polls.
 
 If this session's own timers stop for more than 30 seconds (the machine slept or hibernated), no lock is judged stale for the next 2 minutes, so holders that slept too have time to heartbeat again.
 
-Waiters are files under `~/.claude/hardware-lock/waiters/`; the earliest live waiter is woken first, and a woken waiter that does not take the lock ages out after 2 minutes so the next one is woken. A woken session is no longer queued: if `acquire` then finds the lock taken, it queues again.
+Waiters are files under `~/.claude/hardware-lock/waiters/`, one per owner, naming the set it waits for. A waiter is woken when every resource of its set is free and it is first among the live waiters of each of them; so a large set is not overtaken forever by small ones on the same resources (waiters on other resources do not hold it back), at the price that a small job can wait behind a larger one that is itself waiting. A woken waiter that does not take the locks ages out after 2 minutes so the next one is woken. A woken session is no longer queued: if `acquire` then finds something taken, it queues again.
+
+A 0.1.x lock (`~/.claude/hardware-lock/lock`) that is live (fresh heartbeat) counts as holding every resource; it is never written, and a stale one is ignored.
 
 ## Limits
 
-- **Pattern matching is heuristic.** It reads the command text with prose removed: the contents of quoted strings, and heredoc or PowerShell here-string bodies that are only written to a file or printed (`cat`, `tee`, `>`, `Set-Content`, `Out-File`, `Add-Content`), are ignored. Executed text is kept: a body piped into or named with a shell or interpreter (`bash <<EOF`, `| bash`, `iex`, `<<<`), and quoted text in command position, after an interpreter and its flags (`bash -c "..."`, `python "x.py"`, `powershell -Command "..."`), after `cmd /c`, `eval`, `iex`, `Start-Process` or `-ArgumentList`, or inside `$(...)` or backticks. Wrappers such as `sudo`, `time`, `nohup`, `nice -n N`, `env` and `timeout N` and `VAR=value` prefixes are skipped. A command with an unclosed quote or heredoc is matched as written. A heavy run behind a script (`./run.sh`) or an alias is not seen, and a harmless command that names a tool outside quotes (`echo hyperfine`) can still be refused. Scripts such as `train.py` and tools such as `esptool` or `deepspeed` match only when run (through an interpreter, `./`, or at the start of a command), not when installed or read. Tune `heavyPatterns`, or set `enforce` to `warn`.
-- **Cooperative.** The lock stops sessions that run the mod; a process started by hand, or in a session without it, is not stopped.
+- **Classification is heuristic.** It reads the command text, so a heavy job behind a script (`./run.sh`) or an alias is not seen, and a harmless command that names a tool outside quotes (`echo hyperfine`) can still take a lock. Scripts and tools match only when run, not when installed or read. A command with an unclosed quote or heredoc is read as written. Tune `resourcePatterns`, or set `enforce` to `warn`.
+- **Per-disk resolution is a heuristic too.** The disk comes from absolute paths in the command or the working directory: relative paths inside a command resolve against the working directory only when no absolute path is present, a path in a variable or a network share is not resolved (that job is not disk-locked), and RAID, spanned or mapped volumes are treated by what the OS reports. Without detection every disk job shares one lock.
+- **The load check is advisory.** It reads free RAM, CPU load and `nvidia-smi` free VRAM, cached 10 seconds, and only adds a note; it never refuses a job, and disk activity is not measured. CPU load on Linux is the 1-minute load average over the CPU count.
+- **Builds contend.** With `lockBuilds` on, two builds of one project (or of two projects on one disk) take turns; set it to `off` if that is too much, or exempt a command in `resourcePatterns`.
+- **Cooperative.** The locks stop sessions that run the mod; a process started by hand, or in a session without it, is not stopped.
 - **Machine-wide means one user account.** Sessions of other accounts have other home folders.
-- **No time limit on a live holder.** A holder that keeps heartbeating keeps the lock past its expected end; `/hwlock break` is the way out. `break` is refused unless it came from the person's own prompt: the terminal (`composer`), Remote Control (`bridge`) or an SDK host such as the desktop app (`sdk`); notifications, schedules, peers, plugins and unclassified origins are refused.
+- **No time limit on a live holder.** A holder that keeps heartbeating keeps its locks past their expected end; `/hwlock break` is the way out.
 - **The waiter wake needs a live session.** A waiting session that has exited is never woken; its entry ages out after 2 minutes.
-- **Races that remain.** A heartbeat checks the record just before renaming its update in, but the check and the rename are two steps: if another session takes the lock over in between, the old holder's record can replace the new one's, and the new holder finds out at its next heartbeat that it lost the lock. A tombstone put back after a takeover race can find a new lock already created; the displaced holder then learns at its next heartbeat that it lost the lock. A holder frozen for over 2 minutes (a stopped process, not a sleeping machine) can lose the lock to a takeover. In every one of these cases a displaced holder is only told it lost the lock; a heavy run it had already started is not stopped, so the two runs overlap for as long as that run lasts, not just until the next heartbeat.
+- **A queued set can wait behind a partial hold.** Waiters never hold part of their set while they wait, so a set that overlaps another waiter's can be delayed until that waiter has run.
+- **Races that remain.** A heartbeat checks the record just before renaming its update in, but the check and the rename are two steps: if another session takes the lock over in between, the old holder's record can replace the new one's, and the new holder finds out at its next heartbeat that it lost the lock. A tombstone put back after a takeover race can find a new lock already created; the displaced holder then learns at its next heartbeat that it lost the lock. A holder frozen for over 2 minutes (a stopped process, not a sleeping machine) can lose a lock to a takeover. In every one of these cases a displaced holder is only told it lost the lock; a job it had already started is not stopped, so the two jobs overlap for as long as that job lasts, not just until the next heartbeat.
 - **Clock jumps.** Staleness uses the wall clock; a session notices its own sleeps, not another process's clock being changed by hand.
 
 ## Development
 
-Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` checks the manifests and type-checks the hooks. Type declarations are laid in `.claude-plugin/types/` by the engine and are not committed. The tests run against an in-memory file system and process runner, so the real `cmd` and file-system behaviour is covered only by the manual check below.
+Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` checks the manifests and type-checks the hooks. Type declarations are laid in `.claude-plugin/types/` by the engine and are not committed. The tests run against an in-memory file system and process runner, so the real `cmd` and file-system behaviour is covered only by the manual check below. The disk and load commands were run once by hand on Windows to confirm the JSON the parsers read.
 
 ### Manual two-session smoke check (Windows)
 
-Use a scratch lock folder so your real lock is untouched: set the `lockRoot` option to a path with a space, for example `C:\Temp\hw lock test`, in both sessions (the same value in each), then restart or reload them. Without `lockRoot` the folder is `.claude\hardware-lock` under `USERPROFILE`, and the only way to move that is to redirect `USERPROFILE`, which also moves Claude Code's own configuration folder; prefer `lockRoot`.
+Use a scratch lock folder so your real locks are untouched: set the `lockRoot` option to a path with a space, for example `C:\Temp\hw lock test`, in both sessions (the same value in each), then restart or reload them. Without `lockRoot` the folder is `.claude\hardware-lock` under `USERPROFILE`, and the only way to move that is to redirect `USERPROFILE`, which also moves Claude Code's own configuration folder; prefer `lockRoot`.
 
-1. Start two Claude Code sessions, A and B, with the mod loaded. In each, run `/hwlock`: both report the lock free and the same root.
-2. Ask both to call `hardware_lock` with `acquire` at about the same time. Exactly one gets `acquired: true`; the other gets `acquired: false` with the holder and `queued: true`. `/hwlock` in either shows one holder and one waiter.
-3. In the loser, run a command that matches a heavy pattern (for example `cargo bench`): it is refused. In the winner the same command is allowed.
-4. Have the winner call `release`. Within about 15 seconds the loser is woken (a note if a turn is running, a prompt if idle) and can acquire.
-5. With the loser now holding the lock, end its process from Task Manager (kill, not `/exit`). In the other session, queue with `acquire`; after about 2 minutes the waiter is woken and takes the lock over. Check that the lock folder holds no `stale-*` directory a minute or so later.
-6. With one session holding the lock, type `/hwlock break` in the other, in the desktop app: the lock is cleared, and the holder is told it lost the lock at its next heartbeat (within 30 seconds).
-7. Close both sessions normally and confirm the lock folder has no `lock` directory.
+1. Start two Claude Code sessions, A and B, with the mod loaded. In each, run `/hwlock`: both list the resources free, the disks found (with drive letters and HDD/SSD), and the same root.
+2. In A call `hardware_lock` with `acquire` for `cpu` and `disk:D:`; in B for `gpu`: both succeed. In B then acquire `disk:E:` (the same physical disk as D): `acquired: false` with A as holder, and B is queued.
+3. In B run a build in a folder on D: it is refused naming A and the disk; a build on C runs.
+4. Have A release. Within about 15 seconds B is woken (a note if a turn is running, a prompt if idle).
+5. With B holding `cpu`, end its process from Task Manager (kill, not `/exit`). In A, queue with `acquire` for `cpu`; after about 2 minutes A is woken and takes the lock over. Check that the lock folder holds no `stale-*` directory a minute or so later.
+6. With one session holding a lock, type `/hwlock break` in the other, in the desktop app: it is cleared, and the holder is told it lost it at its next heartbeat (within 30 seconds).
+7. Close both sessions normally and confirm the `locks` folder holds no directories.
 
 MIT licensed.

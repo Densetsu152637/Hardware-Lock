@@ -1,16 +1,22 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import {
-  DEFAULT_EXPECTED_MIN, DENY_NO_LOCK, FREED_NOTE, FREED_PROMPT, HEARTBEAT_MS, MAX_EXPECTED_MIN, POLL_MS, RENAME_RETRY_MS, RENAME_TRIES,
-  STALE_MS, TAG, TICK_GAP_MS, TOMB_SWEEP_MS, WARN_NO_LOCK,
-  holderText, isHead, isStale, layoutOf, matchHeavy, mkdirArgv, moveArgv, parseOwner, parsePatterns, parseWaiter,
-  queueOf, removeDirArgv, removeFileArgv, safeId, unknownOwner, waiterPath,
+  DEFAULT_EXPECTED_MIN, HEARTBEAT_MS, MAX_EXPECTED_MIN, POLL_MS, RENAME_RETRY_MS, RENAME_TRIES, STALE_MS, TAG, TICK_GAP_MS, TOMB_SWEEP_MS,
+  denyHeld, freedNote, freedPrompt, holderText, isStale, layoutOf, mkdirArgv, moveArgv, ownerKeyOf, parseOwner, parseWaiter,
+  queueOf, removeDirArgv, removeFileArgv, safeId, unknownOwner, waiterPath, warnUnlocked,
 } from './logic'
-import type { Layout, Owner, Waiter } from './logic'
+import type { Layout, Owner, Waiter, Who } from './logic'
+import {
+  BASE_RESOURCES, DETECT_LSBLK, DETECT_WINDOWS, FALLBACK_DISK, NVIDIA_SMI, READ_WINDOWS,
+  classify, compileRules, legacyResources, loadWarnings, parseLsblk, parseNvidiaSmi, parseProc, parseUserRules, parseWindowsDisks,
+  parseWindowsReadings, readingsLine, resolveDisks, resolveResources, sortIds,
+} from './resources'
+import type { Disk, Readings, Rules, Thresholds } from './resources'
 
-// Hardware Lock: one machine-wide lease for heavy local runs. The lease is a directory created exclusively, so exactly
-// one session wins; the holder keeps a heartbeat in the directory, and a waiting session's own mod polls it and wakes
-// its session when it frees. No session ever messages another.
+// Hardware Lock: machine-wide leases for the resources heavy local jobs compete for: cpu, ram, gpu, vram, attached
+// devices, and each physical disk. A lease is a directory created exclusively, so exactly one owner wins; its holder
+// keeps a heartbeat in it, and a waiting session's own mod polls and wakes its session when what it waits for is free.
+// No session ever messages another.
 
 const PLUGIN = 'hardware-lock'
 /** The name the engine gives the tool, until `$.tool.register` says otherwise. */
@@ -21,31 +27,57 @@ const SHELLS = new Set(['Bash', 'PowerShell'])
 const WAITER_GARBAGE_MS = 10 * STALE_MS
 /** The origins `/hwlock break` accepts: the person's own prompt at the terminal, over Remote Control, or through an SDK host such as the desktop app. */
 const TYPED_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
+const DISK_CACHE_MS = 12 * 3_600_000
+const READING_CACHE_MS = 10_000
+const READING_TIMEOUT_MS = 3_000
+
+/** One lease this session holds, for one owner (the session's main loop or one of its subagents). */
+type Hold = {
+  id: string
+  who: Who
+  token: string
+  /** Foreground commands using it now; an automatic hold is released when this drops to 0 and it is not pinned. */
+  refs: number
+  /** Taken with the tool, or kept for a background command: released only by release or the end of the session. */
+  pinned: boolean
+  /** The main loop's hold covers its subagents too. */
+  shared: boolean
+}
+
+type Wait = { who: Who; resources: string[]; hardware: string; reason: string }
 
 const freshState = () => ({
-  /** The token of the lock this session holds ('' while it holds none). */
-  token: '',
-  /** Bumped whenever the hold ends, so a heartbeat already in flight knows it must not write. */
-  gen: 0,
-  held: false,
+  holds: new Map<string, Hold>(),
   heartbeat: null as Timer | null,
-  /** This session is queued and polling. */
-  waiting: false,
+  waits: new Map<string, Wait>(),
   poll: null as Timer | null,
   ticker: null as Timer | null,
-  /** When this session last ran a timer or looked at the lock; a long gap means the machine slept. */
+  /** When this session last ran a timer or looked at a lock; a long gap means the machine slept. */
   lastTick: 0,
   /** Until then no lock is judged stale: after a sleep every heartbeat looks old, the holders' own included. */
   suspectUntil: 0,
   mainTurn: '',
-  /** The poll is running now: a slow poll never overlaps the next. */
   polling: false,
+  /** Acquisitions of this session run one at a time, so parallel commands see each other's holds. */
+  chain: Promise.resolve() as Promise<unknown>,
   toolName: TOOL,
+  disks: [] as Disk[],
+  disksFailed: false,
+  cwd: '',
+  sys: null as { at: number; data: Readings } | null,
+  gpu: null as { at: number; data: Readings } | null,
 })
 
 let s = freshState()
 
-const cfg = { enforce: 'deny' as 'deny' | 'warn' | 'off', patterns: [] as RegExp[], invalid: [] as string[], lockRoot: '' }
+const cfg = {
+  enforce: 'deny' as 'deny' | 'warn' | 'off',
+  builds: true,
+  rules: compileRules([]) as Rules,
+  invalid: [] as string[],
+  lockRoot: '',
+  th: { minFreeRamPercent: 10, minFreeVramMiB: 1024, maxCpuPercent: 90 } as Thresholds,
+}
 
 const toast = ($: EngineInterface, text: string, timeoutMs = 8000) => {
   try { $.ui.toast(text, { timeoutMs }) } catch { /* a surface without toasts */ }
@@ -58,8 +90,10 @@ const note = async ($: EngineInterface, text: string) => {
 }
 
 const rand = () => Math.floor(Math.random() * 1e9).toString(36)
+const holdKey = (who: Who, id: string) => `${ownerKeyOf(who)}|${id}`
+const numberOption = (v: unknown, fallback: number): number => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : fallback }
 
-// ---- the lock on disk ---------------------------------------------------------------------------------------------
+// ---- the locks on disk --------------------------------------------------------------------------------------------
 
 let layoutCache: Layout | null = null
 
@@ -71,8 +105,18 @@ const layout = async ($: EngineInterface): Promise<Layout> => {
   return layoutCache
 }
 
+/** The layout of one resource's lock: the same folders, its own lock directory and owner record. */
+const resLayout = (l: Layout, id: string): Layout => ({ ...l, lock: `${l.locks}/${safeId(id)}`, owner: `${l.locks}/${safeId(id)}/owner.json` })
+
 const run = async ($: EngineInterface, argv: string[]): Promise<boolean> => {
   try { return (await $.process.run(argv, { timeoutMs: 15_000 })).exitCode === 0 } catch { return false }
+}
+
+const runOut = async ($: EngineInterface, argv: string[], timeoutMs: number): Promise<string | null> => {
+  try {
+    const done = await $.process.run(argv, { timeoutMs })
+    return done.exitCode === 0 ? done.stdout : null
+  } catch { return null }
 }
 
 const exists = async ($: EngineInterface, path: string): Promise<boolean> => {
@@ -132,15 +176,26 @@ const holderOf = (snap: Snapshot, now: number): Owner | null => {
   return snap.owner ?? unknownOwner(snap.mtime, now)
 }
 
-/**
- * Whether `owner` is this session's hold: its session, and (for a record with a token) the token this session holds. A
- * record of this session left behind by a write that outlived a release carries a token it no longer holds.
- */
-const isMine = (owner: Owner | null | undefined, me: string): boolean =>
-  owner !== null && owner !== undefined && owner.sessionId === me && (owner.token === '' ? s.token === '' : owner.token === s.token)
+/** Whether `owner` is the hold this process keeps for `who` on `id`: same owner, and the token of that hold. */
+const isMine = (owner: Owner | null | undefined, who: Who, id: string): boolean => {
+  if (!owner || owner.sessionId !== who.sessionId || owner.agentId !== who.agentId) return false
+  const hold = s.holds.get(holdKey(who, id))
+  return hold !== undefined && owner.token === hold.token
+}
+
+/** The hold that covers `who` on `id`: its own, or the main loop's when that was taken with shareWithSubagents. */
+const coveringHold = (who: Who, id: string): Hold | undefined => {
+  const own = s.holds.get(holdKey(who, id))
+  if (own) return own
+  if (who.agentId) {
+    const main = s.holds.get(holdKey({ sessionId: who.sessionId, agentId: '' }, id))
+    if (main?.shared) return main
+  }
+  return undefined
+}
 
 /**
- * Puts `owner` in `lock/owner.json`: written to a temporary file under the root (outside the lock directory, so a write
+ * Puts `owner` in `<lock>/owner.json`: written to a temporary file under the root (outside the lock directory, so a write
  * can never recreate a lock that was removed), then renamed in, which fails when the directory is gone. `guard`, when
  * given, is asked just before the rename; false abandons the write.
  */
@@ -173,19 +228,19 @@ const sweepTombs = async ($: EngineInterface, l: Layout, now: number) => {
 type Attempt = { acquired: true; token: string } | { acquired: false; holder: Owner | null; error?: string }
 
 /**
- * Takes the lock if it is free or stale. `mkdir` fails when the directory exists, which makes creation exclusive across
- * processes. The owner record, with a fresh token, is renamed in from outside the directory and read back: the lock is
- * this session's only if the token read is its own. A stale lock is first renamed to a unique tombstone (only one
+ * Takes one resource's lock if it is free or stale. `mkdir` fails when the directory exists, which makes creation exclusive
+ * across processes. The owner record, with a fresh token, is renamed in from outside the directory and read back: the lock
+ * is this owner's only if the token read is its own. A stale lock is first renamed to a unique tombstone (only one
  * contender wins a rename) and examined there; a tombstone that turns out to be a live lock is put back.
  */
-const tryAcquire = async ($: EngineInterface, l: Layout, me: string, info: { hardware: string; reason: string; minutes: number }): Promise<Attempt> => {
-  await sweepTombs($, l, await $.clock.now())
+const tryAcquire = async ($: EngineInterface, l: Layout, who: Who, id: string, info: { hardware: string; reason: string; minutes: number; shared: boolean }): Promise<Attempt> => {
+  const key = ownerKeyOf(who)
   for (let round = 0; round < 4; round++) {
     const now = await $.clock.now()
-    if (!l.isWindows) await run($, ['mkdir', '-p', l.root])
+    if (!l.isWindows) await run($, ['mkdir', '-p', l.locks])
     if (await run($, mkdirArgv(l.lock, l.isWindows))) {
       const token = `${now.toString(36)}-${rand()}${rand()}`
-      const owner: Owner = { sessionId: me, hardware: info.hardware, reason: info.reason, acquiredAt: now, expectedEndAt: now + info.minutes * 60_000, heartbeatAt: now, token }
+      const owner: Owner = { sessionId: who.sessionId, agentId: who.agentId, hardware: info.hardware, reason: info.reason, acquiredAt: now, expectedEndAt: now + info.minutes * 60_000, heartbeatAt: now, token, shared: info.shared }
       let made: number | undefined
       try { made = (await $.fs.stat(l.lock)).mtimeMs } catch { /* no time to compare: leave the directory alone */ }
       if (!(await placeOwner($, l, owner))) {
@@ -195,7 +250,7 @@ const tryAcquire = async ($: EngineInterface, l: Layout, me: string, info: { har
         const there = await readOwner($, l.owner)
         let nowMtime: number | undefined
         try { nowMtime = (await $.fs.stat(l.lock)).mtimeMs } catch { /* gone */ }
-        if (nowMtime !== undefined && nowMtime === made && (!there || there.token === token)) await moveLock($, l, `${l.root}/stale-${safeId(me)}-${now}-${rand()}`)
+        if (nowMtime !== undefined && nowMtime === made && (!there || there.token === token)) await moveLock($, l, `${l.root}/stale-${safeId(key)}-${now}-${rand()}`)
         continue
       }
       const back = await readOwner($, l.owner)
@@ -206,15 +261,15 @@ const tryAcquire = async ($: EngineInterface, l: Layout, me: string, info: { har
     if (!snap.exists) continue // removed between the failed mkdir and now: try again
     const cur = snap.owner
     const stale = staleNow(snap, now)
-    if (!stale && cur && isMine(cur, me)) {
-      // Already this session's: take the new description and end time.
-      const refreshed: Owner = { ...cur, hardware: info.hardware, reason: info.reason, expectedEndAt: now + info.minutes * 60_000, heartbeatAt: now }
+    if (!stale && cur && isMine(cur, who, id)) {
+      // Already this owner's: take the new description and end time.
+      const refreshed: Owner = { ...cur, hardware: info.hardware, reason: info.reason, expectedEndAt: now + info.minutes * 60_000, heartbeatAt: now, shared: info.shared }
       if (await placeOwner($, l, refreshed)) return { acquired: true, token: cur.token }
       continue
     }
     if (!stale) return { acquired: false, holder: holderOf(snap, now) }
     // Stale: clear it.
-    const tomb = `${l.root}/stale-${safeId(me)}-${now}-${rand()}`
+    const tomb = `${l.root}/stale-${safeId(key)}-${now}-${rand()}`
     if (!(await moveLock($, l, tomb))) {
       if (!(await exists($, l.lock))) continue // someone else cleared it first
       return { acquired: false, holder: cur ?? unknownOwner(snap.mtime, now) } // cannot move it now: queue, and try again later
@@ -232,7 +287,7 @@ const tryAcquire = async ($: EngineInterface, l: Layout, me: string, info: { har
   return { acquired: false, holder: null, error: 'could not create the lock directory' }
 }
 
-/** Frees the lock by renaming it away at once (a half-deleted directory is never mistaken for a holder); `full` deletes it too. */
+/** Frees a lock by renaming it away at once (a half-deleted directory is never mistaken for a holder); `full` deletes it too. */
 const releaseLock = async ($: EngineInterface, l: Layout, full = true, tries = true): Promise<boolean> => {
   const tomb = `${l.root}/stale-release-${await $.clock.now()}-${rand()}`
   if (await moveLock($, l, tomb, tries)) {
@@ -241,6 +296,14 @@ const releaseLock = async ($: EngineInterface, l: Layout, full = true, tries = t
   }
   return !(await exists($, l.lock))
 }
+
+/** The 0.1.x single lock, while a session of that version holds it with a fresh heartbeat: it stands for every resource. Never written. */
+const legacyHolder = async ($: EngineInterface, l: Layout): Promise<Owner | null> => {
+  const snap = await snapshot($, l)
+  return holderOf(snap, await $.clock.now())
+}
+
+// ---- waiters ----------------------------------------------------------------------------------------------------
 
 const readWaiters = async ($: EngineInterface, l: Layout, now: number): Promise<Waiter[]> => {
   let names: string[] = []
@@ -257,90 +320,238 @@ const readWaiters = async ($: EngineInterface, l: Layout, now: number): Promise<
   return out
 }
 
-const writeWaiter = ($: EngineInterface, l: Layout, w: Waiter) => $.fs.write(waiterPath(l, w.sessionId), JSON.stringify(w, null, 2))
-const dropWaiter = async ($: EngineInterface, l: Layout, sessionId: string) => {
-  const path = waiterPath(l, sessionId)
+const writeWaiter = ($: EngineInterface, l: Layout, w: Waiter) => $.fs.write(waiterPath(l, ownerKeyOf(w)), JSON.stringify(w, null, 2))
+const dropWaiter = async ($: EngineInterface, l: Layout, who: Who) => {
+  const path = waiterPath(l, ownerKeyOf(who))
   if (await exists($, path)) await run($, removeFileArgv(path, l.isWindows))
 }
 
-// ---- status, heartbeat and waiting -------------------------------------------------------------------------------
+// ---- disks and readings -------------------------------------------------------------------------------------------
 
-const setStatus = ($: EngineInterface, text?: string) => {
-  try { $.ui.status(text) } catch { /* no status line on this surface */ }
+/** Detects the physical disks (cached 12 hours in the store; `force` looks again). A failure leaves one lock for all disks. */
+const loadDisks = async ($: EngineInterface, l: Layout, force: boolean): Promise<void> => {
+  const now = await $.clock.now()
+  if (!force) {
+    try {
+      const cached = (await $.store.get('disks')) as { at?: number; disks?: Disk[]; failed?: boolean } | undefined
+      if (cached && Array.isArray(cached.disks) && cached.disks.length > 0 && typeof cached.at === 'number' && now - cached.at < DISK_CACHE_MS) {
+        s.disks = cached.disks
+        s.disksFailed = cached.failed === true
+        return
+      }
+    } catch { /* no store: detect */ }
+  }
+  const out = l.isWindows
+    ? await runOut($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', DETECT_WINDOWS], 20_000)
+    : await runOut($, DETECT_LSBLK, 10_000)
+  const found = out === null ? null : l.isWindows ? parseWindowsDisks(out) : parseLsblk(out)
+  s.disksFailed = found === null
+  s.disks = found ?? [FALLBACK_DISK]
+  try { await $.store.set('disks', { at: now, disks: s.disks, failed: s.disksFailed }) } catch { /* not cached */ }
+  if (s.disksFailed) toast($, 'Hardware Lock could not detect the disks: all disk jobs share one lock (Hardware Lock).', 12_000)
 }
 
-/** Ends this session's claim: its heartbeat stops, and one already in flight is told to abandon its write. */
-const stopHeartbeat = () => { s.heartbeat?.cancel(); s.heartbeat = null; s.held = false; s.token = ''; s.gen++ }
-const stopPoll = () => { s.poll?.cancel(); s.poll = null; s.waiting = false }
+const sessionCwd = async ($: EngineInterface): Promise<string> => {
+  try { return await $.session.cwd() } catch { return s.cwd }
+}
 
-/** The lock this session believed it held is gone or another's: stop claiming it, and tell the model. */
-const lost = async ($: EngineInterface) => {
-  stopHeartbeat()
+/** Live readings of what the needs touch, each cached 10 seconds; a reading that cannot be had is left out. */
+const readNow = async ($: EngineInterface, l: Layout, needs: readonly string[]): Promise<Readings> => {
+  const now = await $.clock.now()
+  const out: Readings = {}
+  if (needs.includes('cpu') || needs.includes('ram')) {
+    if (!s.sys || now - s.sys.at > READING_CACHE_MS) {
+      let data: Readings = {}
+      if (l.isWindows) {
+        const text = await runOut($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', READ_WINDOWS], READING_TIMEOUT_MS)
+        data = text === null ? {} : parseWindowsReadings(text)
+      } else {
+        try {
+          const cpus = Number((await runOut($, ['nproc'], READING_TIMEOUT_MS)) ?? 0)
+          data = parseProc(String(await $.fs.read('/proc/meminfo')), String(await $.fs.read('/proc/loadavg')), cpus)
+        } catch { data = {} }
+      }
+      s.sys = { at: now, data }
+    }
+    Object.assign(out, s.sys.data)
+  }
+  if (needs.includes('gpu') || needs.includes('vram')) {
+    if (!s.gpu || now - s.gpu.at > READING_CACHE_MS) {
+      const text = await runOut($, NVIDIA_SMI, READING_TIMEOUT_MS)
+      s.gpu = { at: now, data: text === null ? {} : parseNvidiaSmi(text) }
+    }
+    Object.assign(out, s.gpu.data)
+  }
+  return out
+}
+
+// ---- status, holds and heartbeat ----------------------------------------------------------------------------------
+
+const setStatus = ($: EngineInterface) => {
+  try {
+    const mine = [...s.holds.values()].filter(h => h.pinned || h.refs > 0).map(h => h.id)
+    const waiting = [...s.waits.values()].flatMap(w => w.resources)
+    $.ui.status(mine.length > 0 ? `🔒 Hardware lock held: ${sortIds(mine).join(', ')}` : waiting.length > 0 ? `⏳ Waiting for hardware lock: ${sortIds(waiting).join(', ')}` : undefined)
+  } catch { /* no status line on this surface */ }
+}
+
+const stopPoll = () => { s.poll?.cancel(); s.poll = null }
+
+function stopHeartbeatIfIdle() {
+  if (s.holds.size === 0) { s.heartbeat?.cancel(); s.heartbeat = null }
+}
+
+/** The locks this session believed it held are gone or another's: forget them, and tell the model. */
+const lost = async ($: EngineInterface, holds: Hold[]) => {
+  for (const h of holds) s.holds.delete(holdKey(h.who, h.id))
+  stopHeartbeatIfIdle()
   setStatus($)
-  toast($, 'Hardware lock lost: it was cleared or taken over. Acquire it again before the heavy run (Hardware Lock).', 12_000)
-  await note($, `${TAG} This session no longer holds the hardware lock (it was cleared or taken over). If a heavy hardware run is still ahead, acquire it again with hardware_lock before running.`)
+  const names = sortIds(holds.map(h => h.id)).join(', ')
+  toast($, `Hardware lock lost (${names}): it was cleared or taken over. Acquire it again before the heavy run (Hardware Lock).`, 12_000)
+  await note($, `${TAG} This session no longer holds the hardware lock for ${names} (it was cleared or taken over). If a heavy hardware run is still ahead, acquire it again with hardware_lock before running; a run already started is not stopped by the mod.`)
 }
 
 const beat = async ($: EngineInterface) => {
-  const gen = s.gen
   try {
     tick(await $.clock.now())
     const l = await layout($)
-    const me = await $.session.id()
-    const snap = await snapshot($, l)
-    if (gen !== s.gen) return // released while this beat was reading
-    if (!isMine(snap.owner, me) || !s.token) return await lost($)
-    const mine = snap.owner as Owner
-    const ok = await placeOwner($, l, { ...mine, heartbeatAt: await $.clock.now() }, async () => gen === s.gen && isMine(await readOwner($, l.owner), me))
-    if (!ok && gen === s.gen && !isMine((await snapshot($, l)).owner, me)) await lost($)
+    const gone: Hold[] = []
+    for (const h of [...s.holds.values()]) {
+      const rl = resLayout(l, h.id)
+      const snap = await snapshot($, rl)
+      if (s.holds.get(holdKey(h.who, h.id)) !== h) continue // released while this beat was reading
+      if (!isMine(snap.owner, h.who, h.id)) { gone.push(h); continue }
+      const mine = snap.owner as Owner
+      const ok = await placeOwner($, rl, { ...mine, heartbeatAt: await $.clock.now() },
+        async () => s.holds.get(holdKey(h.who, h.id)) === h && isMine(await readOwner($, rl.owner), h.who, h.id))
+      if (!ok && s.holds.get(holdKey(h.who, h.id)) === h && !isMine((await snapshot($, rl)).owner, h.who, h.id)) gone.push(h)
+    }
+    if (gone.length > 0) await lost($, gone)
   } catch { /* the next beat tries again; a lock stale for 2 minutes is taken over by others */ }
 }
 
-const startHeartbeat = ($: EngineInterface, token: string) => {
-  s.heartbeat?.cancel()
-  s.held = true
-  s.token = token
-  s.heartbeat = $.clock.every(HEARTBEAT_MS, () => { void beat($) })
+const ensureHeartbeat = ($: EngineInterface) => {
+  if (!s.heartbeat) s.heartbeat = $.clock.every(HEARTBEAT_MS, () => { void beat($) })
 }
 
-const holdingText = (o: Owner) => `🔒 Hardware lock held: ${o.hardware || 'hardware'}`
+/** Frees one hold: forgotten first (a heartbeat in flight then abandons its write), then the lock directory is renamed away if the record is still its own. */
+const releaseHold = async ($: EngineInterface, h: Hold, full = true, tries = true): Promise<boolean> => {
+  s.holds.delete(holdKey(h.who, h.id))
+  stopHeartbeatIfIdle()
+  const l = await layout($)
+  const rl = resLayout(l, h.id)
+  const owner = await readOwner($, rl.owner)
+  if (!owner || owner.token !== h.token) return true
+  return releaseLock($, rl, full, tries)
+}
+
+// ---- acquiring a set ----------------------------------------------------------------------------------------------
+
+type Held = { resource: string; holder: Owner }
+type SetResult = { ok: true; taken: string[] } | { ok: false; held: Held[]; error?: string }
+
+/**
+ * Takes every resource of `ids` for `who` or none: in the canonical order, so two sessions cannot wait on each other, and
+ * with no hold-and-wait: when any is held by someone else, what was just taken is released again. A resource already
+ * held by the owner (or covered by its main loop's shared hold) counts as held by the caller.
+ */
+const acquireSet = ($: EngineInterface, who: Who, ids: readonly string[], info: { hardware: string; reason: string; minutes: number; shared: boolean }): Promise<SetResult> => {
+  const turn = s.chain.then(() => acquireSetNow($, who, ids, info), () => acquireSetNow($, who, ids, info))
+  s.chain = turn.catch(() => undefined)
+  return turn
+}
+
+const acquireSetNow = async ($: EngineInterface, who: Who, ids: readonly string[], info: { hardware: string; reason: string; minutes: number; shared: boolean }): Promise<SetResult> => {
+  const l = await layout($)
+  await sweepTombs($, l, await $.clock.now())
+  const wanted = sortIds(ids)
+  const legacy = await legacyHolder($, l)
+  if (legacy) return { ok: false, held: wanted.map(resource => ({ resource, holder: legacy })) }
+  const taken: Hold[] = []
+  const held: Held[] = []
+  let error: string | undefined
+  for (const id of wanted) {
+    const own = s.holds.get(holdKey(who, id))
+    // The main loop's shared hold covers a subagent: nothing to take. An owner's own hold is taken again, which refreshes its record.
+    if (!own && coveringHold(who, id)) continue
+    const rl = resLayout(l, id)
+    if (held.length > 0 || error) {
+      // Already failing: only look, so the answer names every holder.
+      const holder = holderOf(await snapshot($, rl), await $.clock.now())
+      if (holder && !(holder.sessionId === who.sessionId && holder.agentId === who.agentId)) held.push({ resource: id, holder })
+      continue
+    }
+    const attempt = await tryAcquire($, rl, who, id, info)
+    if (attempt.acquired) {
+      if (!own) {
+        const hold: Hold = { id, who, token: attempt.token, refs: 0, pinned: false, shared: info.shared }
+        s.holds.set(holdKey(who, id), hold)
+        taken.push(hold)
+      }
+    } else if (attempt.error) {
+      error = attempt.error
+    } else {
+      held.push({ resource: id, holder: attempt.holder ?? unknownOwner(undefined, await $.clock.now()) })
+    }
+  }
+  if (held.length > 0 || error) {
+    for (const h of taken) await releaseHold($, h)
+    return { ok: false, held, error }
+  }
+  if (taken.length > 0) ensureHeartbeat($)
+  return { ok: true, taken: taken.map(h => h.id) }
+}
+
+// ---- waiting and waking -------------------------------------------------------------------------------------------
 
 /** Wake the waiting session: a note to a turn that is running, a prompt to one that is idle (or that ended meanwhile). */
-const wake = async ($: EngineInterface) => {
+const wake = async ($: EngineInterface, resources: string[]) => {
   if (s.mainTurn) {
-    await note($, FREED_NOTE)
+    await note($, freedNote(resources))
     // The turn may have ended while the note was being stored, and then nothing reads it until the next prompt.
-    if (!s.mainTurn) { try { await $.prompt.submit({ text: FREED_PROMPT }) } catch { /* the note stands */ } }
+    if (!s.mainTurn) { try { await $.prompt.submit({ text: freedPrompt(resources) }) } catch { /* the note stands */ } }
     return
   }
-  try { await $.prompt.submit({ text: FREED_PROMPT }) } catch { await note($, FREED_NOTE) }
+  try { await $.prompt.submit({ text: freedPrompt(resources) }) } catch { await note($, freedNote(resources)) }
 }
 
+/** Whether the waiter is first among the live waiters of every resource it wants, so a large set is not overtaken forever. */
+const isHeadOfAll = (all: readonly Waiter[], me: Waiter, now: number): boolean =>
+  me.resources.every(r => {
+    const q = queueOf(all.filter(w => w.resources.includes(r)), now)
+    return q.length === 0 || ownerKeyOf(q[0] as Waiter) === ownerKeyOf(me)
+  })
+
 const pollOnce = async ($: EngineInterface) => {
-  if (s.polling || !s.waiting) return
+  if (s.polling || s.waits.size === 0) return
   s.polling = true
   try {
     const l = await layout($)
-    const me = await $.session.id()
     const now = await $.clock.now()
-    const all = await readWaiters($, l, now)
-    const mine = all.find(w => w.sessionId === me)
-    if (!mine) { stopPoll(); setStatus($); return } // dequeued (acquired, or the file was removed)
-    const snap = await snapshot($, l)
-    const holder = holderOf(snap, now)
     tick(now)
-    if (isMine(holder, me)) { await dropWaiter($, l, me); stopPoll(); return }
-    if (!holder && isHead(all, me, now)) {
-      // First in line and the lock is free: tell this session, once, and stop refreshing so the entry ages out if unused.
-      await writeWaiter($, l, { ...mine, notifiedAt: now })
-      stopPoll()
-      setStatus($)
-      toast($, 'The hardware lock is free (Hardware Lock).', 8000)
-      await wake($)
-      return
+    const all = await readWaiters($, l, now)
+    const legacy = await legacyHolder($, l)
+    for (const [key, wait] of [...s.waits]) {
+      const mine = all.find(w => ownerKeyOf(w) === key)
+      if (!mine) { s.waits.delete(key); continue } // dequeued (acquired, or the file was removed)
+      let free = legacy === null
+      for (const id of wait.resources) {
+        if (!free) break
+        if (coveringHold(wait.who, id)) continue
+        free = holderOf(await snapshot($, resLayout(l, id)), now) === null
+      }
+      if (free && isHeadOfAll(all, mine, now)) {
+        // First in line for all of it and all of it is free: tell this session, once, and stop refreshing so the entry ages out if unused.
+        await writeWaiter($, l, { ...mine, notifiedAt: now })
+        s.waits.delete(key)
+        toast($, `The hardware lock is free (${wait.resources.join(', ')}) (Hardware Lock).`, 8000)
+        await wake($, wait.resources)
+      } else {
+        await writeWaiter($, l, { ...mine, heartbeatAt: now })
+      }
     }
-    await writeWaiter($, l, { ...mine, heartbeatAt: now })
-    if (holder) setStatus($, `⏳ Waiting for hardware lock: ${holder.hardware || 'hardware'} (held by ${holder.sessionId.slice(0, 8)})`)
+    if (s.waits.size === 0) stopPoll()
+    setStatus($)
     await sweepTombs($, l, now)
   } catch { /* the next poll tries again */ } finally {
     s.polling = false
@@ -348,139 +559,213 @@ const pollOnce = async ($: EngineInterface) => {
 }
 
 const startPoll = ($: EngineInterface) => {
-  s.poll?.cancel()
-  s.waiting = true
-  s.poll = $.clock.every(POLL_MS, () => { void pollOnce($) })
+  if (!s.poll) s.poll = $.clock.every(POLL_MS, () => { void pollOnce($) })
 }
 
 // ---- the tool -----------------------------------------------------------------------------------------------------
 
-type ToolInput = { action?: unknown; hardware?: unknown; reason?: unknown; expectedMinutes?: unknown }
+type ToolInput = {
+  action?: unknown; resources?: unknown; hardware?: unknown; reason?: unknown; expectedMinutes?: unknown; shareWithSubagents?: unknown
+}
 
 const answer = (value: Record<string, unknown>) => ({ result: JSON.stringify(value) })
 
-const holderView = (o: Owner, now: number) => ({
-  sessionId: o.sessionId, hardware: o.hardware, reason: o.reason,
+const whoOf = async ($: EngineInterface, e: { agentId?: unknown }): Promise<Who> =>
+  ({ sessionId: await $.session.id(), agentId: typeof e.agentId === 'string' ? e.agentId : '' })
+
+const holderView = (resource: string, o: Owner, now: number) => ({
+  resource, sessionId: o.sessionId, agentId: o.agentId || undefined, hardware: o.hardware, reason: o.reason,
   expectedEndAt: new Date(o.expectedEndAt).toISOString(), expectedMinutesLeft: Math.max(Math.round((o.expectedEndAt - now) / 60_000), 0),
 })
 
-const acquire = async ($: EngineInterface, input: ToolInput) => {
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : typeof v === 'string' && v.trim() ? [v] : [])
+
+const validIds = (): string[] => [...BASE_RESOURCES, ...s.disks.map(d => d.id)]
+
+/** The resource ids a call names: `resources` (ids and aliases), else the 0.1.x `hardware` label. */
+const wanted = async ($: EngineInterface, input: ToolInput): Promise<{ ids: string[]; unknown: string[] }> => {
   const l = await layout($)
-  const me = await $.session.id()
-  const hardware = (typeof input.hardware === 'string' && input.hardware.trim()) || 'hardware'
+  const cwd = await sessionCwd($)
+  const named = strings(input.resources)
+  const tokens = named.length > 0 ? named : typeof input.hardware === 'string' && input.hardware.trim() ? legacyResources(input.hardware) : []
+  return resolveResources(tokens, s.disks, cwd, l.isWindows)
+}
+
+const acquire = async ($: EngineInterface, who: Who, input: ToolInput) => {
+  const want = await wanted($, input)
+  if (want.unknown.length > 0) return answer({ acquired: false, error: `unknown resource(s): ${want.unknown.join(', ')}`, resources: validIds(), note: 'Use resource ids (cpu, ram, gpu, vram, device, disk-<id>), or aliases such as "disk:D:" or "disk" (the disk of the working directory).' })
+  if (want.ids.length === 0) return answer({ acquired: false, error: 'name the resources to acquire', resources: validIds() })
+  const l = await layout($)
   const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
   const asked = Number(input.expectedMinutes)
   const minutes = Number.isFinite(asked) && asked > 0 ? Math.min(asked, MAX_EXPECTED_MIN) : DEFAULT_EXPECTED_MIN
-  const attempt = await tryAcquire($, l, me, { hardware, reason, minutes })
+  const hardware = (typeof input.hardware === 'string' && input.hardware.trim()) || want.ids.join(', ')
+  const shared = input.shareWithSubagents === true && who.agentId === ''
+  const res = await acquireSet($, who, want.ids, { hardware, reason, minutes, shared })
   const now = await $.clock.now()
   tick(now)
-  if (attempt.acquired) {
-    await dropWaiter($, l, me)
-    stopPoll()
-    startHeartbeat($, attempt.token)
-    setStatus($, `🔒 Hardware lock held: ${hardware}`)
-    return answer({ acquired: true, hardware, expectedMinutes: minutes, note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends.' })
+  if (res.ok) {
+    for (const id of want.ids) {
+      const h = coveringHold(who, id)
+      if (h && h.who.agentId === who.agentId) { h.pinned = true; h.shared = h.shared || shared }
+    }
+    // The queue entry goes when what it waited for is now held; acquiring something else leaves it in line.
+    const waiting = (await readWaiters($, l, now)).find(w => ownerKeyOf(w) === ownerKeyOf(who))
+    if (waiting && waiting.resources.every(r => want.ids.includes(r))) {
+      s.waits.delete(ownerKeyOf(who))
+      await dropWaiter($, l, who)
+    }
+    if (s.waits.size === 0) stopPoll()
+    setStatus($)
+    const warnings = loadWarnings(await readNow($, l, want.ids), want.ids, cfg.th)
+    return answer({
+      acquired: true, resources: want.ids, expectedMinutes: minutes,
+      sharedWithSubagents: shared || undefined,
+      loadWarnings: warnings.length > 0 ? warnings : undefined,
+      note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends.',
+    })
   }
-  if (attempt.error) return answer({ acquired: false, error: attempt.error, note: 'The lock could not be created: do not wait for it; tell the user.' })
-  const holder = attempt.holder
-  const existing = (await readWaiters($, l, now)).find(w => w.sessionId === me)
-  await writeWaiter($, l, { sessionId: me, hardware, reason, registeredAt: existing?.registeredAt ?? now, heartbeatAt: now })
+  if (res.error) return answer({ acquired: false, error: res.error, note: 'The lock could not be created: do not wait for it; tell the user.' })
+  const key = ownerKeyOf(who)
+  const existing = (await readWaiters($, l, now)).find(w => ownerKeyOf(w) === key)
+  const waiter: Waiter = { sessionId: who.sessionId, agentId: who.agentId, hardware, reason, resources: want.ids, registeredAt: existing?.registeredAt ?? now, heartbeatAt: now }
+  await writeWaiter($, l, waiter)
+  s.waits.set(key, { who, resources: want.ids, hardware, reason })
   startPoll($)
-  const ahead = queueOf(await readWaiters($, l, now), now).findIndex(w => w.sessionId === me)
-  if (holder) setStatus($, `⏳ Waiting for hardware lock: ${holder.hardware || 'hardware'}`)
+  setStatus($)
+  const ahead = queueOf((await readWaiters($, l, now)).filter(w => w.resources.some(r => want.ids.includes(r))), now).findIndex(w => ownerKeyOf(w) === key)
   return answer({
     acquired: false,
-    holder: holder ? holderView(holder, now) : undefined,
+    holders: res.held.map(h => holderView(h.resource, h.holder, now)),
     queued: true,
     waitersAhead: Math.max(ahead, 0),
-    note: 'Do other ready work meanwhile. This session is queued and will be told when the lock frees; do not poll and do not run the heavy command.',
+    note: 'Nothing was taken (all of the resources or none). Do other ready work meanwhile. This session is queued and will be told when all of them are free; do not poll and do not run the heavy command.',
   })
 }
 
-const release = async ($: EngineInterface) => {
-  const l = await layout($)
-  const me = await $.session.id()
-  const snap = await snapshot($, l)
-  if (!snap.exists) { stopHeartbeat(); setStatus($); return answer({ released: false, reason: 'the lock is not held by anyone' }) }
-  if (!isMine(snap.owner, me)) {
-    const now = await $.clock.now()
-    return answer({ released: false, reason: 'this session does not hold the lock', holder: snap.owner ? holderView(snap.owner, now) : undefined })
+const release = async ($: EngineInterface, who: Who, input: ToolInput) => {
+  const named = strings(input.resources)
+  const mine = [...s.holds.values()].filter(h => ownerKeyOf(h.who) === ownerKeyOf(who))
+  let targets = mine.filter(h => h.pinned)
+  const problems: string[] = []
+  if (named.length > 0) {
+    const r = resolveResources(named, s.disks, await sessionCwd($), (await layout($)).isWindows)
+    if (r.unknown.length > 0) return answer({ released: [], error: `unknown resource(s): ${r.unknown.join(', ')}`, resources: validIds() })
+    targets = []
+    for (const id of r.ids) {
+      const h = mine.find(x => x.id === id)
+      if (!h) problems.push(`${id}: not held by this owner`)
+      else if (!h.pinned) problems.push(`${id}: in use by a running command; it is released when that command ends`)
+      else targets.push(h)
+    }
   }
-  stopHeartbeat()
-  const ok = await releaseLock($, l)
+  const released: string[] = []
+  for (const h of targets) {
+    if (await releaseHold($, h)) released.push(h.id)
+    else problems.push(`${h.id}: could not remove the lock directory`)
+  }
   setStatus($)
-  return answer(ok ? { released: true } : { released: false, reason: 'could not remove the lock directory' })
+  return answer({ released, problems: problems.length > 0 ? problems : undefined, note: released.length === 0 && problems.length === 0 ? 'This owner holds nothing it took explicitly.' : undefined })
 }
 
-const statusOf = async ($: EngineInterface) => {
+type ResourceRow = { id: string; label: string; holder: Owner | null; isStale: boolean; waiters: Waiter[] }
+
+const statusOf = async ($: EngineInterface, who: Who) => {
   const l = await layout($)
-  const me = await $.session.id()
   const now = await $.clock.now()
-  const snap = await snapshot($, l)
-  const holder = holderOf(snap, now)
-  const waiters = queueOf(await readWaiters($, l, now), now)
-  return {
-    me, now, holder, waiters,
-    isMine: isMine(holder, me),
-    isStaleLock: staleNow(snap, now),
-    view: answer({
-      held: Boolean(holder),
-      heldByThisSession: isMine(holder, me),
-      holder: holder ? holderView(holder, now) : undefined,
-      staleLockPresent: staleNow(snap, now) || undefined,
-      waiters: waiters.map(w => ({ sessionId: w.sessionId, hardware: w.hardware, reason: w.reason, waitingMinutes: Math.round((now - w.registeredAt) / 60_000) })),
-    }),
+  const all = await readWaiters($, l, now)
+  const legacy = await legacyHolder($, l)
+  const rows: ResourceRow[] = []
+  const labelOf = (id: string) => s.disks.find(d => d.id === id)?.label ?? id
+  for (const id of validIds()) {
+    const snap = await snapshot($, resLayout(l, id))
+    rows.push({ id, label: labelOf(id), holder: holderOf(snap, now), isStale: staleNow(snap, now), waiters: queueOf(all.filter(w => w.resources.includes(id)), now) })
   }
+  const readings = await readNow($, l, ['cpu', 'ram', 'gpu', 'vram'])
+  return { l, now, rows, legacy, readings, who }
 }
+
+const rowView = (r: ResourceRow, who: Who, now: number) => ({
+  resource: r.id, label: r.label !== r.id ? r.label : undefined,
+  held: Boolean(r.holder), heldByYou: Boolean(r.holder && r.holder.sessionId === who.sessionId && r.holder.agentId === who.agentId && s.holds.has(holdKey(who, r.id))),
+  holder: r.holder ? holderView(r.id, r.holder, now) : undefined,
+  waiters: r.waiters.map(w => ({ sessionId: w.sessionId, agentId: w.agentId || undefined, resources: w.resources, reason: w.reason, waitingMinutes: Math.round((now - w.registeredAt) / 60_000) })),
+})
 
 const TOOL_DESCRIPTION =
-  'A machine-wide lease for heavy local hardware runs, shared by every Claude Code session on this computer: benchmarks, GPU or training jobs, ' +
-  'stress or soak tests, emulators, flashing or attached devices. Call it with action "acquire" BEFORE starting such a run, and only start the run when it returns acquired: true. ' +
-  'If it returns acquired: false, another session is using the hardware: do other ready work instead, do not poll, and do not start the run; this session is queued and is told when the lock frees. ' +
-  'Call it with action "release" as soon as the run is done (the lock is also released when the session ends, and is taken over if its holder stops responding). ' +
-  'Action "status" shows who holds it and who waits. Ordinary fast tests and builds do not need it.'
+  'Machine-wide leases for the hardware heavy local jobs compete for, shared by every Claude Code session on this computer. Resources: cpu, ram, gpu, vram, device (attached boards, phones, emulator USB) and one lock per physical disk (disk-<id>; aliases "disk:D:", "disk:/mnt/x", "disk" for the disk of the working directory, "disks", "all"). ' +
+  'Benchmarks, GPU and training jobs, stress tests, emulators, flashing, disk-heavy copies and archives, and builds and full test suites are locked automatically by a hook around Bash and PowerShell: a foreground command takes what it needs and releases it when it ends, a background command keeps it until you release it, and a command whose resources are held by another owner is refused with the holders named. ' +
+  'Call this tool with action "acquire" (resources, reason, expectedMinutes) for a long run that spans several commands, or to queue for resources that are held: all of the resources are taken or none, and when none are taken the session is queued and told when all are free (do other ready work, do not poll). ' +
+  'Action "release" (optional resources) frees what you took; locks are also released when the session ends and taken over if the holder stops responding. Action "status" shows every resource, its holder and waiters, the disks found and live load readings. ' +
+  'Each agent owns its own locks; acquire with shareWithSubagents: true for a main-loop run that subagents carry out. The old "hardware" label still works and maps to resources.'
 
 const TOOL_SCHEMA = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['acquire', 'release', 'status'], description: 'acquire before a heavy run, release when it is done, status to look.' },
-    hardware: { type: 'string', description: 'acquire: what the run loads, a few words (for example "GPU", "Android emulator", "benchmarks").' },
+    action: { type: 'string', enum: ['acquire', 'release', 'status'], description: 'acquire before a long run or to queue, release when it is done, status to look.' },
+    resources: { type: 'array', items: { type: 'string' }, description: 'acquire/release: resource ids or aliases: cpu, ram, gpu, vram, device, disk-<id>, "disk:D:", "disk" (disk of the working directory), "disks", "all". Release defaults to everything this agent took.' },
+    hardware: { type: 'string', description: 'acquire: a short label of the run (shown to others); an old-style label without resources maps to resources.' },
     reason: { type: 'string', description: 'acquire: what the run is, a short sentence (shown to waiting sessions).' },
     expectedMinutes: { type: 'number', minimum: 1, description: `acquire: how long you expect to hold it, in minutes (default ${DEFAULT_EXPECTED_MIN}).` },
+    shareWithSubagents: { type: 'boolean', description: 'acquire, main loop only: its subagents are covered by these locks too (default: each agent owns its own).' },
   },
   required: ['action'],
 }
 
-// ---- module -------------------------------------------------------------------------------------------------------
+// ---- the command --------------------------------------------------------------------------------------------------
 
 const commandText = async ($: EngineInterface, args: string, origin: string): Promise<string> => {
-  const word = args.trim().toLowerCase()
+  const who: Who = { sessionId: await $.session.id(), agentId: '' }
+  const [word = '', ...rest] = args.trim().split(/\s+/).filter(Boolean)
+  const verb = word.toLowerCase()
   const l = await layout($)
-  if (word === 'release') {
-    const out = JSON.parse(String((await release($)).result)) as { released: boolean; reason?: string }
-    return out.released ? 'Released the hardware lock held by this session.' : `Nothing released: ${out.reason}.`
+  if (verb === 'release') {
+    const out = JSON.parse(String((await release($, who, { resources: rest })).result)) as { released: string[]; problems?: string[]; note?: string }
+    return out.released.length > 0 ? `Released ${out.released.join(', ')}.` : `Nothing released${out.problems ? `: ${out.problems.join('; ')}` : ''}.`
   }
-  if (word === 'break') {
+  if (verb === 'break') {
     if (!TYPED_ORIGINS.has(origin)) return '/hwlock break is for the person at the keyboard: it was refused because it did not come from a typed prompt.'
-    const snap = await snapshot($, l)
-    if (!snap.exists) return 'The hardware lock is not held; nothing to clear.'
-    const who = snap.owner ? `session ${snap.owner.sessionId} (${snap.owner.hardware || 'hardware'})` : 'an unreadable holder'
-    if (isMine(snap.owner, await $.session.id())) { stopHeartbeat(); setStatus($) }
-    const ok = await releaseLock($, l)
-    return ok ? `Cleared the hardware lock held by ${who}. It learns on its next heartbeat that it lost it.` : 'Could not remove the lock directory.'
+    const r = rest.length > 0 ? resolveResources(rest, s.disks, await sessionCwd($), l.isWindows) : { ids: validIds(), unknown: [] as string[] }
+    if (r.unknown.length > 0) return `Unknown resource(s): ${r.unknown.join(', ')}.`
+    const cleared: string[] = []
+    for (const id of r.ids) {
+      const rl = resLayout(l, id)
+      if (!(await exists($, rl.lock))) continue
+      for (const h of [...s.holds.values()].filter(x => x.id === id)) s.holds.delete(holdKey(h.who, id))
+      if (await releaseLock($, rl)) cleared.push(id)
+    }
+    if (rest.length === 0 && (await exists($, l.lock)) && (await releaseLock($, l))) cleared.push('the 0.1.x lock')
+    stopHeartbeatIfIdle()
+    setStatus($)
+    return cleared.length > 0 ? `Cleared ${cleared.join(', ')}. Their holders learn on their next heartbeat that they lost them; a run already started is not stopped.` : 'Nothing was held; nothing to clear.'
   }
-  if (word !== '' && word !== 'status') return `"${args.trim()}" is not a Hardware Lock command: use status, release or break.`
-  const st = await statusOf($)
+  if (verb !== '' && verb !== 'status') return `"${args.trim()}" is not a Hardware Lock command: use status, release [resources] or break [resources].`
+  await loadDisks($, l, true)
+  const st = await statusOf($, who)
   const lines = ['Hardware Lock']
-  if (!st.holder) lines.push(st.isStaleLock ? 'lock      free (a stale holder is present and will be taken over)' : 'lock      free')
-  else lines.push(`lock      ${st.isMine ? 'held by THIS session' : 'held'}: ${holderText(st.holder, st.now)}`)
-  if (st.waiters.length === 0) lines.push('waiters   none')
-  for (const [i, w] of st.waiters.entries()) {
-    lines.push(`waiter ${i + 1}  session ${w.sessionId}${w.sessionId === st.me ? ' (this session)' : ''}: ${w.hardware || 'hardware'}${w.reason ? ` (${w.reason})` : ''}${w.notifiedAt ? ', woken' : ''}`)
+  for (const r of st.rows) {
+    const mineHere = r.holder ? s.holds.has(holdKey({ sessionId: r.holder.sessionId, agentId: r.holder.agentId }, r.id)) && r.holder.sessionId === who.sessionId : false
+    const holder = r.holder ? `${mineHere ? 'held by THIS session' : 'held'}: ${holderText(r.holder, st.now)}` : r.isStale ? 'free (a stale holder is present and will be taken over)' : 'free'
+    lines.push(`${r.id.padEnd(9)} ${holder}`)
+    for (const [i, w] of r.waiters.entries()) lines.push(`  waiter ${i + 1}: session ${w.sessionId}${w.agentId ? ` (agent ${w.agentId})` : ''} for ${w.resources.join(', ')}${w.reason ? ` (${w.reason})` : ''}${w.notifiedAt ? ', woken' : ''}`)
   }
-  lines.push(`options   enforce=${cfg.enforce} patterns=${cfg.patterns.length}${cfg.invalid.length ? ` (${cfg.invalid.length} invalid ignored)` : ''}`)
+  if (st.legacy) lines.push(`0.1.x lock held by ${holderText(st.legacy, st.now)}: it stands for every resource`)
+  lines.push(`disks     ${s.disks.map(d => `${d.id} = ${d.label}`).join('; ')}${s.disksFailed ? ' (detection failed)' : ''}`)
+  lines.push(`load      ${readingsLine(st.readings)} (advisory; notes appear below ${cfg.th.minFreeRamPercent}% free RAM, ${cfg.th.minFreeVramMiB} MiB free VRAM, above ${cfg.th.maxCpuPercent}% CPU)`)
+  lines.push(`options   enforce=${cfg.enforce} lockBuilds=${cfg.builds ? 'on' : 'off'} rules=${cfg.rules.compiled.length}${cfg.invalid.length ? ` (${cfg.invalid.length} invalid ignored)` : ''}`)
   lines.push(`root      ${l.root}`)
   return lines.join('\n')
+}
+
+// ---- module -------------------------------------------------------------------------------------------------------
+
+/** What a command needs: the resource ids, and what it was classified as. */
+const needFor = async ($: EngineInterface, command: string, cwd: string): Promise<{ ids: string[]; labels: string }> => {
+  const c = classify(command, cfg.rules, { builds: cfg.builds })
+  if (c.isExempt || (c.resources.length === 0 && !c.wantsDisk)) return { ids: [], labels: '' }
+  const l = await layout($)
+  const disks = c.wantsDisk ? resolveDisks(command, cwd, s.disks, l.isWindows) : []
+  return { ids: sortIds([...c.resources, ...disks]), labels: c.labels.join(', ') }
 }
 
 export const register: Register = (on, options) => {
@@ -488,20 +773,27 @@ export const register: Register = (on, options) => {
   layoutCache = null
   const enforce = String(options.enforce ?? 'deny')
   cfg.enforce = enforce === 'warn' || enforce === 'off' ? enforce : 'deny'
-  const parsed = parsePatterns(String(options.heavyPatterns ?? ''))
-  cfg.patterns = parsed.patterns
-  cfg.invalid = parsed.invalid
+  cfg.builds = String(options.lockBuilds ?? 'on') !== 'off'
+  const user = parseUserRules(String(options.resourcePatterns ?? ''))
+  cfg.rules = compileRules(user.rules)
+  cfg.invalid = user.invalid
   cfg.lockRoot = String(options.lockRoot ?? '').trim()
+  cfg.th = {
+    minFreeRamPercent: numberOption(options.minFreeRamPercent, 10),
+    minFreeVramMiB: numberOption(options.minFreeVramMiB, 1024),
+    maxCpuPercent: numberOption(options.maxCpuPercent, 90),
+  }
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
     try {
+      s.cwd = e.cwd
       const registered = await $.tool.register({ name: 'hardware_lock', description: TOOL_DESCRIPTION, inputSchema: TOOL_SCHEMA, isDeferred: false })
       if (registered && typeof registered.tool === 'string' && registered.tool) s.toolName = registered.tool
       await $.command.register({
         name: COMMAND,
-        description: 'Hardware Lock: status shows the holder and waiters; release frees this session\'s lock; break force-clears a lock held by ANOTHER session (user-only escape hatch)',
-        argumentHint: '[status | release | break]',
+        description: 'Hardware Lock: status shows every resource lock, its holder and waiters, the disks and the load; release [resources] frees this session\'s locks; break [resources] force-clears locks held by OTHER sessions (user-only escape hatch)',
+        argumentHint: '[status | release [resources] | break [resources]]',
         immediate: true,
       })
       const l = await layout($)
@@ -510,15 +802,24 @@ export const register: Register = (on, options) => {
       s.ticker?.cancel()
       tick(now)
       s.ticker = $.clock.every(POLL_MS, () => { void (async () => { await $.session.id(); tick(await $.clock.now()) })().catch(() => {}) })
-      // A reload or resume of the same session: pick up what it held or waited for.
-      const snap = await snapshot($, l)
-      if (snap.owner && snap.owner.sessionId === me && holderOf(snap, now)) {
-        startHeartbeat($, snap.owner.token)
-        setStatus($, holdingText(snap.owner))
-      } else if ((await readWaiters($, l, now)).some(w => w.sessionId === me && !w.notifiedAt)) {
-        startPoll($)
+      await loadDisks($, l, false)
+      // A reload or resume of the same session: pick up what its main loop held or waited for.
+      const who: Who = { sessionId: me, agentId: '' }
+      for (const id of validIds()) {
+        const snap = await snapshot($, resLayout(l, id))
+        if (snap.owner && snap.owner.sessionId === me && snap.owner.agentId === '' && holderOf(snap, now)) {
+          s.holds.set(holdKey(who, id), { id, who, token: snap.owner.token, refs: 0, pinned: true, shared: snap.owner.shared })
+        }
       }
-      if (cfg.invalid.length) toast($, `Hardware Lock ignored ${cfg.invalid.length} invalid heavyPatterns entr${cfg.invalid.length === 1 ? 'y' : 'ies'}.`, 12_000)
+      if (s.holds.size > 0) ensureHeartbeat($)
+      for (const w of await readWaiters($, l, now)) {
+        if (w.sessionId === me && w.agentId === '' && !w.notifiedAt && w.resources.length > 0) {
+          s.waits.set(ownerKeyOf(w), { who, resources: w.resources, hardware: w.hardware, reason: w.reason })
+          startPoll($)
+        }
+      }
+      setStatus($)
+      if (cfg.invalid.length) toast($, `Hardware Lock ignored ${cfg.invalid.length} invalid resourcePatterns entr${cfg.invalid.length === 1 ? 'y' : 'ies'}.`, 12_000)
       if (l.rejected) toast($, `Hardware Lock ignored the lockRoot option "${l.rejected}": it must be an absolute local path. Using ${l.root}.`, 15_000)
     } catch (err) {
       toast($, `Hardware Lock could not start (${err instanceof Error ? err.message : String(err)}).`, 15_000)
@@ -526,21 +827,29 @@ export const register: Register = (on, options) => {
     return r
   })
 
-  // The end gets little time, so it does one rename (the lock directory to a tombstone, if the record is this session's)
-  // and one file write: a waiter entry is marked dead, and tombstones are swept by whoever comes next.
+  // The end gets little time, so it does one rename per lock this session holds (each only if the record is its own)
+  // and one file write per waiter entry, marking it dead; tombstones are swept by whoever comes next.
   on('session.end', async ($, e, next) => {
-    const token = s.token
-    stopHeartbeat()
+    const mine = [...s.holds.values()].filter(h => h.who.sessionId === e.sessionId)
+    const waits = [...s.waits.values()]
+    s.heartbeat?.cancel(); s.heartbeat = null
     stopPoll()
+    s.holds.clear()
+    s.waits.clear()
     // A clear ends the conversation but not the process: its ticker goes on.
     if (e.reason !== 'clear') { s.ticker?.cancel(); s.ticker = null }
     try {
       const l = await layout($)
-      const owner = await readOwner($, l.owner)
-      if (owner && owner.sessionId === e.sessionId && (token === '' || owner.token === token)) await releaseLock($, l, false, false)
-      const path = waiterPath(l, e.sessionId)
-      const w = (await exists($, path)) ? parseWaiter(String(await $.fs.read(path))) : null
-      if (w) await writeWaiter($, l, { ...w, heartbeatAt: 0 })
+      for (const h of mine) {
+        const rl = resLayout(l, h.id)
+        const owner = await readOwner($, rl.owner)
+        if (owner && owner.token === h.token) await releaseLock($, rl, false, false)
+      }
+      for (const w of waits) {
+        const path = waiterPath(l, ownerKeyOf(w.who))
+        const file = (await exists($, path)) ? parseWaiter(String(await $.fs.read(path))) : null
+        if (file) await writeWaiter($, l, { ...file, heartbeatAt: 0 })
+      }
     } catch { /* ending anyway; a lock left behind goes stale and is taken over */ }
     return next(e)
   })
@@ -564,34 +873,79 @@ export const register: Register = (on, options) => {
     if (String(e.tool) === s.toolName) {
       const input = e as unknown as ToolInput
       try {
+        const who = await whoOf($, e as { agentId?: unknown })
         switch (input.action) {
-          case 'acquire': return await acquire($, input)
-          case 'release': return await release($)
-          case 'status': return (await statusOf($)).view
+          case 'acquire': return await acquire($, who, input)
+          case 'release': return await release($, who, input)
+          case 'status': {
+            const st = await statusOf($, who)
+            return answer({
+              resources: st.rows.map(r => rowView(r, who, st.now)),
+              legacyLock: st.legacy ? holderView('all', st.legacy, st.now) : undefined,
+              disks: s.disks.map(d => ({ id: d.id, label: d.label })), disksDetected: !s.disksFailed,
+              load: readingsLine(st.readings),
+            })
+          }
           default: return answer({ error: 'action must be "acquire", "release" or "status"' })
         }
       } catch (err) {
         return answer({ error: `hardware lock failed: ${err instanceof Error ? err.message : String(err)}` })
       }
     }
-    // Enforcement: heavy-looking shell commands need the lock. Subagents of this session count as the session.
+
+    // Heavy-looking shell commands need what they compete for. Subagents hold their own locks unless the main loop shared its own.
     if (cfg.enforce === 'off' || !SHELLS.has(String(e.tool))) return next(e)
-    const command = (e as unknown as { command?: unknown }).command
-    if (typeof command !== 'string') return next(e)
-    const matched = matchHeavy(command, cfg.patterns)
-    if (matched === undefined) return next(e)
-    let holder: Owner | null = null
-    let at = 0
+    const input = e as unknown as { command?: unknown; run_in_background?: unknown; agentId?: unknown }
+    if (typeof input.command !== 'string') return next(e)
+    let ids: string[] = []
+    let labels = ''
+    try {
+      const need = await needFor($, input.command, await sessionCwd($))
+      ids = need.ids
+      labels = need.labels
+    } catch { return next(e) /* cannot classify: a hook that fails does not block */ }
+    if (ids.length === 0) return next(e)
+
+    const withContext = (ran: Awaited<ReturnType<typeof next>>, notes: string[]) =>
+      ran.deny !== undefined || ran.isError === true || notes.length === 0 ? ran : ({ ...ran, context: [...(ran.context ?? []), ...notes] } as typeof ran)
+
+    if (cfg.enforce === 'warn') return withContext(await next(e), [warnUnlocked(`${labels}: ${ids.join(', ')}`)])
+
+    const who = await whoOf($, input)
+    const background = input.run_in_background === true
+    const missing = ids.filter(id => !coveringHold(who, id))
+    if (missing.length > 0) {
+      let res: SetResult
+      try {
+        res = await acquireSet($, who, missing, { hardware: labels, reason: input.command.slice(0, 120), minutes: DEFAULT_EXPECTED_MIN, shared: false })
+      } catch (err) {
+        return { deny: `${TAG} The hardware lock could not be checked (${err instanceof Error ? err.message : String(err)}); this command needs ${ids.join(', ')}.` }
+      }
+      if (!res.ok) {
+        if (res.error) return { deny: `${TAG} This command needs ${ids.join(', ')} but the lock could not be taken (${res.error}).` }
+        return { deny: denyHeld(`${labels}: ${ids.join(', ')}`, res.held, await $.clock.now()) }
+      }
+    }
+    // What this command uses is counted, so a hold shared with a parallel command is released only by the last of them.
+    const used = ids.map(id => s.holds.get(holdKey(who, id))).filter((h): h is Hold => h !== undefined)
+    for (const h of used) { h.refs++; if (background) h.pinned = true }
+    const notes: string[] = []
     try {
       const l = await layout($)
-      const snap = await snapshot($, l)
-      at = await $.clock.now()
-      holder = holderOf(snap, at)
-      if (isMine(holder, await $.session.id())) return next(e)
-    } catch { /* cannot tell: treat as not holding, so the check is not silently skipped */ }
-    if (cfg.enforce === 'deny') return { deny: DENY_NO_LOCK(matched, holder, at) }
-    const ran = await next(e)
-    if (ran.deny !== undefined || ran.isError === true) return ran
-    return { ...ran, context: [...(ran.context ?? []), WARN_NO_LOCK(matched)] } as typeof ran
+      const found = loadWarnings(await readNow($, l, ids), ids, cfg.th)
+      if (found.length > 0) notes.push(`${TAG} Load check before running (${ids.join(', ')}): ${found.join('; ')}. The run goes ahead; its timing or success may suffer.`)
+    } catch { /* the check is advisory */ }
+    if (background && used.length > 0) {
+      notes.push(`${TAG} This background command holds the hardware lock for ${used.map(h => h.id).join(', ')} until you call hardware_lock with action "release" (or the session ends): release it when the job finishes.`)
+    }
+    try {
+      return withContext(await next(e), notes)
+    } finally {
+      for (const h of used) {
+        h.refs--
+        if (h.refs <= 0 && !h.pinned && s.holds.get(holdKey(h.who, h.id)) === h) await releaseHold($, h)
+      }
+      setStatus($)
+    }
   })
 }

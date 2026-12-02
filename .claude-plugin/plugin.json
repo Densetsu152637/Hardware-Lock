@@ -1,7 +1,7 @@
 {
   "name": "hardware-lock",
-  "version": "0.1.1",
-  "description": "Hardware Lock: a machine-wide lease for heavy local runs (benchmarks, GPU and training jobs, stress tests, emulators, attached devices). A session acquires it with the hardware_lock tool before such a run, other sessions are told it is held and wait without spending turns, and the one waiting is woken when it frees. A stale holder (no heartbeat for 2 minutes) is taken over. A tool.call hook refuses heavy-looking Bash and PowerShell commands while the session does not hold the lock.",
+  "version": "0.2.0",
+  "description": "Hardware Lock: machine-wide leases for the hardware heavy local jobs compete for: cpu, ram, gpu, vram, attached devices, and each physical disk. Heavy Bash and PowerShell commands (benchmarks, GPU jobs, stress tests, emulators, flashing, disk-heavy copies, builds and full test suites) take the locks they need around the run through a hook and are refused, with the holders named, when another session holds one; jobs that need different hardware run in parallel. The hardware_lock tool takes several resources at once, all or none, and queues the session; its own mod wakes it when all are free, with no messages between sessions. A stale holder (no heartbeat for 2 minutes) is taken over. A short advisory load check (free RAM, CPU load, free VRAM) notes a loaded machine before a run.",
   "author": {
     "name": "Densetsu152637",
     "url": "https://github.com/Densetsu152637"
@@ -10,7 +10,7 @@
     "enforce": {
       "type": "string",
       "title": "Enforcement",
-      "description": "deny: a Bash or PowerShell command that matches a heavy-run pattern is refused while this session does not hold the hardware lock, with instructions to acquire it. warn: the command runs, with a reminder. off: no check; the hardware_lock tool and /hwlock still work.",
+      "description": "deny: a heavy Bash or PowerShell command takes the locks it needs around the run, and is refused when another owner holds one. warn: the command runs without locks, with a reminder. off: no check; the hardware_lock tool and /hwlock still work.",
       "default": "deny",
       "options": [
         "deny",
@@ -18,17 +18,45 @@
         "off"
       ]
     },
+    "lockBuilds": {
+      "type": "string",
+      "title": "Lock builds and test suites",
+      "description": "on: builds and full test suites (cargo build/test, npm run build/test, pytest without -k or a single file, dotnet build/test, gradle, mvn, msbuild, make, cmake --build, go test ./...) take the cpu and the disk of the project. off: they are not locked; benchmarks, GPU jobs, emulators, flashing and disk-heavy copies still are.",
+      "default": "on",
+      "options": [
+        "on",
+        "off"
+      ]
+    },
     "lockRoot": {
       "type": "string",
       "title": "Lock folder",
-      "description": "Folder that holds the lock and the waiter queue: an absolute local path (C:/dir on Windows, /dir elsewhere; not relative, not ~, not a network path). Empty: .claude/hardware-lock under your home folder. Every session that should share the lock needs the same value; a path with spaces is fine.",
+      "description": "Folder that holds the locks and the waiter queue: an absolute local path (C:/dir on Windows, /dir elsewhere; not relative, not ~, not a network path). Empty: .claude/hardware-lock under your home folder. Every session that should share the locks needs the same value; a path with spaces is fine.",
       "default": ""
     },
-    "heavyPatterns": {
+    "resourcePatterns": {
       "type": "string",
-      "title": "Heavy-run patterns",
-      "description": "Regular expressions (case-insensitive), separated by newlines or semicolons, tested against each Bash and PowerShell command. Empty: the built-in set for benchmarks (cargo bench, hyperfine, go test -bench), GPU training (train.py, torchrun, accelerate launch), stress and soak runs, emulators (emulator -avd, flutter run) and flashing (esptool, avrdude, fastboot flash). A value here replaces the built-in set.",
+      "title": "Extra resource rules",
+      "description": "A JSON array of rules checked before the built-in table: [{\"pattern\": \"regex\", \"resources\": [\"gpu\", \"vram\"], \"label\": \"my job\"}]. Resources: cpu, ram, gpu, vram, device, disk (the disk of the command's paths or of the working directory). An empty resources list exempts a matching command from every lock. Patterns are case-insensitive and run on the command with quoted text and heredoc bodies removed.",
       "default": ""
+    },
+    "minFreeRamPercent": {
+      "type": "string",
+      "title": "Load check: minimum free RAM (%)",
+      "description": "A locked job that needs RAM gets a note when less than this percentage of RAM is free. Advisory: the job still runs.",
+      "default": "10"
+    },
+    "minFreeVramMiB": {
+      "type": "string",
+      "title": "Load check: minimum free VRAM (MiB)",
+      "description": "A locked job that needs the GPU gets a note when the fullest GPU has less than this much memory free (read with nvidia-smi when present). Advisory.",
+      "default": "1024"
+    },
+    "maxCpuPercent": {
+      "type": "string",
+      "title": "Load check: maximum CPU load (%)",
+      "description": "A locked job that needs the CPU gets a note when the CPU is busier than this. Advisory.",
+      "default": "90"
     }
   },
   "homepage": "https://github.com/Densetsu152637/Hardware-Lock",

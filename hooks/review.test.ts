@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { FREED_PROMPT } from './logic'
-import { MIN, NOW, SID, bash, freeLock, holdAs, lock, notes, ownerOf, rig, runCommand, shell, waiterFile } from './harness'
+import { freedPrompt } from './logic'
+import { MIN, NOW, SID, bash, freeLock, holdAs, lock, notes, ownerOf, rig, rowOf, runCommand, shell, waiterFile } from './harness'
 
 const tombs = (w: { dirs: Map<string, number> }) => [...w.dirs.keys()].filter(d => /\/stale-/.test(d))
 const tmps = (w: { files: Map<string, string> }) => [...w.files.keys()].filter(f => f.endsWith('.tmp'))
@@ -11,11 +11,11 @@ const tmps = (w: { files: Map<string, string> }) => [...w.files.keys()].filter(f
 test('F1 acquire: the owner record comes from a temporary file under the root, renamed in, and carries a token', async ($, on) => {
   shell(on)
   const w = await rig($, on)
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   const owner = JSON.parse(w.files.get(w.owner) as string)
   expect(typeof owner.token).toBe('string')
   expect(owner.token.length).toBeGreaterThan(8)
-  expect(w.ran.some(c => c.startsWith('cmd /c move /y') && c.includes('owner-') && c.endsWith('lock\\owner.json'))).toBe(true)
+  expect(w.ran.some(c => c.startsWith('cmd /c move /y') && c.includes('owner-') && c.endsWith('cpu\\owner.json'))).toBe(true)
   expect(tmps(w)).toEqual([])
   // Nothing was ever written inside the lock directory by the file API.
   expect([...w.files.keys()].filter(f => f.startsWith(`${w.lock}/`))).toEqual([`${w.owner}`])
@@ -26,9 +26,9 @@ test('F1 takeover: a stale lock swapped for a live one under the rename is put b
   const w = await rig($, on)
   holdAs(w, 'dead', 3 * MIN)
   w.beforeMove = () => { freeLock(w); holdAs(w, 'rival', 0) }
-  const got = await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const got = await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   expect(got.acquired).toBe(false)
-  expect(got.holder.sessionId).toBe('rival')
+  expect(got.holders[0].sessionId).toBe('rival')
   expect(ownerOf(w)?.sessionId).toBe('rival')
   expect(w.dirs.has(w.lock)).toBe(true)
   expect(tombs(w)).toEqual([])
@@ -39,7 +39,7 @@ test('F1 takeover: a fresh lock directory whose owner is not written yet is put 
   const w = await rig($, on)
   holdAs(w, 'dead', 3 * MIN)
   w.beforeMove = () => { freeLock(w); w.dirs.set(w.lock, w.clock.now()) }
-  const got = await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const got = await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   expect(got.acquired).toBe(false)
   expect(w.dirs.has(w.lock)).toBe(true)
   expect(tombs(w)).toEqual([])
@@ -50,11 +50,11 @@ test('F1 acquire: the lock is this session own only when the token read back mat
   shell(on)
   const w = await rig($, on)
   w.afterOwnerMove = () => holdAs(w, 'rival', 0)
-  const got = await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const got = await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   expect(got.acquired).toBe(false)
-  expect(got.holder.sessionId).toBe('rival')
+  expect(got.holders[0].sessionId).toBe('rival')
   expect(ownerOf(w)?.sessionId).toBe('rival')
-  expect((await lock($, { action: 'release' })).released).toBe(false)
+  expect((await lock($, { action: 'release' })).released).toEqual([])
 })
 
 // ---- F2: a heartbeat in flight never resurrects or overwrites ------------------------------------------------------
@@ -62,7 +62,7 @@ test('F1 acquire: the lock is this session own only when the token read back mat
 test('F2 heartbeat: one in flight when the lock is cleared does not recreate it, and leaves no temp file', async ($, on) => {
   shell(on)
   const w = await rig($, on)
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   w.onWrite = { match: 'owner-', run: () => freeLock(w) }
   await w.clock.advance(31_000)
   expect(w.dirs.has(w.lock)).toBe(false)
@@ -75,7 +75,7 @@ test('F2 heartbeat: one in flight when the lock is cleared does not recreate it,
 test('F2 heartbeat: one in flight when the lock is released does not recreate it', async ($, on) => {
   shell(on)
   const w = await rig($, on)
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   w.onWrite = { match: 'owner-', run: () => { void lock($, { action: 'release' }) } }
   await w.clock.advance(31_000)
   await w.clock.advance(5 * MIN)
@@ -87,7 +87,7 @@ test('F2 heartbeat: one in flight when the lock is released does not recreate it
 test('F2 heartbeat: one in flight when another session takes the lock over does not overwrite its record', async ($, on) => {
   shell(on)
   const w = await rig($, on)
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   w.onWrite = { match: 'owner-', run: () => { freeLock(w); holdAs(w, 'other', 0) } }
   await w.clock.advance(31_000)
   const rec = ownerOf(w) as { sessionId: string; heartbeatAt: number }
@@ -102,7 +102,7 @@ test('F2 heartbeat: one in flight when another session takes the lock over does 
 test('F3 session end: one rename of the lock directory to a tombstone, nothing else spawned', async ($, on) => {
   shell(on)
   const w = await rig($, on)
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   w.ran.length = 0
   await $.session.end({ sessionId: SID, reason: 'other' } as never)
   expect(w.ran.length).toBe(1)
@@ -114,7 +114,7 @@ test('F3 session end: one rename of the lock directory to a tombstone, nothing e
 test('F3 session end: a lock whose token is not this session\'s is left alone', async ($, on) => {
   shell(on)
   const w = await rig($, on)
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   // Taken over after a stall: another token under the same record position.
   freeLock(w)
   holdAs(w, 'other', 0)
@@ -127,11 +127,11 @@ test('F3 session end: a lock whose token is not this session\'s is left alone', 
 test('F3 tombstones: left behind by a release, they are swept by the next acquire once old enough', async ($, on) => {
   shell(on)
   const w = await rig($, on)
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   await $.session.end({ sessionId: SID, reason: 'other' } as never)
   expect(tombs(w).length).toBe(1)
   await w.clock.advance(2 * MIN)
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'again' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'again' })
   expect(tombs(w)).toEqual([])
 })
 
@@ -142,7 +142,7 @@ test('F4 takeover: a rename that fails twice while the lock is still there is re
   const w = await rig($, on)
   holdAs(w, 'dead', 3 * MIN)
   w.failMoves = 2
-  const pending = lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const pending = lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   await w.clock.advance(1000)
   const got = await pending
   expect(got.acquired).toBe(true)
@@ -154,7 +154,7 @@ test('F4 takeover: a rename that keeps failing queues the session instead of rep
   const w = await rig($, on)
   holdAs(w, 'dead', 3 * MIN)
   w.failMoves = 99
-  const pending = lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const pending = lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   await w.clock.advance(1000)
   const got = await pending
   expect(got.acquired).toBe(false)
@@ -169,7 +169,7 @@ test('F5 sleep: with the ticker running, a gap in this session\'s timers means n
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'holder', 1_000)
-  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(false)
+  expect((await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })).acquired).toBe(false)
   // The machine sleeps for 10 minutes: every timer of the mod is stalled, the holder's heartbeat included.
   w.stall = true
   await w.clock.advance(10 * MIN)
@@ -189,22 +189,22 @@ test('R3 clear: a /clear does not stop the ticker, so staleness is still judged 
   await $.session.end({ sessionId: SID, reason: 'clear' } as never)
   await w.clock.advance(10 * MIN)
   holdAs(w, 'dead', 3 * MIN)
-  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
+  expect((await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
 })
 
 test('R1 token: a record of this session left by a write that outlived the release is not this session\'s hold', async ($, on) => {
   shell(on)
   const w = await rig($, on)
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   const old = w.files.get(w.owner) as string
   await lock($, { action: 'release' })
   // The old holder's late write puts its record back.
   w.dirs.set(w.lock, w.clock.now())
   w.files.set(w.owner, old)
   const st = await lock($, { action: 'status' })
-  expect(st.held).toBe(true)
-  expect(st.heldByThisSession).toBe(false)
-  expect((await lock($, { action: 'release' })).released).toBe(false)
+  expect(rowOf(st, 'cpu')?.held).toBe(true)
+  expect(rowOf(st, 'cpu')?.heldByYou).toBe(false)
+  expect((await lock($, { action: 'release' })).released).toEqual([])
   expect((await bash($, 'cargo bench')).deny).toContain('hardware_lock')
 })
 
@@ -213,7 +213,7 @@ test('R1 token: a resumed session takes the token from the record on disk and ke
   const w = await rig($, on, { start: false })
   holdAs(w, SID, 10_000)
   await $.session.start({ source: 'resume', cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
-  expect((await lock($, { action: 'status' })).heldByThisSession).toBe(true)
+  expect(rowOf(await lock($, { action: 'status' }), 'cpu')?.heldByYou).toBe(true)
   expect((await bash($, 'cargo bench')).deny).toBeUndefined()
 })
 
@@ -221,7 +221,7 @@ test('R2 acquire: an owner record that cannot be placed does not leave an empty 
   shell(on)
   const w = await rig($, on)
   w.failOwnerMoves = 99
-  const pending = lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const pending = lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   await w.clock.advance(10_000)
   const got = await pending
   expect(got.acquired).toBe(false)
@@ -235,7 +235,7 @@ test('R4 sweep: owner temp files older than a minute are deleted with the tombst
   w.dirs.set(w.root, NOW)
   w.files.set(`${w.root}/owner-abc-${NOW - 2 * MIN}-zzz.tmp`, '{}')
   w.files.set(`${w.root}/owner-abc-${NOW - 5_000}-yyy.tmp`, '{}')
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   expect(tmps(w)).toEqual([`${w.root}/owner-abc-${NOW - 5_000}-yyy.tmp`])
 })
 
@@ -259,7 +259,7 @@ test('N-a acquire: a lock directory another session created since our mkdir is n
   w.failOwnerMoves = 99
   // While our record cannot be placed, our directory goes and another session's (no record yet) takes its name.
   w.onWrite = { match: 'owner-', run: () => { freeLock(w); w.dirs.set(w.lock, w.clock.now() + 7_000) } }
-  const pending = lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const pending = lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   await w.clock.advance(10_000)
   await pending
   expect(w.dirs.has(w.lock)).toBe(true)
@@ -274,14 +274,14 @@ test('N1 unreadable owner: a fresh lock with a garbled owner.json is held by an 
   w.dirs.set(w.root, NOW)
   w.dirs.set(w.lock, NOW - 10_000)
   w.files.set(w.owner, '{ not json')
-  const got = await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  const got = await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   expect(got.acquired).toBe(false)
-  expect(got.holder.sessionId).toContain('unreadable')
-  expect((await lock($, { action: 'status' })).held).toBe(true)
+  expect(got.holders[0].sessionId).toContain('unreadable')
+  expect(rowOf(await lock($, { action: 'status' }), 'cpu')?.held).toBe(true)
   freeLock(w)
   w.dirs.set(w.lock, NOW - 3 * MIN)
   w.files.set(w.owner, '{ not json')
-  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
+  expect((await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
 })
 
 // ---- N3: the turn ended while the note was stored ------------------------------------------------------------------
@@ -298,7 +298,7 @@ test('N3 wake: a note appended as the turn ends is followed by a prompt', async 
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   await $.turn.start({ text: 'go', turnId: 't1' } as never)
   armed = true
   freeLock(w)
@@ -312,7 +312,7 @@ test('N3 wake: a note appended as the turn ends is followed by a prompt', async 
 test('N4 tool name: the name $.tool.register returns is the one the mod answers', async ($, on) => {
   shell(on)
   await rig($, on, { toolName: 'mcp__renamed__lockbox' })
-  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' }, 'mcp__renamed__lockbox')).acquired).toBe(true)
+  expect((await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' }, 'mcp__renamed__lockbox')).acquired).toBe(true)
 })
 
 // ---- N7: wording and /hwlock break ---------------------------------------------------------------------------------
@@ -321,13 +321,13 @@ test('N7 wake: a woken session that finds the lock taken is queued again by acqu
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
-  await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
   freeLock(w)
   await w.clock.advance(15_000)
-  expect(w.submitted).toEqual([FREED_PROMPT])
-  expect(FREED_PROMPT).toContain('no longer queued')
+  expect(w.submitted).toEqual([freedPrompt(['cpu'])])
+  expect(freedPrompt(['cpu'])).toContain('no longer queued')
   holdAs(w, 'third', 1_000)
-  expect((await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })).acquired).toBe(false)
+  expect((await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })).acquired).toBe(false)
   freeLock(w)
   await w.clock.advance(15_000)
   expect(w.submitted.length).toBe(2)

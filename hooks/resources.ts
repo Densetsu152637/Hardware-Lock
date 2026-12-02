@@ -1,0 +1,390 @@
+import { AT, clock, stripProse } from './logic'
+
+// Resources, disks and the classification of commands: pure logic, no engine calls.
+
+/** The resources that are not disks. A disk is `disk-<id>` per physical disk (or one `disk` when detection failed). */
+export const BASE_RESOURCES = ['cpu', 'ram', 'gpu', 'vram', 'device'] as const
+
+export type Disk = {
+  /** The lock id: `disk-1`, `disk-sda`, or `disk` for the fallback. */
+  id: string
+  /** What the person reads: `D: E: (HDD, WDC WD40EZRZ)`. */
+  label: string
+  /** Windows drive letters on this physical disk (upper case, no colon). */
+  letters: string[]
+  /** POSIX mount points on this physical disk. */
+  mounts: string[]
+  media: string
+}
+
+// ---- classification ---------------------------------------------------------------------------------------------
+
+export type Rule = { pattern: string; resources: string[]; label: string; kind?: 'build' }
+type Compiled = { re: RegExp; resources: string[]; label: string; kind?: 'build' }
+
+const R = (pattern: string, resources: string[], label: string, kind?: 'build'): Rule => ({ pattern, resources, label, kind })
+const GPU_JOB = ['gpu', 'vram', 'ram']
+
+/**
+ * The built-in table: a pattern, the resources a command that matches it needs, and a label. `disk` means the physical
+ * disk(s) of the paths in the command, else of the session's directory. A command may match several rules: it needs the
+ * union. Quick commands match nothing and need no lock.
+ */
+export const BUILTIN_RULES: readonly Rule[] = [
+  // benchmarks and timing: the cpu alone
+  R(String.raw`\bcargo\s+(?:\+\S+\s+)?bench\b`, ['cpu'], 'cargo bench'),
+  R(String.raw`--benchmark(?!-(?:disable|skip)\b)\b`, ['cpu'], 'benchmark'),
+  R(String.raw`\bhyperfine\b`, ['cpu'], 'hyperfine'),
+  R(String.raw`\bcargo\s+(?:\+\S+\s+)?criterion\b`, ['cpu'], 'cargo criterion'),
+  R(String.raw`${AT}(?:(?:npx|yarn|bunx)\s+|pnpm\s+(?:exec\s+)?)?vitest\s+bench\b`, ['cpu'], 'vitest bench'),
+  R(String.raw`\bgo\s+test\b.*-bench`, ['cpu'], 'go test -bench'),
+  R(String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?bench(mark)?s?\b`, ['cpu'], 'bench script'),
+  // gpu training, inference and serving: the gpu, its memory and ram
+  R(String.raw`(?:(?<![\w.-])python[\d.]*(?:\.exe)?|(?<![\w.-])py|\buv\s+run|\bpoetry\s+run(?:\s+python[\d.]*)?)\s+(?:-\S+\s+)*\S*train[\w-]*\.py\b`, GPU_JOB, 'training script'),
+  R(String.raw`(?:^|[\s;&|(])\./\S*train[\w-]*\.py\b`, GPU_JOB, 'training script'),
+  R(String.raw`\btorchrun\b`, GPU_JOB, 'torchrun'),
+  R(String.raw`\baccelerate\s+launch\b`, GPU_JOB, 'accelerate launch'),
+  R(String.raw`${AT}deepspeed\b`, GPU_JOB, 'deepspeed'),
+  R(String.raw`${AT}(?:\S*[\\/]|[^\s;&|"']*[\\/])?llama-bench(?:\.exe)?\b`, GPU_JOB, 'llama-bench'),
+  R(String.raw`${AT}vllm\s+serve\b`, GPU_JOB, 'vllm serve'),
+  R(String.raw`\bdocker\s+(?:container\s+)?run\b[^;&|]*--gpus\b`, GPU_JOB, 'docker --gpus'),
+  R(String.raw`\bpython[\d.]*(?:\.exe)?\s+-m\s+torch\.distributed\.(?:run|launch)\b`, GPU_JOB, 'torch.distributed'),
+  R(String.raw`\bnvidia-smi\s+(-lgc|-pl|-ac)\b`, ['gpu'], 'nvidia-smi clocks'),
+  // stress and load: cpu (and memory for the memory stressors)
+  R(String.raw`${AT}(?:stress-ng|stress)(?![\w-])`, ['cpu', 'ram'], 'stress'),
+  R(String.raw`${AT}(?:locust|wrk|ab\s+-n|(?:k6|artillery)\s+run|vegeta\s+attack)(?![\w-])`, ['cpu'], 'load generator'),
+  R(String.raw`\b(?:npm\s+run|pnpm(?:\s+run)?|yarn(?:\s+run)?|bun\s+run)\s+(?:stress|soak|load)[-:]?tests?\b`, ['cpu'], 'stress script'),
+  R(String.raw`(?:(?<![\w.-])(?:python[\d.]*(?:\.exe)?|py|bash|sh|zsh|pwsh|powershell(?:\.exe)?|node|tsx|bun|uv\s+run)\s+(?:-\S+\s+)*|(?:^|[\s;&|(])\./)\S*(?:stress|soak|load)[-_]test\.(?:py|sh|ps1|js|ts)\b`, ['cpu'], 'stress script'),
+  // emulators and simulators
+  R(String.raw`\bemulator(\.exe)?\s+(-avd|@)`, ['cpu', 'ram', 'device'], 'emulator'),
+  R(String.raw`\bflutter\s+run\b`, ['cpu', 'ram', 'device'], 'flutter run'),
+  R(String.raw`\bxcrun\s+simctl\s+boot\b`, ['cpu', 'ram', 'device'], 'simulator'),
+  // flashing and attached devices
+  R(String.raw`\bespflash\b`, ['device'], 'espflash'),
+  R(String.raw`${AT}(?:python[\d.]*(?:\.exe)?\s+(?:-m\s+)?)?esptool(?:\.py)?\b`, ['device'], 'esptool'),
+  R(String.raw`\bavrdude\b`, ['device'], 'avrdude'),
+  R(String.raw`\bopenocd\b`, ['device'], 'openocd'),
+  R(String.raw`\bdfu-util\b`, ['device'], 'dfu-util'),
+  R(String.raw`\bprobe-rs\b`, ['device'], 'probe-rs'),
+  R(String.raw`\bcargo\s+(?:\+\S+\s+)?flash\b`, ['device'], 'cargo flash'),
+  R(String.raw`\bfastboot\s+flash\b`, ['device'], 'fastboot flash'),
+  R(String.raw`\bflash\s+\S*\.(bin|hex|elf|uf2|img)\b`, ['device'], 'flash image'),
+  // disk-heavy jobs: the physical disk(s) of the paths involved
+  R(String.raw`${AT}(?:robocopy|xcopy|rsync|fio|diskspd)(?:\.exe)?(?![\w-])`, ['disk'], 'bulk copy or disk benchmark'),
+  R(String.raw`\bdd\s+(?:\S+\s+)*(?:if|of)=`, ['disk'], 'dd'),
+  R(String.raw`${AT}cp\s+(?:-\S+\s+)*-[A-Za-z]*[rRa]`, ['disk'], 'recursive copy'),
+  R(String.raw`${AT}(?:tar|7z|7za|unzip)(?:\.exe)?\s`, ['disk'], 'archive'),
+  R(String.raw`${AT}zip\s+(?:-\S+\s+)*-[A-Za-z]*r`, ['disk'], 'archive'),
+  R(String.raw`\bCopy-Item\b[^;&|]*-Recurse|\b(?:Compress|Expand)-Archive\b`, ['disk'], 'PowerShell copy or archive'),
+  R(String.raw`\bdocker\s+build\b`, ['disk'], 'docker build'),
+  R(String.raw`\bgit\s+clone\b`, ['disk'], 'git clone'),
+  // builds and full test suites: the cpu and the disk of the project
+  R(String.raw`\bcargo\s+(?:\+\S+\s+)?(?:build|test)\b`, ['cpu', 'disk'], 'cargo', 'build'),
+  R(String.raw`\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|test)\b`, ['cpu', 'disk'], 'npm build or test', 'build'),
+  R(String.raw`${AT}(?:python[\d.]*\s+-m\s+)?pytest\b(?![^;&|]*(?:\s-k\b|\s\S+\.py\b|::))`, ['cpu', 'disk'], 'pytest', 'build'),
+  R(String.raw`\bdotnet\s+(?:build|test)\b`, ['cpu', 'disk'], 'dotnet', 'build'),
+  R(String.raw`${AT}(?:\S*[\\/])?(?:gradlew?|mvnw?)(?:\.bat|\.cmd)?(?![\w-])`, ['cpu', 'disk'], 'gradle or maven', 'build'),
+  R(String.raw`\bmsbuild(?:\.exe)?\b`, ['cpu', 'disk'], 'msbuild', 'build'),
+  R(String.raw`${AT}make(?![\w-])`, ['cpu', 'disk'], 'make', 'build'),
+  R(String.raw`\bcmake\s+--build\b`, ['cpu', 'disk'], 'cmake --build', 'build'),
+  R(String.raw`\bgo\s+test\s+\./\.\.\.`, ['cpu', 'disk'], 'go test ./...', 'build'),
+]
+
+const TOKENS = new Set<string>([...BASE_RESOURCES, 'disk'])
+
+/** User rules from the `resourcePatterns` option: a JSON array of `{ pattern, resources, label? }`; `resources: []` exempts a command. */
+export const parseUserRules = (text: string): { rules: Rule[]; invalid: string[] } => {
+  const rules: Rule[] = []
+  const invalid: string[] = []
+  if (!text.trim()) return { rules, invalid }
+  let list: unknown
+  try { list = JSON.parse(text) } catch { return { rules, invalid: ['resourcePatterns is not valid JSON'] } }
+  if (!Array.isArray(list)) return { rules, invalid: ['resourcePatterns must be a JSON array'] }
+  for (const item of list) {
+    const o = item as { pattern?: unknown; resources?: unknown; label?: unknown } | null
+    const ok = o && typeof o.pattern === 'string' && Array.isArray(o.resources) && o.resources.every(r => typeof r === 'string' && TOKENS.has(r))
+    let valid = Boolean(ok)
+    if (ok) { try { new RegExp(o.pattern as string, 'i') } catch { valid = false } }
+    if (!valid || !o) { invalid.push(JSON.stringify(item)); continue }
+    rules.push({ pattern: o.pattern as string, resources: o.resources as string[], label: typeof o.label === 'string' ? o.label : (o.pattern as string) })
+  }
+  return { rules, invalid }
+}
+
+export type Rules = { compiled: Compiled[] }
+
+/** User rules first, then the built-in table. */
+export const compileRules = (user: readonly Rule[]): Rules => ({
+  compiled: [...user, ...BUILTIN_RULES].map(r => ({ re: new RegExp(r.pattern, 'i'), resources: r.resources, label: r.label, kind: r.kind })),
+})
+
+export type Classified = {
+  /** The non-disk resources the command needs. */
+  resources: string[]
+  /** It needs the disk(s) of its paths (or of the session's directory). */
+  wantsDisk: boolean
+  labels: string[]
+  /** A user rule with no resources matched: the command is never locked. */
+  isExempt: boolean
+}
+
+/** What a command needs, from its text with prose removed (quoted words, heredoc bodies and the like never count). */
+export const classify = (command: string, rules: Rules, options: { builds: boolean }): Classified => {
+  const text = stripProse(command)
+  const found = new Set<string>()
+  const labels: string[] = []
+  let wantsDisk = false
+  let isExempt = false
+  for (const r of rules.compiled) {
+    if (r.kind === 'build' && !options.builds) continue
+    if (!r.re.test(text)) continue
+    if (r.resources.length === 0) isExempt = true
+    for (const x of r.resources) { if (x === 'disk') wantsDisk = true; else found.add(x) }
+    if (!labels.includes(r.label)) labels.push(r.label)
+  }
+  if (isExempt) return { resources: [], wantsDisk: false, labels: [], isExempt: true }
+  return { resources: sortIds([...found]), wantsDisk, labels, isExempt: false }
+}
+
+/** The canonical order of locks: all-or-nothing takes them in this order, so two sessions cannot wait on each other. */
+export const sortIds = (ids: readonly string[]): string[] => [...new Set(ids)].sort()
+
+// ---- paths and disks --------------------------------------------------------------------------------------------
+
+/** Absolute paths named in a command (raw text: a path in quotes counts). */
+export const extractPaths = (command: string, isWindows: boolean): string[] => {
+  const out = new Set<string>()
+  for (const m of command.matchAll(/(?:^|[\s"'=(])([A-Za-z]:[\\/][^\s"'|;&<>]*)/g)) out.add(m[1] as string)
+  if (isWindows) {
+    for (const m of command.matchAll(/(?:^|[\s"'=(])(\/[A-Za-z]\/[^\s"'|;&<>]*)/g)) out.add(m[1] as string)
+  } else {
+    for (const m of command.matchAll(/(?:^|[\s"'=(])((?:\/[^\s"'|;&<>/]+)+)/g)) out.add(m[1] as string)
+  }
+  return [...out]
+}
+
+/** The lock id of the physical disk a path lives on, or undefined. */
+export const diskOfPath = (path: string, disks: readonly Disk[], isWindows: boolean): string | undefined => {
+  const only = disks.length === 1 ? disks[0] : undefined
+  if (only?.id === 'disk') return 'disk'
+  if (isWindows) {
+    const m = /^([A-Za-z]):[\\/]?/.exec(path) ?? /^\/([A-Za-z])(?:\/|$)/.exec(path)
+    const letter = m?.[1]?.toUpperCase()
+    return letter ? disks.find(d => d.letters.includes(letter))?.id : undefined
+  }
+  const p = path.replace(/\/+$/, '') || '/'
+  let best: { id: string; len: number } | undefined
+  for (const d of disks) {
+    for (const mount of d.mounts) {
+      const mp = mount.replace(/\/+$/, '') || '/'
+      const hit = mp === '/' || p === mp || p.startsWith(`${mp}/`)
+      if (hit && (!best || mp.length > best.len)) best = { id: d.id, len: mp.length }
+    }
+  }
+  return best?.id
+}
+
+/** The disks a command touches: those of the absolute paths in it, else the one of the session's directory. */
+export const resolveDisks = (command: string, cwd: string, disks: readonly Disk[], isWindows: boolean): string[] => {
+  const ids = new Set<string>()
+  for (const p of extractPaths(command, isWindows)) {
+    const id = diskOfPath(p, disks, isWindows)
+    if (id) ids.add(id)
+  }
+  if (ids.size === 0 && cwd) {
+    const id = diskOfPath(cwd, disks, isWindows)
+    if (id) ids.add(id)
+  }
+  return sortIds([...ids])
+}
+
+// ---- disk detection output --------------------------------------------------------------------------------------
+
+/** Windows: one JSON object per physical disk with its drive letters (see DETECT_WINDOWS). */
+export const DETECT_WINDOWS =
+  '$d = @(Get-PhysicalDisk | ForEach-Object { $p = $_; [pscustomobject]@{ number = [int]$p.DeviceId; name = [string]$p.FriendlyName; media = [string]$p.MediaType; bus = [string]$p.BusType; ' +
+  'letters = @(Get-Partition -DiskNumber $p.DeviceId -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | ForEach-Object { [string]$_.DriveLetter }) } }); ConvertTo-Json -InputObject $d -Compress -Depth 4'
+
+export const mediaName = (v: unknown): string => {
+  const s = String(v ?? '').trim()
+  if (s === '3' || /^hdd$/i.test(s)) return 'HDD'
+  if (s === '4' || /^ssd$/i.test(s)) return 'SSD'
+  if (s === '5' || /^scm$/i.test(s)) return 'SCM'
+  return s && !/^unspecified$/i.test(s) ? s : 'unknown media'
+}
+
+const lettersOf = (v: unknown): string[] =>
+  (Array.isArray(v) ? v : typeof v === 'string' && v ? [v] : []).map(x => String(x).replace(/:.*/, '').toUpperCase()).filter(x => /^[A-Z]$/.test(x))
+
+/** Parses DETECT_WINDOWS output; null when it is not what was asked for. Disks with no drive letter are left out. */
+export const parseWindowsDisks = (stdout: string): Disk[] | null => {
+  let data: unknown
+  try { data = JSON.parse(stdout.trim()) } catch { return null }
+  const list = Array.isArray(data) ? data : data && typeof data === 'object' ? [data] : null
+  if (!list) return null
+  const disks: Disk[] = []
+  for (const item of list) {
+    const o = item as { number?: unknown; name?: unknown; media?: unknown; bus?: unknown } & { letters?: unknown }
+    if (typeof o?.number !== 'number') return null
+    const letters = lettersOf(o.letters)
+    if (letters.length === 0) continue
+    const media = mediaName(o.media)
+    disks.push({
+      id: `disk-${o.number}`, letters, mounts: [], media,
+      label: `${letters.map(l => `${l}:`).join(' ')} (${media}${typeof o.name === 'string' && o.name ? `, ${o.name.trim()}` : ''})`,
+    })
+  }
+  return disks.length > 0 ? disks.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true })) : null
+}
+
+/** POSIX: `lsblk -J -o NAME,TYPE,ROTA,MOUNTPOINTS`. */
+export const DETECT_LSBLK = ['lsblk', '-J', '-o', 'NAME,TYPE,ROTA,MOUNTPOINTS']
+
+type Block = { name?: string; type?: string; rota?: boolean | string | number; mountpoints?: (string | null)[]; mountpoint?: string | null; children?: Block[] }
+
+const mountsOf = (b: Block): string[] => {
+  const own = [...(b.mountpoints ?? []), b.mountpoint ?? null].filter((m): m is string => typeof m === 'string' && m.startsWith('/'))
+  return [...own, ...(b.children ?? []).flatMap(mountsOf)]
+}
+
+/** Parses lsblk JSON: each whole disk with the mount points of its partitions (and of volumes stacked on them). */
+export const parseLsblk = (stdout: string): Disk[] | null => {
+  let data: { blockdevices?: Block[] }
+  try { data = JSON.parse(stdout) as { blockdevices?: Block[] } } catch { return null }
+  if (!Array.isArray(data?.blockdevices)) return null
+  const disks: Disk[] = []
+  for (const b of data.blockdevices) {
+    if (b.type !== 'disk' || !b.name) continue
+    const mounts = [...new Set(mountsOf(b))]
+    if (mounts.length === 0) continue
+    const rotates = b.rota === true || b.rota === 1 || b.rota === '1'
+    const media = rotates ? 'HDD' : 'SSD'
+    disks.push({ id: `disk-${b.name}`, letters: [], mounts, media, label: `${mounts.join(' ')} (${media}, ${b.name})` })
+  }
+  return disks.length > 0 ? disks : null
+}
+
+/** One lock for every disk, when detection failed. */
+export const FALLBACK_DISK: Disk = { id: 'disk', label: 'all disks (detection failed: one shared lock)', letters: [], mounts: [], media: 'unknown media' }
+
+// ---- resource names -------------------------------------------------------------------------------------------
+
+export type ResolveResult = { ids: string[]; unknown: string[] }
+
+/**
+ * Turns what the model wrote into lock ids: `cpu`, `ram`, `gpu`, `vram`, `device`, `disk-1`, `disk:D:` or `disk:D` (the
+ * disk of that drive), `disk:/mnt/x` (the disk of a path), `disk` (the disk of the session's directory), `disks` (every
+ * disk) and `all`.
+ */
+export const resolveResources = (tokens: readonly string[], disks: readonly Disk[], cwd: string, isWindows: boolean): ResolveResult => {
+  const ids = new Set<string>()
+  const unknown: string[] = []
+  for (const raw of tokens) {
+    const t = raw.trim()
+    const lower = t.toLowerCase()
+    if ((BASE_RESOURCES as readonly string[]).includes(lower)) { ids.add(lower); continue }
+    if (lower === 'all') { for (const x of BASE_RESOURCES) ids.add(x); for (const d of disks) ids.add(d.id); continue }
+    if (lower === 'disks') { for (const d of disks) ids.add(d.id); continue }
+    if (lower === 'disk') {
+      const id = diskOfPath(cwd, disks, isWindows) ?? (disks.length === 1 ? disks[0]?.id : undefined)
+      if (id) ids.add(id); else unknown.push(t)
+      continue
+    }
+    const exact = disks.find(d => d.id.toLowerCase() === lower)
+    if (exact) { ids.add(exact.id); continue }
+    if (lower.startsWith('disk:')) {
+      const where = t.slice(5)
+      const path = /^[A-Za-z]:?$/.test(where) ? `${where[0]}:\\` : where
+      const id = diskOfPath(path, disks, isWindows)
+      if (id) { ids.add(id); continue }
+    }
+    unknown.push(t)
+  }
+  return { ids: sortIds([...ids]), unknown }
+}
+
+/** The `hardware` label of 0.1.x as resources: what that old lock stood for, spelled in the new ones. */
+export const legacyResources = (label: string): string[] => {
+  const l = label.toLowerCase()
+  const out = new Set<string>()
+  if (/gpu|cuda|nvidia|training|train|inference|llm/.test(l)) { out.add('gpu'); out.add('vram') }
+  if (/emulator|avd|simulator/.test(l)) { out.add('cpu'); out.add('ram'); out.add('device') }
+  if (/flash|device|board|usb|phone|adb|esp|serial/.test(l)) out.add('device')
+  if (/bench|cpu|timing|perf|stress|soak|load/.test(l)) out.add('cpu')
+  if (/\bram\b|memory/.test(l)) out.add('ram')
+  if (/disk|drive|ssd|hdd|storage/.test(l)) out.add('disk')
+  return out.size > 0 ? [...out] : [...BASE_RESOURCES]
+}
+
+// ---- live readings and the advisory load check ----------------------------------------------------------------
+
+export type Readings = { ramFreePercent?: number; cpuPercent?: number; vramFreeMiB?: number; gpuPercent?: number }
+export type Thresholds = { minFreeRamPercent: number; minFreeVramMiB: number; maxCpuPercent: number }
+
+/** Windows: one JSON object from a CIM query (see READ_WINDOWS). */
+export const READ_WINDOWS =
+  '$o = Get-CimInstance Win32_OperatingSystem; $c = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; ' +
+  '[pscustomobject]@{ ramFreeKb = [int64]$o.FreePhysicalMemory; ramTotalKb = [int64]$o.TotalVisibleMemorySize; cpu = [double]$c } | ConvertTo-Json -Compress'
+
+export const parseWindowsReadings = (stdout: string): Readings => {
+  try {
+    const o = JSON.parse(stdout.trim()) as { ramFreeKb?: number; ramTotalKb?: number; cpu?: number }
+    const r: Readings = {}
+    if (o.ramTotalKb && typeof o.ramFreeKb === 'number') r.ramFreePercent = (o.ramFreeKb / o.ramTotalKb) * 100
+    if (typeof o.cpu === 'number' && Number.isFinite(o.cpu)) r.cpuPercent = o.cpu
+    return r
+  } catch { return {} }
+}
+
+/** Linux: /proc/meminfo, and /proc/loadavg with the number of cpus. */
+export const parseProc = (meminfo: string, loadavg: string, cpus: number): Readings => {
+  const r: Readings = {}
+  const total = /MemTotal:\s+(\d+)/.exec(meminfo)?.[1]
+  const avail = /MemAvailable:\s+(\d+)/.exec(meminfo)?.[1]
+  if (total && avail) r.ramFreePercent = (Number(avail) / Number(total)) * 100
+  const load = Number(loadavg.trim().split(/\s+/)[0])
+  if (Number.isFinite(load) && cpus > 0) r.cpuPercent = Math.min((load / cpus) * 100, 100)
+  return r
+}
+
+/** `nvidia-smi --query-gpu=memory.free,utilization.gpu --format=csv,noheader`: the freest-poor gpu (least free memory). */
+export const NVIDIA_SMI = ['nvidia-smi', '--query-gpu=memory.free,utilization.gpu', '--format=csv,noheader']
+export const parseNvidiaSmi = (stdout: string): Readings => {
+  let free: number | undefined
+  let util: number | undefined
+  for (const line of stdout.split('\n')) {
+    const m = /^\s*(\d+)\s*MiB\s*,\s*(\d+)\s*%/.exec(line)
+    if (!m) continue
+    free = free === undefined ? Number(m[1]) : Math.min(free, Number(m[1]))
+    util = util === undefined ? Number(m[2]) : Math.max(util, Number(m[2]))
+  }
+  return { ...(free !== undefined ? { vramFreeMiB: free } : {}), ...(util !== undefined ? { gpuPercent: util } : {}) }
+}
+
+/** Notes for what a command is about to use: a loaded machine skews the run, and a full one may fail it. Advisory only. */
+export const loadWarnings = (readings: Readings, needs: readonly string[], th: Thresholds): string[] => {
+  const out: string[] = []
+  const has = (x: string) => needs.includes(x)
+  if (has('ram') && readings.ramFreePercent !== undefined && readings.ramFreePercent < th.minFreeRamPercent) {
+    out.push(`RAM is ${readings.ramFreePercent.toFixed(0)}% free (below ${th.minFreeRamPercent}%)`)
+  }
+  if (has('cpu') && readings.cpuPercent !== undefined && readings.cpuPercent > th.maxCpuPercent) {
+    out.push(`CPU is ${readings.cpuPercent.toFixed(0)}% busy (above ${th.maxCpuPercent}%)`)
+  }
+  if ((has('vram') || has('gpu')) && readings.vramFreeMiB !== undefined && readings.vramFreeMiB < th.minFreeVramMiB) {
+    out.push(`GPU memory has ${readings.vramFreeMiB} MiB free (below ${th.minFreeVramMiB} MiB)`)
+  }
+  return out
+}
+
+export const readingsLine = (r: Readings): string => {
+  const parts: string[] = []
+  if (r.cpuPercent !== undefined) parts.push(`CPU ${r.cpuPercent.toFixed(0)}% busy`)
+  if (r.ramFreePercent !== undefined) parts.push(`RAM ${r.ramFreePercent.toFixed(0)}% free`)
+  if (r.vramFreeMiB !== undefined) parts.push(`VRAM ${r.vramFreeMiB} MiB free`)
+  if (r.gpuPercent !== undefined) parts.push(`GPU ${r.gpuPercent}% busy`)
+  return parts.length > 0 ? parts.join(', ') : 'no readings available'
+}
+
+/** A short, clock-based "until about" for the notes. */
+export const untilAbout = (ms: number): string => clock(ms)
