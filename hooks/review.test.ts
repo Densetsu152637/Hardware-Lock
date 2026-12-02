@@ -239,15 +239,31 @@ test('R4 sweep: owner temp files older than a minute are deleted with the tombst
   expect(tmps(w)).toEqual([`${w.root}/owner-abc-${NOW - 5_000}-yyy.tmp`])
 })
 
-test('R5 /hwlock break: only a typed prompt is accepted', async ($, on) => {
+test('R5 /hwlock break: only the person own prompt is accepted (composer, bridge, sdk)', async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
-  for (const kind of ['sdk', 'bridge', 'channel', 'unclassified', 'plugin']) {
+  for (const kind of ['channel', 'unclassified', 'plugin', 'peer', 'task-notification', 'scheduled-trigger', 'auto-continuation']) {
     expect(await runCommand($, 'hwlock', 'break', { kind }), kind).toContain('refused')
   }
   expect(ownerOf(w)?.sessionId).toBe('other')
-  expect(await runCommand($, 'hwlock', 'break', { kind: 'composer' })).toContain('Cleared')
+  for (const kind of ['composer', 'bridge', 'sdk']) {
+    holdAs(w, 'other', 5_000)
+    expect(await runCommand($, 'hwlock', 'break', { kind }), kind).toContain('Cleared')
+  }
+})
+
+test('N-a acquire: a lock directory another session created since our mkdir is not moved away', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  w.failOwnerMoves = 99
+  // While our record cannot be placed, our directory goes and another session's (no record yet) takes its name.
+  w.onWrite = { match: 'owner-', run: () => { freeLock(w); w.dirs.set(w.lock, w.clock.now() + 7_000) } }
+  const pending = lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
+  await w.clock.advance(10_000)
+  await pending
+  expect(w.dirs.has(w.lock)).toBe(true)
+  expect(w.ran.filter(c => c.includes('move') && c.includes('stale-') && !c.includes('owner-'))).toEqual([])
 })
 
 // ---- N1: unreadable owner ------------------------------------------------------------------------------------------

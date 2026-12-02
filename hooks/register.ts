@@ -19,8 +19,8 @@ const COMMAND = 'hwlock'
 const SHELLS = new Set(['Bash', 'PowerShell'])
 /** A waiter file this old is garbage from a session that is gone, and is removed when seen. */
 const WAITER_GARBAGE_MS = 10 * STALE_MS
-/** The one origin `/hwlock break` accepts: the person's own Enter. */
-const TYPED_ORIGIN = 'composer'
+/** The origins `/hwlock break` accepts: the person's own prompt at the terminal, over Remote Control, or through an SDK host such as the desktop app. */
+const TYPED_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
 
 const freshState = () => ({
   /** The token of the lock this session holds ('' while it holds none). */
@@ -186,11 +186,16 @@ const tryAcquire = async ($: EngineInterface, l: Layout, me: string, info: { har
     if (await run($, mkdirArgv(l.lock, l.isWindows))) {
       const token = `${now.toString(36)}-${rand()}${rand()}`
       const owner: Owner = { sessionId: me, hardware: info.hardware, reason: info.reason, acquiredAt: now, expectedEndAt: now + info.minutes * 60_000, heartbeatAt: now, token }
+      let made: number | undefined
+      try { made = (await $.fs.stat(l.lock)).mtimeMs } catch { /* no time to compare: leave the directory alone */ }
       if (!(await placeOwner($, l, owner))) {
         // The directory vanished before the record went in (try again), or the record cannot be placed: do not leave our
-        // own empty directory standing as a lock nobody holds.
+        // own empty directory standing as a lock nobody holds. It is ours only if it is still the directory this mkdir
+        // made (same modification time as right after it); one another session created since is left alone.
         const there = await readOwner($, l.owner)
-        if ((await exists($, l.lock)) && (!there || there.token === token)) await moveLock($, l, `${l.root}/stale-${safeId(me)}-${now}-${rand()}`)
+        let nowMtime: number | undefined
+        try { nowMtime = (await $.fs.stat(l.lock)).mtimeMs } catch { /* gone */ }
+        if (nowMtime !== undefined && nowMtime === made && (!there || there.token === token)) await moveLock($, l, `${l.root}/stale-${safeId(me)}-${now}-${rand()}`)
         continue
       }
       const back = await readOwner($, l.owner)
@@ -456,7 +461,7 @@ const commandText = async ($: EngineInterface, args: string, origin: string): Pr
     return out.released ? 'Released the hardware lock held by this session.' : `Nothing released: ${out.reason}.`
   }
   if (word === 'break') {
-    if (origin !== TYPED_ORIGIN) return '/hwlock break is for the person at the keyboard: it was refused because it did not come from a typed prompt.'
+    if (!TYPED_ORIGINS.has(origin)) return '/hwlock break is for the person at the keyboard: it was refused because it did not come from a typed prompt.'
     const snap = await snapshot($, l)
     if (!snap.exists) return 'The hardware lock is not held; nothing to clear.'
     const who = snap.owner ? `session ${snap.owner.sessionId} (${snap.owner.hardware || 'hardware'})` : 'an unreadable holder'
