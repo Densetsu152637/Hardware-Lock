@@ -170,9 +170,12 @@ export const parsePatterns = (option: string): { patterns: RegExp[]; invalid: st
 }
 
 // A line that writes its here-document to a file or prints it is data; one that names or pipes into a shell, an
-// interpreter or an evaluator (or runs the text some other way) is a command. (A name must not be part of a file name.)
-const INTERP = /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|python[\d.]*|py|node|deno|perl|ruby|iex|Invoke-Expression|eval)(?:\.exe)?(?![\w.-])/i
+// interpreter or an evaluator (or runs the text some other way) is a command. The name is a whole word that starts a
+// token, optionally with a path in front (/bin/bash): not part of a file name or folder (run.sh, docs/python/x.md, ~/bash/x).
+const INTERP = /(?:^|[\s;&|(])(?:[^\s;&|()]*[\\/])?(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|python[\d.]*|py|node|deno|perl|ruby|iex|Invoke-Expression|eval)(?:\.exe)?(?![\w.\\/-])/i
 const WRITES = /\b(?:cat|tee)\b|>|Set-Content|Out-File|Add-Content/i
+// Commands that read their text from standard input as data: git commit -F -, gh pr create --body-file -.
+const STDIN_DATA = /(?:^|\s)(?:-F|--file|--body-file)(?:=|\s+)-(?=\s|$)/
 /** A quoted string in these places is run, or names what runs: kept. */
 const QUOTE_RUNS = [
   // a command word itself, past wrappers and VAR=value: "cargo" bench, & "C:\Program Files\x\tool.exe"
@@ -210,7 +213,7 @@ export const stripProse = (command: string): string => {
     if (end < 0) return command
     const body = lines.slice(0, end + 1).join('\n')
     const header = text.slice(text.lastIndexOf('\n', m.index) + 1, bodyAt)
-    const isData = WRITES.test(header) && !INTERP.test(header)
+    const isData = (WRITES.test(header) || STDIN_DATA.test(header)) && !INTERP.test(header)
     const marker = isData ? '' : `${hold(body)}\n`
     text = text.slice(0, bodyAt + 1) + marker + text.slice(bodyAt + 1 + body.length + 1)
     from = bodyAt + 1 + marker.length
