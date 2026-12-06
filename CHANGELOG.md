@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Locks pane redesign: a summary line (held, yours, waiting, free); By holder and By resource views (hotkeys `h`, `r`) as bordered cards colored by owner; time bars against the expected end, red when overdue; running/idle/completed status of this session's subagents; Release buttons for locks this session took on purpose; Refresh (`u`); a glance form when minimized to a desktop widget; narrow panes swap the bars for text.
+
 ## 0.3.0
 
 - `/hwlock pane` opens a live pane of every lock: its holder (session, and main loop or subagent by name and type), what for, held time, expected end, how this session holds it, and the waiters of each resource. Refreshed every 5 s while open and after this session's own takes and releases.

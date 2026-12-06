@@ -12,7 +12,7 @@ import {
   parseWindowsReadings, readingsLine, resolveDisks, resolveResources, sortIds,
 } from './resources'
 import type { Disk, Readings, Rules, Thresholds } from './resources'
-import { PANE, PANE_TITLE, registerPane, showLocks } from './pane'
+import { PANE, PANE_TITLE, REFRESH_KEY, RELEASE_PREFIX, registerPane, showLocks } from './pane'
 import type { LockView, PaneOwner } from '../types'
 
 // Hardware Lock: machine-wide leases for the resources heavy local jobs compete for: cpu, ram, gpu, vram, attached
@@ -889,23 +889,29 @@ async function paneView($: EngineInterface): Promise<LockView> {
   const now = await $.clock.now()
   const all = await readWaiters($, l, now)
   const legacy = await legacyHolder($, l)
+  // Where this session's subagents stand; another session's are not ours to ask about.
+  const statuses = new Map<string, string>()
+  try { for (const a of await $.agent.list()) statuses.set(a.id, a.status) } catch { /* no agent list */ }
   const ownerOf = async (o: { sessionId: string; agentId: string; agentName?: string }): Promise<PaneOwner> => ({
     sessionId: o.sessionId, isThisSession: o.sessionId === me, agentId: o.agentId,
     agentName: o.agentName ?? (o.sessionId === me ? await agentNameOf($, o.agentId) : undefined) ?? '',
+    agentStatus: o.sessionId === me && o.agentId ? statuses.get(o.agentId) ?? '' : '',
   })
   const rows: LockView['rows'] = []
   for (const id of validIds()) {
     const snap = await snapshot($, resLayout(l, id))
     const holder = holderOf(snap, now)
     let mode = ''
+    let canRelease = false
     if (holder && holder.sessionId === me) {
       const h = s.holds.get(holdKey({ sessionId: holder.sessionId, agentId: holder.agentId }, id))
       mode = !h ? '' : h.reservedUntil > 0 ? 'reserved, not used yet' : h.refs > 0 ? 'a command is running' : h.pinned ? 'taken with the tool or by a background job' : ''
+      canRelease = Boolean(h && h.pinned && h.refs === 0 && h.token === holder.token)
     }
     rows.push({
       id, label: s.disks.find(d => d.id === id)?.label ?? id, isStale: staleNow(snap, now),
       holder: holder ? {
-        ...(await ownerOf(holder)), hardware: holder.hardware, reason: holder.reason, shared: holder.shared, mode,
+        ...(await ownerOf(holder)), hardware: holder.hardware, reason: holder.reason, shared: holder.shared, mode, canRelease,
         heldMinutes: Math.max(Math.round((now - holder.acquiredAt) / 60_000), 0), endsInMinutes: Math.round((holder.expectedEndAt - now) / 60_000),
       } : null,
       waiters: await Promise.all(queueOf(all.filter(w => w.resources.includes(id)), now).map(async w => ({
@@ -1122,6 +1128,23 @@ export const register: Register = (on, options) => {
     // Detached: the report is not held up by this session's chain of lock work, and the hook's budget is not spent on it.
     void releaseAgent($, e.agentId).catch(() => { /* its locks go stale and are taken over */ })
     return next(e)
+  })
+
+  // The pane's Refresh and Release buttons. Release frees one lock this session took on purpose (with the tool, for a
+  // background job, or reserved for it); a lock a running command uses is freed when that command ends.
+  on('ui.press', { plugin: PLUGIN, requestId: PANE }, async ($, e, next) => {
+    if (e.element === REFRESH_KEY) { void refreshPane($); return { element: e.element } }
+    if (!e.element.startsWith(RELEASE_PREFIX)) return next(e)
+    const [agentId = '', id = ''] = e.element.slice(RELEASE_PREFIX.length).split('|')
+    const h = s.holds.get(holdKey({ sessionId: await $.session.id(), agentId }, id))
+    if (h && h.pinned && h.refs === 0) {
+      const ok = await releaseHold($, h)
+      toast($, ok ? `Released ${id} (Hardware Lock).` : `Could not release ${id} (Hardware Lock).`, 5000)
+    } else {
+      toast($, `${id} is not held by this session on purpose any more (Hardware Lock).`, 5000)
+    }
+    setStatus($)
+    return { element: e.element }
   })
 
   on('ui.close', async ($, e, next) => {

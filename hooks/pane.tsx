@@ -1,84 +1,202 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, On } from 'claude-code'
 
-import type { LockView, PaneHolder, PaneOwner, PaneRow, PaneWaiter } from '../types'
+import type { LockView, PaneHolder, PaneMode, PaneOwner, PaneRow, PaneWaiter } from '../types'
 
 // The locks pane: every resource lock on the machine, who holds it (session and subagent) and who waits for it.
 // register.ts reads the locks (every few seconds while the pane is open, and right after this session takes or frees
-// one) and hands the reading to showLocks; this file only draws it.
+// one) and hands the reading to showLocks; it also answers the pane's Release and Refresh buttons (`ui.press`). This
+// file draws the reading and keeps the grouping the person picked.
 
 export const PANE = 'hardware-locks'
 export const PANE_TITLE = 'Hardware locks'
+/** Button keys register.ts answers. */
+export const REFRESH_KEY = 'refresh'
+export const RELEASE_PREFIX = 'release|'
+export const releaseKey = (agentId: string, resource: string): string => `${RELEASE_PREFIX}${agentId}|${resource}`
 
 const EMPTY: LockView = { at: 0, rows: [], legacy: '', error: '' }
-// Change the tag when LockView's fields change: it declines what an earlier version stored.
-const view = atom({ plugin: 'hardware-lock', key: 'view' } as const, EMPTY, { shape: 'view-1' })
+// Change a tag when its value's fields change: it declines what an earlier version stored.
+const view = atom({ plugin: 'hardware-lock', key: 'view' } as const, EMPTY, { shape: 'view-2' })
+const mode = atom({ plugin: 'hardware-lock', key: 'mode' } as const, 'holder' as PaneMode, { shape: 'mode-1' })
 
 /** Shows a new reading of the locks in the pane. */
 export async function showLocks($: EngineInterface, next: LockView): Promise<void> {
   await update($, view, () => next)
 }
 
-const mins = (m: number): string => (m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`)
+// ---- words ----------------------------------------------------------------------------------------------------------
+
+const mins = (m: number): string => (m < 1 ? '<1m' : m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`)
 const shortId = (id: string): string => (id.startsWith('(') ? id : id.slice(0, 8))
-
-const ownerText = (o: PaneOwner): string => {
-  const session = o.isThisSession ? 'this session' : `session ${shortId(o.sessionId)}`
-  if (!o.agentId) return `${session} · main loop`
-  return `${session} · subagent ${o.agentName ? `"${o.agentName}"` : shortId(o.agentId)}`
-}
-
-const holderDetail = (o: PaneHolder): string => {
-  const parts = [o.reason || o.hardware || 'hardware']
-  if (o.mode) parts.push(o.mode)
-  if (o.shared) parts.push('shared with subagents')
-  parts.push(`held ${mins(o.heldMinutes)}`)
-  parts.push(o.endsInMinutes >= 0 ? `ends in ~${mins(o.endsInMinutes)}` : `${mins(-o.endsInMinutes)} past expected end`)
-  return parts.join(' · ')
-}
+const sessionText = (o: PaneOwner): string => (o.isThisSession ? 'This session' : o.sessionId.startsWith('(') ? 'Unknown session' : `Session ${shortId(o.sessionId)}`)
+const agentText = (o: PaneOwner): string => (o.agentId ? o.agentName || `agent ${shortId(o.agentId)}` : 'main loop')
+const ownerKey = (o: PaneOwner): string => `${o.sessionId}|${o.agentId}`
 
 const clock = (ms: number): string => {
   const d = new Date(ms)
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
 }
 
+const isOverdue = (lk: PaneHolder): boolean => lk.endsInMinutes < 0
+const timeText = (lk: PaneHolder): string => (isOverdue(lk) ? `${mins(-lk.endsInMinutes)} over` : `${mins(lk.endsInMinutes)} left`)
+const timeShare = (lk: PaneHolder): number => {
+  const total = lk.heldMinutes + Math.max(lk.endsInMinutes, 0)
+  return total <= 0 ? 1 : Math.min(lk.heldMinutes / total, 1)
+}
+const statusColor = (s: string): string => (s === 'running' ? 'green' : s === 'idle' ? 'yellow' : 'red')
+const what = (lk: PaneHolder): string => lk.reason || lk.hardware || 'hardware'
+const tags = (lk: PaneHolder): string => [lk.mode, lk.shared ? 'shared with subagents' : ''].filter(Boolean).join(' · ')
+
+// ---- drawing --------------------------------------------------------------------------------------------------------
+
 export function registerPane(on: On): void {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Text, Button, Progress } = $.ui.resolve(e)
     const v = await read($, view)
+    const grouping = await read($, mode)
+    const isNarrow = e.props.bodyColumns < 48
+
     const held = v.rows.filter(r => r.holder)
     const free = v.rows.filter(r => !r.holder)
-    const waiting = (r: PaneRow) => r.waiters.map((w: PaneWaiter, i: number) => (
-      <Text dimColor>{`   ${i + 1}. waiting ${mins(w.waitingMinutes)}: ${ownerText(w)}${w.reason ? ` · ${w.reason}` : ''}`}</Text>
+    const waiterCount = new Set(v.rows.flatMap(r => r.waiters.map(ownerKey))).size
+    const mineCount = held.filter(r => r.holder?.isThisSession).length
+
+    const summary = (
+      <Text wrap="truncate-end">
+        <Text bold color={held.length ? 'yellow' : 'green'}>{held.length ? `🔒 ${held.length} held` : '✓ All free'}</Text>
+        {mineCount > 0 ? <Text color="cyan">{` (${mineCount} yours)`}</Text> : null}
+        {waiterCount > 0 ? <Text color="magenta">{` · ⏳ ${waiterCount} waiting`}</Text> : null}
+        {held.length > 0 ? <Text dimColor>{` · ${free.length} free`}</Text> : null}
+      </Text>
+    )
+
+    // A minimized pane on the desktop app: one glance, no controls.
+    if (e.props.placement === 'widget') {
+      return (
+        <Box flexDirection="column">
+          {summary}
+          {held.slice(0, 4).map(r => <Text dimColor wrap="truncate-end">{`${r.id} · ${agentText(r.holder as PaneHolder)}`}</Text>)}
+        </Box>
+      )
+    }
+
+    const ownerLine = (o: PaneOwner) => (
+      <Text wrap="truncate-end">
+        <Text bold color={o.isThisSession ? 'cyan' : 'yellow'}>{sessionText(o)}</Text>
+        <Text dimColor>{' › '}</Text>
+        <Text bold={o.agentId !== ''}>{agentText(o)}</Text>
+        {o.agentStatus ? <Text color={statusColor(o.agentStatus)}>{` ● ${o.agentStatus}`}</Text> : null}
+      </Text>
+    )
+
+    const resourceLine = (r: PaneRow) => (
+      <Text wrap="truncate-end">
+        <Text bold>{`🔒 ${r.id}`}</Text>
+        {r.label !== r.id ? <Text dimColor>{`  ${r.label}`}</Text> : null}
+      </Text>
+    )
+
+    const timeBar = (lk: PaneHolder, label: string) => isNarrow
+      ? <Text color={isOverdue(lk) ? 'red' : undefined} dimColor={!isOverdue(lk)}>{`held ${mins(lk.heldMinutes)} · ${timeText(lk)}`}</Text>
+      : <Progress label={label} value={timeShare(lk)} valueText={`${mins(lk.heldMinutes)} held · ${timeText(lk)}`} color={isOverdue(lk) ? 'red' : 'cyan'} />
+
+    const waitersOf = (ws: PaneWaiter[]) => ws.map((w, i) => (
+      <Text wrap="truncate-end">
+        <Text color="magenta">{`  ⏳ ${i + 1}. `}</Text>
+        <Text>{`${sessionText(w)} › ${agentText(w)}`}</Text>
+        <Text dimColor>{` · ${mins(w.waitingMinutes)}${w.reason ? ` · ${w.reason}` : ''}`}</Text>
+      </Text>
     ))
-    return (
-      <Box flexDirection="column">
-        {v.at === 0 && <Text dimColor>Reading the locks…</Text>}
-        {v.error !== '' && <Text color="red">{`Could not read the locks: ${v.error}`}</Text>}
-        {v.legacy !== '' && <Text color="yellow">{`0.1.x lock (stands for every resource): ${v.legacy}`}</Text>}
-        {v.at > 0 && held.length === 0 && <Text color="green">No locks held.</Text>}
-        {held.map(r => {
-          const holder = r.holder as PaneHolder
-          return (
-            <Box flexDirection="column">
-              <Text>
-                <Text bold color={holder.isThisSession ? 'cyan' : 'yellow'}>{`🔒 ${r.id}`}</Text>
-                {r.label !== r.id ? <Text dimColor>{` ${r.label}`}</Text> : null}
-              </Text>
-              <Text>{`   ${ownerText(holder)}`}</Text>
-              <Text dimColor>{`   ${holderDetail(holder)}`}</Text>
-              {waiting(r)}
+
+    const releaseButton = (lk: PaneHolder, resource: string) => lk.canRelease
+      ? <Button key={releaseKey(lk.agentId, resource)} label={`Release ${resource}`} onPress={() => undefined} />
+      : null
+
+    const lockDetail = (r: PaneRow, lk: PaneHolder) => [
+      <Text wrap="truncate-end">{what(lk)}</Text>,
+      timeBar(lk, 'time'),
+      tags(lk) ? <Text dimColor wrap="truncate-end">{tags(lk)}</Text> : null,
+      ...waitersOf(r.waiters),
+      releaseButton(lk, r.id),
+    ]
+
+    // One card per owner: what it holds, for what, and for how long.
+    const byHolder = () => {
+      const groups = new Map<string, { owner: PaneHolder; rows: PaneRow[] }>()
+      for (const r of held) {
+        const lk = r.holder as PaneHolder
+        const g = groups.get(ownerKey(lk)) ?? { owner: lk, rows: [] }
+        g.rows.push(r)
+        groups.set(ownerKey(lk), g)
+      }
+      const ordered = [...groups.values()].sort((a, b) =>
+        Number(b.owner.isThisSession) - Number(a.owner.isThisSession) || a.owner.sessionId.localeCompare(b.owner.sessionId) || a.owner.agentId.localeCompare(b.owner.agentId))
+      return ordered.map(g => (
+        <Box flexDirection="column" borderStyle="round" borderColor={g.owner.isThisSession ? 'cyan' : 'yellow'} paddingX={1}>
+          {ownerLine(g.owner)}
+          {g.rows.map(r => (
+            <Box flexDirection="column" marginTop={1}>
+              {resourceLine(r)}
+              {lockDetail(r, r.holder as PaneHolder)}
             </Box>
-          )
-        })}
-        {free.filter(r => r.waiters.length > 0 || r.isStale).map(r => (
+          ))}
+        </Box>
+      ))
+    }
+
+    // One card per resource: its holder and its queue.
+    const byResource = () => held.map(r => {
+      const lk = r.holder as PaneHolder
+      return (
+        <Box flexDirection="column" borderStyle="round" borderColor={isOverdue(lk) ? 'red' : lk.isThisSession ? 'cyan' : 'yellow'} paddingX={1}>
+          {resourceLine(r)}
+          {ownerLine(lk)}
+          {lockDetail(r, lk)}
+        </Box>
+      )
+    })
+
+    const toggle = (m: PaneMode) => (grouping === m ? { variant: 'primary' as const } : { plain: true as const })
+
+    // Free resources someone still waits for (being handed over) or with a stale holder about to be taken over.
+    const pending = free.filter(r => r.waiters.length > 0 || r.isStale)
+
+    return (
+      <Box flexDirection="column" gap={1}>
+        <Box flexDirection="column">
+          {summary}
+          <Box flexDirection="row" gap={1} flexWrap="wrap">
+            <Button key="mode:holder" {...toggle('holder')} hotkey="h" label="By holder" onPress={() => update($, mode, () => 'holder' as PaneMode)} />
+            <Button key="mode:resource" {...toggle('resource')} hotkey="r" label="By resource" onPress={() => update($, mode, () => 'resource' as PaneMode)} />
+            <Button key={REFRESH_KEY} plain hotkey="u" label="Refresh" onPress={() => undefined} />
+          </Box>
+        </Box>
+
+        {v.at === 0 && v.error === '' && <Text dimColor>Reading the locks…</Text>}
+        {v.error !== '' && <Text color="red">{`⚠ Could not read the locks: ${v.error}`}</Text>}
+        {v.legacy !== '' && <Text color="yellow">{`⚠ A 0.1.x session holds the old single lock (it stands for every resource): ${v.legacy}`}</Text>}
+        {v.at > 0 && held.length === 0 && v.error === '' && <Text dimColor>No session holds any hardware. Heavy commands take their locks as they run.</Text>}
+
+        {grouping === 'holder' ? byHolder() : byResource()}
+
+        {pending.map(r => (
           <Box flexDirection="column">
-            <Text>{`○ ${r.id}${r.isStale ? ' (stale holder, will be taken over)' : ''}`}</Text>
-            {waiting(r)}
+            <Text>
+              <Text bold>{`○ ${r.id}`}</Text>
+              <Text dimColor>{r.isStale ? '  stale holder, will be taken over' : '  free, being handed to the first waiter'}</Text>
+            </Text>
+            {waitersOf(r.waiters)}
           </Box>
         ))}
-        {free.length > 0 && <Text dimColor>{`Free: ${free.map(r => r.id).join(', ')}`}</Text>}
-        {v.at > 0 && <Text dimColor>{`Updated ${clock(v.at)}`}</Text>}
+
+        {free.length > 0 && (
+          <Text>
+            <Text color="green">{'Free  '}</Text>
+            <Text dimColor>{free.map(r => r.id).join('  ')}</Text>
+          </Text>
+        )}
+        {v.at > 0 && <Text dimColor>{`Updated ${clock(v.at)} · every 5s`}</Text>}
       </Box>
     )
   })

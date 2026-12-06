@@ -55,17 +55,16 @@ Set in the plugin's settings.
 
 ## The locks pane
 
-`/hwlock pane` opens a live pane beside the chat with every lock on the machine: which session holds it, and whether that is the session's main loop or one of its subagents (named by its task and type), what for, how long it has been held and when it should end, plus the queue of waiters for each resource. Locks held by this session are marked, with how they are held (a running command, taken with the tool or a background job, or a reservation not used yet). It reads the lock folder every 5 seconds while open and right after this session takes or frees a lock, and stops when closed. Subagent names are written into the lock and waiter records, so another session's pane names your subagents too (records from 0.2.x sessions show the agent id instead).
+`/hwlock pane` opens a live pane beside the chat with every lock on the machine.
 
-## The tool
+- **Summary line**: how many locks are held (and how many are yours), how many owners wait, how many resources are free.
+- **By holder** (`h`, the default): one card per owner, session then main loop or subagent (named by its task and type, with a running/idle/completed dot for this session's subagents), listing each lock it holds. **By resource** (`r`): one card per held resource. The choice is kept for the session.
+- **Each lock**: what it is for, a time bar of held time against the expected end (red once past it), how this session holds it (a running command, taken with the tool or a background job, or a reservation not used yet), and its queue of waiters.
+- **Release** on a lock this session took on purpose frees it; a lock a running command uses is freed when that command ends. **Refresh** (`u`) reads the locks at once.
+- Free resources are listed on one line; a free resource being handed to a waiter, or with a stale holder, is called out.
+- Minimized to a widget in the desktop app, it shows the summary and the first holders only.
 
-`mcp__hardware-lock__hardware_lock`, with `action`:
-
-- `acquire` (`resources`, `reason`, `expectedMinutes`, `shareWithSubagents`): for a long run across several commands, or to queue. `resources` are ids or aliases: `cpu`, `ram`, `gpu`, `vram`, `device`, `disk-<id>`, `disk:D:` (the disk of drive D), `disk:/mnt/x` (the disk of a path), `disk` (the disk of the working directory), `disks`, `all`. Non-blocking: `{ acquired: true }`, or `{ acquired: false, holders: [...], queued: true }` with every holder, nothing taken, and the session queued for the whole set. The 0.1.x `hardware` label alone still works and maps to resources. Asking again for what you hold refreshes its description and end time.
-- `release` (optional `resources`): frees what the owner took with the tool (or kept for a background command); by default all of it.
-- `status`: every resource with its holder and waiters, the disks found, and the live load readings.
-
-**Owners.** The owner of a lock is the session and, inside it, the agent: the main loop, or one subagent. Each agent holds its own locks, so parallel leaves cannot run conflicting jobs, and a lock the main loop holds does not cover a leaf. The main loop can pass its locks to its subagents with `shareWithSubagents: true` on `acquire` (the subagents then run the commands under the main loop's lock; they cannot release it). Leaves are not meant to call the tool: root takes the locks and tells the leaf, or the hook takes them around the leaf's command.
+It reads the lock folder every 5 seconds while open and right after this session takes or frees a lock, and stops when closed. Subagent names are written into the lock and waiter records, so another session's pane names your subagents too (records from 0.2.x sessions show the agent id instead).
 
 ## The command
 

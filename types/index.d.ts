@@ -6,6 +6,8 @@ export type PaneOwner = {
   agentId: string
   /** The subagent's name or task and type, when known. */
   agentName: string
+  /** Where this session's subagent stands (running, idle, completed...), '' when unknown or another session's. */
+  agentStatus: string
 }
 
 export type PaneHolder = PaneOwner & {
@@ -17,6 +19,8 @@ export type PaneHolder = PaneOwner & {
   /** How this session holds it (a running command, taken with the tool, reserved), or '' for another session's lock. */
   mode: string
   shared: boolean
+  /** This session holds it on purpose (tool, background job or reservation), so the pane may release it. */
+  canRelease: boolean
 }
 
 export type PaneWaiter = PaneOwner & { reason: string; resources: string[]; waitingMinutes: number }
@@ -25,8 +29,11 @@ export type PaneRow = { id: string; label: string; holder: PaneHolder | null; is
 
 export type LockView = { at: number; rows: PaneRow[]; legacy: string; error: string }
 
+/** How the pane groups the locks. */
+export type PaneMode = 'holder' | 'resource'
+
 declare module 'claude-code' {
   interface PluginState {
-    'hardware-lock': { view: Shaped<LockView> }
+    'hardware-lock': { view: Shaped<LockView>; mode: Shaped<PaneMode> }
   }
 }
