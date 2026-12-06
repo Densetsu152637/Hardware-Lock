@@ -53,6 +53,10 @@ Set in the plugin's settings.
 | `minFreeVramMiB` | `1024` | Load check: note when the fullest GPU has less memory free (read with `nvidia-smi` when present). |
 | `maxCpuPercent` | `90` | Load check: note when the CPU is busier than this. |
 
+## The locks pane
+
+`/hwlock pane` opens a live pane beside the chat with every lock on the machine: which session holds it, and whether that is the session's main loop or one of its subagents (named by its task and type), what for, how long it has been held and when it should end, plus the queue of waiters for each resource. Locks held by this session are marked, with how they are held (a running command, taken with the tool or a background job, or a reservation not used yet). It reads the lock folder every 5 seconds while open and right after this session takes or frees a lock, and stops when closed. Subagent names are written into the lock and waiter records, so another session's pane names your subagents too (records from 0.2.x sessions show the agent id instead).
+
 ## The tool
 
 `mcp__hardware-lock__hardware_lock`, with `action`:
@@ -68,12 +72,13 @@ Set in the plugin's settings.
 `/hwlock` with:
 
 - `status` (default): every resource lock, its holder and waiters, the disks, the load, the options and the lock folder.
+- `pane`: opens the live [locks pane](#the-locks-pane).
 - `release [resources]`: releases this session's locks.
 - `break [resources]`: force-clears locks held by other sessions (all of them with no argument). A user-only escape hatch for a holder you know is wedged; the holder is told on its next heartbeat that it lost the lock. It is refused unless it came from the person's own prompt: the terminal (`composer`), Remote Control (`bridge`) or an SDK host such as the desktop app (`sdk`).
 
 ## How it works
 
-Each resource lock is a directory, `~/.claude/hardware-lock/locks/<id>`, created with `mkdir`, which fails if the directory exists: that makes creation exclusive across processes (`cmd /c mkdir` on Windows). The owner record (`owner.json`: `{ sessionId, agentId, hardware, reason, acquiredAt, expectedEndAt, heartbeatAt, token, shared }`) is never written inside the directory: it is written to a temporary file in the root and renamed in, so a write can never recreate a lock that was removed, and the rename fails if the directory is gone. The random `token` is read back after acquiring, and an owner holds the lock only if it reads its own. The heartbeat rewrites each record the same way, and abandons the write if the hold was released meanwhile or the record is no longer its own.
+Each resource lock is a directory, `~/.claude/hardware-lock/locks/<id>`, created with `mkdir`, which fails if the directory exists: that makes creation exclusive across processes (`cmd /c mkdir` on Windows). The owner record (`owner.json`: `{ sessionId, agentId, hardware, reason, acquiredAt, expectedEndAt, heartbeatAt, token, shared, agentName }`) is never written inside the directory: it is written to a temporary file in the root and renamed in, so a write can never recreate a lock that was removed, and the rename fails if the directory is gone. The random `token` is read back after acquiring, and an owner holds the lock only if it reads its own. The heartbeat rewrites each record the same way, and abandons the write if the hold was released meanwhile or the record is no longer its own.
 
 A set is taken in sorted order; when one is held by someone else, the ones just taken are released again and the answer names every holder. A stale lock is renamed to a unique tombstone (`stale-*`; only one contender wins a rename), examined there, and deleted; if what was moved is not stale (a live lock, or one whose owner record is not written yet and whose directory is young) it is put back. A rename that fails while the directory still exists (a virus scanner or indexer on Windows) is retried a few times; if it still fails the session is queued instead of getting an error. At session end the mod does one rename per lock (only if the record is its own) and marks its waiter entries dead; leftover tombstones are swept by the next session that acquires or polls.
 

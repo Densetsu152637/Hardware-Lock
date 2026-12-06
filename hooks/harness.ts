@@ -23,7 +23,7 @@ export type World = {
   /** Every argv the mod ran, in order, as a joined string. */
   ran: string[]
   /** The agents `$.agent.list()` answers. */
-  agents: Array<{ id: string; status: string }>
+  agents: Array<{ id: string; status: string; description?: string; type?: string }>
   /** Every process the mod starts takes this long (mock time): a slow session chain. */
   slowProcess: number
   /** Messages the mod sent to subagents. */
@@ -112,6 +112,8 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
   on('ui.toast', (_$, e) => { w.toasts.push(e.text); return { value: undefined } as never })
   on('ui.status', (_$, e) => { w.statuses.push(e.text); return { value: undefined } as never })
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('ui.panes', () => ({ value: [] }) as never)
   on('prompt.submit', (_$, e) => {
     if (e.origin.kind === 'plugin') w.submitted.push(e.text)
     return { text: e.text }
@@ -147,7 +149,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
     return { value: [...kids].map(([name, kind]) => ({ name, kind, size: 1, mtimeMs: clock.now(), isLink: false })) } as never
   })
 
-  on('agent.list', () => ({ value: w.agents.map(a => ({ id: a.id, description: '', type: 'general-purpose', status: a.status })) }) as never)
+  on('agent.list', () => ({ value: w.agents.map(a => ({ id: a.id, description: a.description ?? '', type: a.type ?? 'general-purpose', status: a.status })) }) as never)
   on('process.run', async (_$, e) => {
     if (w.slowProcess > 0) await clock.sleep(w.slowProcess)
     const argv = [...e.argv]

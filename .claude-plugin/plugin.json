@@ -1,7 +1,8 @@
 {
   "name": "hardware-lock",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Hardware Lock: machine-wide leases for the hardware heavy local jobs compete for: cpu, ram, gpu, vram, attached devices, and each physical disk. Heavy Bash and PowerShell commands (benchmarks, GPU jobs, stress tests, emulators, flashing, disk-heavy copies, builds and full test suites) take the locks they need around the run through a hook and are refused, with the holders named, when another session holds one; jobs that need different hardware run in parallel. The hardware_lock tool takes several resources at once, all or none, and queues the session; its own mod wakes it when all are free, with no messages between sessions. A stale holder (no heartbeat for 2 minutes) is taken over. A short advisory load check (free RAM, CPU load, free VRAM) notes a loaded machine before a run.",
+  "types": "./types/index.d.ts",
   "author": {
     "name": "Densetsu152637",
     "url": "https://github.com/Densetsu152637"

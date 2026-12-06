@@ -12,6 +12,8 @@ import {
   parseWindowsReadings, readingsLine, resolveDisks, resolveResources, sortIds,
 } from './resources'
 import type { Disk, Readings, Rules, Thresholds } from './resources'
+import { PANE, PANE_TITLE, registerPane, showLocks } from './pane'
+import type { LockView, PaneOwner } from '../types'
 
 // Hardware Lock: machine-wide leases for the resources heavy local jobs compete for: cpu, ram, gpu, vram, attached
 // devices, and each physical disk. A lease is a directory created exclusively, so exactly one owner wins; its holder
@@ -101,6 +103,22 @@ const note = async ($: EngineInterface, text: string) => {
 }
 
 const rand = () => Math.floor(Math.random() * 1e9).toString(36)
+
+/** Names a subagent of this session for people reading the locks: its name or task, and its type. Cached once found. */
+const agentNames = new Map<string, string>()
+const agentNameOf = async ($: EngineInterface, agentId: string): Promise<string | undefined> => {
+  if (!agentId) return undefined
+  const known = agentNames.get(agentId)
+  if (known) return known
+  try {
+    const a = (await $.agent.list()).find(x => x.id === agentId)
+    const what = a ? (a.name || a.description || '').trim() : ''
+    if (!a || (!what && !a.type)) return undefined
+    const label = (what ? `${what}${a.type ? ` (${a.type})` : ''}` : a.type).slice(0, 80)
+    agentNames.set(agentId, label)
+    return label
+  } catch { return undefined }
+}
 const holdKey = (who: Who, id: string) => `${ownerKeyOf(who)}|${id}`
 /** Takes and frees locks of this session one at a time, so parallel commands see each other and a release finishes before the next take. */
 const serial = <T>(work: () => Promise<T>): Promise<T> => {
@@ -257,7 +275,7 @@ const tryAcquire = async ($: EngineInterface, l: Layout, who: Who, id: string, i
     if (!l.isWindows) await run($, ['mkdir', '-p', l.locks])
     if (await run($, mkdirArgv(l.lock, l.isWindows))) {
       const token = `${now.toString(36)}-${rand()}${rand()}`
-      const owner: Owner = { sessionId: who.sessionId, agentId: who.agentId, hardware: info.hardware, reason: info.reason, acquiredAt: now, expectedEndAt: now + info.minutes * 60_000, heartbeatAt: now, token, shared: info.shared }
+      const owner: Owner = { sessionId: who.sessionId, agentId: who.agentId, hardware: info.hardware, reason: info.reason, acquiredAt: now, expectedEndAt: now + info.minutes * 60_000, heartbeatAt: now, token, shared: info.shared, agentName: await agentNameOf($, who.agentId) }
       let made: number | undefined
       try { made = (await $.fs.stat(l.lock)).mtimeMs } catch { /* no time to compare: leave the directory alone */ }
       if (!(await placeOwner($, l, owner))) {
@@ -413,6 +431,7 @@ const setStatus = ($: EngineInterface) => {
     const waiting = [...s.waits.values()].flatMap(w => w.resources)
     $.ui.status(mine.length > 0 ? `🔒 Hardware lock held: ${sortIds(mine).join(', ')}` : waiting.length > 0 ? `⏳ Waiting for hardware lock: ${sortIds(waiting).join(', ')}` : undefined)
   } catch { /* no status line on this surface */ }
+  void refreshPane($)
 }
 
 const stopPoll = () => { s.poll?.cancel(); s.poll = null }
@@ -594,7 +613,7 @@ const acquireSetNow = async ($: EngineInterface, who: Who, ids: readonly string[
 const queueOwner = async ($: EngineInterface, l: Layout, who: Who, ids: string[], hardware: string, reason: string, now: number): Promise<void> => {
   const key = ownerKeyOf(who)
   const existing = (await readWaiters($, l, now)).find(w => ownerKeyOf(w) === key)
-  await writeWaiter($, l, { sessionId: who.sessionId, agentId: who.agentId, hardware, reason, resources: ids, registeredAt: existing?.registeredAt ?? now, heartbeatAt: now })
+  await writeWaiter($, l, { sessionId: who.sessionId, agentId: who.agentId, hardware, reason, resources: ids, registeredAt: existing?.registeredAt ?? now, heartbeatAt: now, agentName: await agentNameOf($, who.agentId) })
   s.waits.set(key, { who, resources: ids, hardware, reason })
   startPoll($)
   setStatus($)
@@ -830,6 +849,73 @@ const rowView = (r: ResourceRow, who: Who, now: number) => ({
   waiters: r.waiters.map(w => ({ sessionId: w.sessionId, agentId: w.agentId || undefined, resources: w.resources, reason: w.reason, waitingMinutes: Math.round((now - w.registeredAt) / 60_000) })),
 })
 
+// ---- the locks pane ------------------------------------------------------------------------------------------------
+
+const PANE_REFRESH_MS = 5_000
+const pane = { timer: null as Timer | null, busy: false, again: false }
+
+/** Reads the locks again and redraws the pane; a call while one runs makes it run once more after. Nothing while the pane is closed. */
+async function refreshPane($: EngineInterface): Promise<void> {
+  if (!pane.timer) return
+  if (pane.busy) { pane.again = true; return }
+  pane.busy = true
+  try {
+    do {
+      pane.again = false
+      let v: LockView
+      try { v = await paneView($) } catch (err) { v = { at: await $.clock.now(), rows: [], legacy: '', error: err instanceof Error ? err.message : String(err) } }
+      await showLocks($, v)
+    } while (pane.again)
+  } catch { /* the next tick tries again */ } finally { pane.busy = false }
+}
+
+function startPane($: EngineInterface): void {
+  if (!pane.timer) pane.timer = $.clock.every(PANE_REFRESH_MS, () => { void refreshPane($) })
+  void refreshPane($)
+}
+
+function stopPane(): void { pane.timer?.cancel(); pane.timer = null }
+
+async function openPane($: EngineInterface): Promise<string> {
+  const opened = await $.ui.open({ id: PANE, title: PANE_TITLE })
+  startPane($)
+  return opened.isPlaced ? 'Hardware locks pane opened.' : `Hardware locks pane opened; it is not shown yet (${opened.reason ?? 'no room'}).`
+}
+
+/** What the locks pane shows: every resource, its holder (session and subagent) and its queue. No load readings. */
+async function paneView($: EngineInterface): Promise<LockView> {
+  const l = await layout($)
+  const me = await $.session.id()
+  const now = await $.clock.now()
+  const all = await readWaiters($, l, now)
+  const legacy = await legacyHolder($, l)
+  const ownerOf = async (o: { sessionId: string; agentId: string; agentName?: string }): Promise<PaneOwner> => ({
+    sessionId: o.sessionId, isThisSession: o.sessionId === me, agentId: o.agentId,
+    agentName: o.agentName ?? (o.sessionId === me ? await agentNameOf($, o.agentId) : undefined) ?? '',
+  })
+  const rows: LockView['rows'] = []
+  for (const id of validIds()) {
+    const snap = await snapshot($, resLayout(l, id))
+    const holder = holderOf(snap, now)
+    let mode = ''
+    if (holder && holder.sessionId === me) {
+      const h = s.holds.get(holdKey({ sessionId: holder.sessionId, agentId: holder.agentId }, id))
+      mode = !h ? '' : h.reservedUntil > 0 ? 'reserved, not used yet' : h.refs > 0 ? 'a command is running' : h.pinned ? 'taken with the tool or by a background job' : ''
+    }
+    rows.push({
+      id, label: s.disks.find(d => d.id === id)?.label ?? id, isStale: staleNow(snap, now),
+      holder: holder ? {
+        ...(await ownerOf(holder)), hardware: holder.hardware, reason: holder.reason, shared: holder.shared, mode,
+        heldMinutes: Math.max(Math.round((now - holder.acquiredAt) / 60_000), 0), endsInMinutes: Math.round((holder.expectedEndAt - now) / 60_000),
+      } : null,
+      waiters: await Promise.all(queueOf(all.filter(w => w.resources.includes(id)), now).map(async w => ({
+        ...(await ownerOf(w)), reason: w.reason, resources: w.resources, waitingMinutes: Math.max(Math.round((now - w.registeredAt) / 60_000), 0),
+      }))),
+    })
+  }
+  return { at: now, rows, legacy: legacy ? holderText(legacy, now) : '', error: '' }
+}
+
 const TOOL_DESCRIPTION =
   'Machine-wide leases for the hardware heavy local jobs compete for, shared by every Claude Code session on this computer. Resources: cpu, ram, gpu, vram, device (attached boards, phones, emulator USB) and one lock per physical disk (disk-<id>; aliases "disk:D:", "disk:/mnt/x", "disk" for the disk of the working directory, "disks", "all"). ' +
   'Benchmarks, GPU and training jobs, stress tests, emulators, flashing, disk-heavy copies and archives, and builds and full test suites are locked automatically by a hook around Bash and PowerShell: a foreground command takes what it needs and releases it when it ends, a background command keeps it until you release it, and a command whose resources are held by another owner waits a few seconds, then is refused with the holders named and its owner queued: the hardware is reserved for the owner when it frees, so retry the command later (a subagent should do other ready work meanwhile). ' +
@@ -877,7 +963,8 @@ const commandText = async ($: EngineInterface, args: string, origin: string): Pr
     setStatus($)
     return cleared.length > 0 ? `Cleared ${cleared.join(', ')}. Their holders learn on their next heartbeat that they lost them; a run already started is not stopped.` : 'Nothing was held; nothing to clear.'
   }
-  if (verb !== '' && verb !== 'status') return `"${args.trim()}" is not a Hardware Lock command: use status, release [resources] or break [resources].`
+  if (verb === 'pane') return openPane($)
+  if (verb !== '' && verb !== 'status') return `"${args.trim()}" is not a Hardware Lock command: use status, pane, release [resources] or break [resources].`
   await loadDisks($, l, true)
   const st = await statusOf($, who)
   const lines = ['Hardware Lock']
@@ -937,6 +1024,10 @@ const releaseAgent = async ($: EngineInterface, agentId: string) => {
 export const register: Register = (on, options) => {
   s = freshState()
   layoutCache = null
+  agentNames.clear()
+  stopPane()
+  pane.busy = false
+  registerPane(on)
   const enforce = String(options.enforce ?? 'deny')
   cfg.enforce = enforce === 'warn' || enforce === 'off' ? enforce : 'deny'
   cfg.builds = String(options.lockBuilds ?? 'on') !== 'off'
@@ -958,8 +1049,8 @@ export const register: Register = (on, options) => {
       if (registered && typeof registered.tool === 'string' && registered.tool) s.toolName = registered.tool
       await $.command.register({
         name: COMMAND,
-        description: 'Hardware Lock: status shows every resource lock, its holder and waiters, the disks and the load; release [resources] frees this session\'s locks; break [resources] force-clears locks held by OTHER sessions (user-only escape hatch)',
-        argumentHint: '[status | release [resources] | break [resources]]',
+        description: 'Hardware Lock: status shows every resource lock, its holder and waiters, the disks and the load; pane opens a live pane of who holds and waits for each lock, subagents included; release [resources] frees this session\'s locks; break [resources] force-clears locks held by OTHER sessions (user-only escape hatch)',
+        argumentHint: '[status | pane | release [resources] | break [resources]]',
         immediate: true,
       })
       const l = await layout($)
@@ -989,6 +1080,8 @@ export const register: Register = (on, options) => {
         }
       }
       setStatus($)
+      // A reload while the pane stayed open: keep it up to date.
+      try { if ((await $.ui.panes()).some(p => p.id === PANE)) startPane($) } catch { /* no surface */ }
       if (cfg.invalid.length) toast($, `Hardware Lock ignored ${cfg.invalid.length} invalid resourcePatterns entr${cfg.invalid.length === 1 ? 'y' : 'ies'}.`, 12_000)
       if (l.rejected) toast($, `Hardware Lock ignored the lockRoot option "${l.rejected}": it must be an absolute local path. Using ${l.root}.`, 15_000)
     } catch (err) {
@@ -1007,7 +1100,7 @@ export const register: Register = (on, options) => {
     s.holds.clear()
     s.waits.clear()
     // A clear ends the conversation but not the process: its ticker goes on.
-    if (e.reason !== 'clear') { s.ticker?.cancel(); s.ticker = null }
+    if (e.reason !== 'clear') { s.ticker?.cancel(); s.ticker = null; stopPane() }
     try {
       const l = await layout($)
       await Promise.all(mine.map(async h => {
@@ -1028,6 +1121,11 @@ export const register: Register = (on, options) => {
   on('agent.report', async ($, e, next) => {
     // Detached: the report is not held up by this session's chain of lock work, and the hook's budget is not spent on it.
     void releaseAgent($, e.agentId).catch(() => { /* its locks go stale and are taken over */ })
+    return next(e)
+  })
+
+  on('ui.close', async ($, e, next) => {
+    if (e.id === PANE) stopPane()
     return next(e)
   })
 

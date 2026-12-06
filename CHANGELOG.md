@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- `/hwlock pane` opens a live pane of every lock: its holder (session, and main loop or subagent by name and type), what for, held time, expected end, how this session holds it, and the waiters of each resource. Refreshed every 5 s while open and after this session's own takes and releases.
+- Lock and waiter records carry an optional `agentName` (the subagent's name or task, and type), so any session can name another session's subagents. Older records still parse.
+
 ## 0.2.0
 
 - One lock per resource instead of one lock for the machine: `cpu`, `ram`, `gpu`, `vram`, `device`, and one `disk-<id>` per physical disk (drive letters on one disk share a lock). Locks live in `<root>/locks/<id>`, each with the same exclusive-create, token, heartbeat, takeover and sweep machinery as before. Jobs that need different hardware run in parallel; jobs that need the same hardware take turns.

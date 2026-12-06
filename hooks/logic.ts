@@ -36,6 +36,8 @@ export type Owner = {
   agentId: string
   /** Held by the main loop with shareWithSubagents: its subagents are covered by it. */
   shared: boolean
+  /** What the holding subagent is (its name or task description, and type), for people looking at the locks. */
+  agentName?: string
 }
 
 export type Waiter = {
@@ -52,6 +54,8 @@ export type Waiter = {
   agentId: string
   /** The resources it waits for, all of them at once. */
   resources: string[]
+  /** What the waiting subagent is (its name or task description, and type). */
+  agentName?: string
 }
 
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
@@ -71,6 +75,7 @@ export const parseOwner = (text: string): Owner | null => {
         token: str(o.token) ? o.token : '',
         agentId: str(o.agentId) ? o.agentId : '',
         shared: o.shared === true,
+        agentName: str(o.agentName) && o.agentName ? o.agentName : undefined,
       }
     }
   } catch { /* not JSON */ }
@@ -96,6 +101,7 @@ export const parseWaiter = (text: string): Waiter | null => {
         notifiedAt: num(w.notifiedAt) ? w.notifiedAt : undefined,
         agentId: str(w.agentId) ? w.agentId : '',
         resources: Array.isArray(w.resources) ? w.resources.filter(str) : [],
+        agentName: str(w.agentName) && w.agentName ? w.agentName : undefined,
       }
     }
   } catch { /* not JSON */ }
