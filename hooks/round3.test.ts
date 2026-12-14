@@ -79,6 +79,9 @@ test('budget: a slow chain of lock work is not waited for past the budget; the c
   expect(settled).toBe(true)
   const denied = await pending
   expect(denied.deny).toContain('busy and could not be checked in time')
+  // The owner is in line at once; its entry (written whole, through a rename, which the slow runner delays) follows behind.
+  expect(w.statuses.at(-1)).toContain('Waiting for hardware lock: cpu')
+  await w.clock.advance(7_000)
   expect(waiterFile(w, SID)).toMatchObject({ resources: ['cpu'] })
   // The acquisition that was given up finishes in the background and is given back.
   await w.clock.advance(60_000)
@@ -103,6 +106,8 @@ test('budget: the tool\'s own acquire answers busy rather than overrun, and queu
   expect(got.error).toBe('busy')
   expect(got.queued).toBe(true)
   expect(got.note).toContain('queued')
+  expect(w.statuses.at(-1)).toContain('Waiting for hardware lock: cpu')
+  await w.clock.advance(7_000)
   expect(waiterFile(w, SID)).toMatchObject({ resources: ['cpu'] })
   w.slowProcess = 0
   await w.clock.advance(120_000)
@@ -118,7 +123,7 @@ test('budget: a subagent\'s end is not held up by the release of its locks', asy
   expect(heldDirs(w)).toEqual(['cpu'])
   w.slowProcess = 6_000
   // No clock moves: the report returns at once, and the release goes on behind it.
-  await $.agent.report({ agentId: 'a1', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: '' } as never)
+  await $.turn.complete({ turnId: 't-a1', agentId: 'a1', reason: 'answer', answer: '', durationMs: 1, isAborted: false } as never)
   expect(heldDirs(w)).toEqual(['cpu'])
   await w.clock.advance(30_000)
   expect(heldDirs(w)).toEqual([])

@@ -20,6 +20,7 @@ export type Disk = {
 // ---- classification ---------------------------------------------------------------------------------------------
 
 export type Rule = { pattern: string; resources: string[]; label: string; kind?: 'build'; /** A command of this rule that also matches this (listing, dry run, help) needs nothing. */ unless?: string }
+/** `re` has the g flag: it is matched with matchAll, which works on a copy and leaves this one untouched. */
 type Compiled = { re: RegExp; resources: string[]; label: string; kind?: 'build'; unless?: RegExp }
 
 const R = (pattern: string, resources: string[], label: string, kind?: 'build', unless?: string): Rule => ({ pattern, resources, label, kind, unless })
@@ -107,7 +108,8 @@ export const parseUserRules = (text: string): { rules: Rule[]; invalid: string[]
     const o = item as { pattern?: unknown; resources?: unknown; label?: unknown } | null
     const ok = o && typeof o.pattern === 'string' && Array.isArray(o.resources) && o.resources.every(r => typeof r === 'string' && TOKENS.has(r))
     let valid = Boolean(ok)
-    if (ok) { try { new RegExp(o.pattern as string, 'i') } catch { valid = false } }
+    // A pattern that matches the empty string would match every command (and with `resources: []` exempt them all).
+    if (ok) { try { valid = !new RegExp(o.pattern as string, 'i').test('') } catch { valid = false } }
     if (!valid || !o) { invalid.push(JSON.stringify(item)); continue }
     rules.push({ pattern: o.pattern as string, resources: o.resources as string[], label: typeof o.label === 'string' ? o.label : (o.pattern as string) })
   }
@@ -118,7 +120,7 @@ export type Rules = { compiled: Compiled[] }
 
 /** User rules first, then the built-in table. */
 export const compileRules = (user: readonly Rule[]): Rules => ({
-  compiled: [...user, ...BUILTIN_RULES].map(r => ({ re: new RegExp(r.pattern, 'i'), resources: r.resources, label: r.label, kind: r.kind, unless: r.unless ? new RegExp(r.unless, 'i') : undefined })),
+  compiled: [...user, ...BUILTIN_RULES].map(r => ({ re: new RegExp(r.pattern, 'gi'), resources: r.resources, label: r.label, kind: r.kind, unless: r.unless ? new RegExp(r.unless, 'i') : undefined })),
 })
 
 export type Classified = {
@@ -135,6 +137,12 @@ export type Classified = {
   isExempt: boolean
 }
 
+/** The command a match belongs to: from the match to the next separator, past the separator that anchors it (AT matches from the one before the command). */
+const segmentAt = (text: string, index: number, matched: string): string => {
+  const from = /^[;&|(\n]/.test(matched) ? index + 1 : index
+  return text.slice(from).split(/[;&|\n]/)[0] ?? ''
+}
+
 /** What a command needs, from its text with prose removed (quoted words, heredoc bodies and the like never count). */
 export const classify = (command: string, rules: Rules, options: { builds: boolean }): Classified => {
   const text = stripProse(command)
@@ -148,8 +156,8 @@ export const classify = (command: string, rules: Rules, options: { builds: boole
     if (r.kind === 'build' && !options.builds) continue
     // Each command the rule matches, up to the next separator: a listing or dry-run form of it needs nothing.
     let real = false
-    for (const m of text.matchAll(new RegExp(r.re.source, 'gi'))) {
-      const segment = text.slice(m.index).split(/[;&|]/)[0] ?? ''
+    for (const m of text.matchAll(r.re)) {
+      const segment = segmentAt(text, m.index, m[0])
       if (!NOOP.test(segment) && !(r.unless && r.unless.test(segment))) { real = true; break }
     }
     if (!real) continue
@@ -176,12 +184,15 @@ export const sortIds = (ids: readonly string[]): string[] => [...new Set(ids)].s
 /** A Windows path without its \\?\ or \\.\ prefix; \\?\UNC\server\share becomes a UNC path. */
 const plainPath = (p: string): string => p.replace(/^\\\\[?.]\\UNC\\/i, '\\\\').replace(/^\\\\[?.]\\/, '')
 
+/** `/e/y`, `/e/zb`: switches run together (xcopy /e/y, robocopy /e/zb), not the path `E:\y`. A path has a name longer than two letters or a digit, or ends in a slash. */
+const isSwitchRun = (token: string): boolean => /^\/[A-Za-z](?:\/[A-Za-z]{1,2})+$/.test(token)
+
 /** Absolute paths named in a command (raw text: a path in quotes counts). */
 export const extractPaths = (command: string, isWindows: boolean): string[] => {
   const out = new Set<string>()
   for (const m of command.matchAll(/(?:^|[\s"'=(])((?:\\\\[?.]\\)?[A-Za-z]:[\\/][^\s"'|;&<>]*)/g)) out.add(m[1] as string)
   if (isWindows) {
-    for (const m of command.matchAll(/(?:^|[\s"'=(])(\/[A-Za-z]\/[^\s"'|;&<>]*)/g)) out.add(m[1] as string)
+    for (const m of command.matchAll(/(?:^|[\s"'=(])(\/[A-Za-z]\/[^\s"'|;&<>]*)/g)) if (!isSwitchRun(m[1] as string)) out.add(m[1] as string)
     for (const m of command.matchAll(/(?:^|[\s"'=(])(\\\\[^\s"'|;&<>?.\\][^\s"'|;&<>]*)/g)) out.add(m[1] as string)
     for (const m of command.matchAll(/(?:^|[\s"'=(])(\\\\[?.]\\UNC\\[^\s"'|;&<>]*)/gi)) out.add(m[1] as string)
   } else {
@@ -202,19 +213,22 @@ export const diskOfPath = (path: string, disks: readonly Disk[], isWindows: bool
     if (!letter) return undefined
     return disks.find(d => d.letters.includes(letter))?.id ?? `disk-${letter}`
   }
-  const p = path.replace(/\/+$/, '') || '/'
+  const p = /^\/+$/.test(path) ? '/' : path.replace(/\/+$/, '') // '' is no path, not the root
   let best: { id: string; len: number } | undefined
   for (const d of disks) {
     for (const mount of d.mounts) {
       const mp = mount.replace(/\/+$/, '') || '/'
-      const hit = mp === '/' || p === mp || p.startsWith(`${mp}/`)
+      const hit = mp === '/' ? p.startsWith('/') : p === mp || p.startsWith(`${mp}/`)
       if (hit && (!best || mp.length > best.len)) best = { id: d.id, len: mp.length }
     }
   }
-  return best?.id
+  // An absolute path under no listed mount (an overlay, ZFS or NFS root: lsblk lists block devices only) still needs a lock.
+  return best?.id ?? (p.startsWith('/') && disks.length > 0 ? UNMAPPED_DISK_ID : undefined)
 }
 
 export const NET_DISK_ID = 'disk-net'
+/** The one lock for every path that no listed disk mounts. */
+export const UNMAPPED_DISK_ID = 'disk-unmapped'
 
 /** The disks a command touches: those of the absolute paths in it, else the one of the session's directory; `withCwd` adds that one in any case (builds). */
 export const resolveDisks = (command: string, cwd: string, disks: readonly Disk[], isWindows: boolean, withCwd = false): string[] => {
@@ -234,10 +248,11 @@ export const resolveDisks = (command: string, cwd: string, disks: readonly Disk[
 
 /** Windows: the physical disks with their drive letters, and the letters of mapped network drives (see parseWindowsDisks). */
 export const DETECT_WINDOWS =
-  '$d = @(Get-PhysicalDisk | ForEach-Object { $p = $_; [pscustomobject]@{ number = [int]$p.DeviceId; name = [string]$p.FriendlyName; media = [string]$p.MediaType; bus = [string]$p.BusType; ' +
-  'letters = @(Get-Partition -DiskNumber $p.DeviceId -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | ForEach-Object { [string]$_.DriveLetter }) } }); ' +
-  '$n = @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.DisplayRoot } | ForEach-Object { [string]$_.Name }); ' +
-  'ConvertTo-Json -InputObject ([pscustomobject]@{ disks = $d; network = $n }) -Compress -Depth 5'
+  '$ok = $true; ' +
+  '$d = @(Get-PhysicalDisk | ForEach-Object { $p = $_; $l = @(try { Get-Partition -DiskNumber $p.DeviceId -ErrorAction Stop | Where-Object { $_.DriveLetter } | ForEach-Object { [string]$_.DriveLetter } } catch { $ok = $false }); ' +
+  '[pscustomobject]@{ number = [int]$p.DeviceId; name = [string]$p.FriendlyName; media = [string]$p.MediaType; bus = [string]$p.BusType; letters = $l } }); ' +
+  '$n = @(try { Get-PSDrive -PSProvider FileSystem -ErrorAction Stop | Where-Object { $_.DisplayRoot } | ForEach-Object { [string]$_.Name } } catch { $ok = $false }); ' +
+  'ConvertTo-Json -InputObject ([pscustomobject]@{ disks = $d; network = $n; complete = $ok }) -Compress -Depth 5'
 
 export const mediaName = (v: unknown): string => {
   const s = String(v ?? '').trim()
@@ -250,13 +265,14 @@ export const mediaName = (v: unknown): string => {
 const lettersOf = (v: unknown): string[] =>
   (Array.isArray(v) ? v : typeof v === 'string' && v ? [v] : []).map(x => String(x).replace(/:.*/, '').toUpperCase()).filter(x => /^[A-Z]$/.test(x))
 
-/** Parses DETECT_WINDOWS output; null when it is not what was asked for. Disks with no drive letter are left out. */
+/** Parses DETECT_WINDOWS output; null when it is not what was asked for or a query failed part way (`complete` false: the caller falls back to one lock for every disk). Disks with no drive letter are left out. */
 export const parseWindowsDisks = (stdout: string): Disk[] | null => {
   let data: unknown
   try { data = JSON.parse(stdout.trim()) } catch { return null }
   let network: string[] = []
   const wrapped = data as { disks?: unknown; network?: unknown } | null
   if (wrapped && !Array.isArray(wrapped) && typeof wrapped === 'object' && 'disks' in wrapped) {
+    if ((wrapped as { complete?: unknown }).complete === false) return null
     network = lettersOf(wrapped.network)
     data = wrapped.disks
   }
@@ -283,11 +299,18 @@ export const parseWindowsDisks = (stdout: string): Disk[] | null => {
 /** POSIX: `lsblk -J -o NAME,TYPE,ROTA,MOUNTPOINTS`. */
 export const DETECT_LSBLK = ['lsblk', '-J', '-o', 'NAME,TYPE,ROTA,MOUNTPOINTS']
 
-type Block = { name?: string; type?: string; rota?: boolean | string | number; mountpoints?: (string | null)[]; mountpoint?: string | null; children?: Block[] }
+type Block = { name?: string; type?: string; rota?: boolean | string | number | null; mountpoints?: (string | null)[]; mountpoint?: string | null; children?: Block[] }
 
 const mountsOf = (b: Block): string[] => {
   const own = [...(b.mountpoints ?? []), b.mountpoint ?? null].filter((m): m is string => typeof m === 'string' && m.startsWith('/'))
   return [...own, ...(b.children ?? []).flatMap(mountsOf)]
+}
+
+/** lsblk's ROTA: 1 spins (HDD), 0 does not (SSD); a missing or odd value is not guessed. */
+const mediaOfRota = (rota: Block['rota']): string => {
+  if (rota === true || rota === 1 || rota === '1') return 'HDD'
+  if (rota === false || rota === 0 || rota === '0') return 'SSD'
+  return 'unknown media'
 }
 
 /** Parses lsblk JSON: each whole disk with the mount points of its partitions (and of volumes stacked on them). */
@@ -297,11 +320,10 @@ export const parseLsblk = (stdout: string): Disk[] | null => {
   if (!Array.isArray(data?.blockdevices)) return null
   const disks: Disk[] = []
   for (const b of data.blockdevices) {
-    if (b.type !== 'disk' || !b.name) continue
+    if (b === null || typeof b !== 'object' || b.type !== 'disk' || !b.name) continue
     const mounts = [...new Set(mountsOf(b))]
     if (mounts.length === 0) continue
-    const rotates = b.rota === true || b.rota === 1 || b.rota === '1'
-    const media = rotates ? 'HDD' : 'SSD'
+    const media = mediaOfRota(b.rota)
     disks.push({ id: `disk-${b.name}`, letters: [], mounts, media, label: `${mounts.join(' ')} (${media}, ${b.name})` })
   }
   return disks.length > 0 ? disks : null
@@ -346,16 +368,19 @@ export const resolveResources = (tokens: readonly string[], disks: readonly Disk
   return { ids: sortIds([...ids]), unknown }
 }
 
+/** Whether a whole word (or one of its plurals) of `words` is in `text`: "download" has no "load" in it, "respond" no "esp". Digits and letters bound a word; - and _ do not. */
+const hasWord = (text: string, words: string): boolean => new RegExp(`(?<![a-z0-9])(?:${words})s?(?![a-z0-9])`).test(text)
+
 /** The `hardware` label of 0.1.x as resources: what that old lock stood for, spelled in the new ones. */
 export const legacyResources = (label: string): string[] => {
   const l = label.toLowerCase()
   const out = new Set<string>()
-  if (/gpu|cuda|nvidia|training|train|inference|llm/.test(l)) { out.add('gpu'); out.add('vram') }
-  if (/emulator|avd|simulator/.test(l)) { out.add('cpu'); out.add('ram'); out.add('device') }
-  if (/flash|device|board|usb|phone|adb|esp|serial/.test(l)) out.add('device')
-  if (/bench|cpu|timing|perf|stress|soak|load/.test(l)) out.add('cpu')
-  if (/\bram\b|memory/.test(l)) out.add('ram')
-  if (/disk|drive|ssd|hdd|storage/.test(l)) out.add('disk')
+  if (hasWord(l, 'gpu|cuda|nvidia|train(?:ing)?|inference|llm')) { out.add('gpu'); out.add('vram') }
+  if (hasWord(l, 'emulator|avd|simulator')) { out.add('cpu'); out.add('ram'); out.add('device') }
+  if (hasWord(l, 'flash(?:ing)?|device|board|usb|phone|adb|esp\\d*|serial')) out.add('device')
+  if (hasWord(l, 'bench(?:mark(?:ing)?)?|cpu|timing|perf|stress|soak|load(?:ing)?')) out.add('cpu')
+  if (hasWord(l, 'ram|memory')) out.add('ram')
+  if (hasWord(l, 'disk|drive|ssd|hdd|storage')) out.add('disk')
   return out.size > 0 ? [...out] : [...BASE_RESOURCES]
 }
 
@@ -367,7 +392,7 @@ export type Thresholds = { minFreeRamPercent: number; minFreeVramMiB: number; ma
 /** Windows: one JSON object from a CIM query (see READ_WINDOWS). */
 export const READ_WINDOWS =
   '$o = Get-CimInstance Win32_OperatingSystem; $c = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; ' +
-  '[pscustomobject]@{ ramFreeKb = [int64]$o.FreePhysicalMemory; ramTotalKb = [int64]$o.TotalVisibleMemorySize; cpu = [double]$c } | ConvertTo-Json -Compress'
+  '[pscustomobject]@{ ramFreeKb = [int64]$o.FreePhysicalMemory; ramTotalKb = [int64]$o.TotalVisibleMemorySize; cpu = $(if ($null -ne $c) { [double]$c } else { $null }) } | ConvertTo-Json -Compress'
 
 export const parseWindowsReadings = (stdout: string): Readings => {
   try {

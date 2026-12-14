@@ -102,7 +102,6 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   mock.env(on, home.includes('\\') ? { USERPROFILE: home } : { HOME: home })
   on('session.id', async () => { if (w.stall) await clock.sleep(10 * MIN); return { value: SID } as never })
   on('session.start', async () => ({ cwd: '/repo' }) as never)
-  on('agent.report', () => ({ consumed: 'test' }) as never)
   on('session.send', (_$, e) => { w.sent.push({ to: e.to, text: e.text }); return { isDelivered: true } as never })
   on('session.cwd', () => ({ value: w.cwd }) as never)
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }) as never)

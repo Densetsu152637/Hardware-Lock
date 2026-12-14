@@ -38,6 +38,8 @@ export type Owner = {
   shared: boolean
   /** What the holding subagent is (its name or task description, and type), for people looking at the locks. */
   agentName?: string
+  /** A stand-in for a lock directory whose owner.json cannot be read (see unknownOwner): not a real session. */
+  unreadable?: boolean
 }
 
 export type Waiter = {
@@ -83,8 +85,10 @@ export const parseOwner = (text: string): Owner | null => {
 }
 
 /** The holder of a lock directory whose owner.json is missing or unreadable and which is not stale yet. */
+export const UNREADABLE_SESSION = '(unreadable)'
+
 export const unknownOwner = (mtime: number | undefined, now: number): Owner => ({
-  sessionId: '(unreadable)', hardware: 'unknown hardware', reason: 'owner not readable yet', acquiredAt: mtime ?? now,
+  sessionId: UNREADABLE_SESSION, unreadable: true, hardware: 'unknown hardware', reason: 'owner not readable yet', acquiredAt: mtime ?? now,
   expectedEndAt: (mtime ?? now) + STALE_MS, heartbeatAt: mtime ?? now, token: '', agentId: '', shared: false,
 })
 
@@ -108,27 +112,28 @@ export const parseWaiter = (text: string): Waiter | null => {
   return null
 }
 
+/** Whether a heartbeat is out of step with the clock by more than STALE_MS: too old, or so far ahead that it cannot be a live one. */
+const isOffClock = (heartbeatAt: number, now: number): boolean => Math.abs(now - heartbeatAt) > STALE_MS
+
 /**
- * A lock is stale when its owner's heartbeat is older than STALE_MS. A lock directory with no readable owner is a
+ * A lock is stale when its owner's heartbeat is more than STALE_MS from now (a heartbeat in the future is a wrong clock
+ * or a damaged record, and would otherwise never age out). A lock directory with no readable owner is a
  * holder caught between creating the directory and writing `owner.json`, so it is stale only once the directory itself
  * is older than STALE_MS (`dirMtime`); with no time known it is not stale.
  */
 export const isStale = (owner: Owner | null, dirMtime: number | undefined, now: number): boolean => {
-  if (owner) return now - owner.heartbeatAt > STALE_MS
+  if (owner) return isOffClock(owner.heartbeatAt, now)
   return dirMtime !== undefined && now - dirMtime > STALE_MS
 }
 
-export const isLiveWaiter = (w: Waiter, now: number): boolean => now - w.heartbeatAt <= STALE_MS
+export const isLiveWaiter = (w: Waiter, now: number): boolean => !isOffClock(w.heartbeatAt, now)
 
-/** Live waiters in queue order. */
+/** Code-unit order: the same in every process, whatever its locale. */
+const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+
+/** Live waiters in queue order: earliest first, ties by session id then subagent id. */
 export const queueOf = (waiters: readonly Waiter[], now: number): Waiter[] =>
-  waiters.filter(w => isLiveWaiter(w, now)).sort((a, b) => a.registeredAt - b.registeredAt || a.sessionId.localeCompare(b.sessionId))
-
-/** Whether `sessionId` is first in line: no live waiter ahead of it. */
-export const isHead = (waiters: readonly Waiter[], sessionId: string, now: number): boolean => {
-  const q = queueOf(waiters, now)
-  return q.length === 0 || q[0]?.sessionId === sessionId
-}
+  waiters.filter(w => isLiveWaiter(w, now)).sort((a, b) => a.registeredAt - b.registeredAt || byCodeUnit(a.sessionId, b.sessionId) || byCodeUnit(a.agentId, b.agentId))
 
 // ---- heavy-run patterns -----------------------------------------------------------------------------------------
 
@@ -150,6 +155,8 @@ const QUOTE_RUNS = [
   /(?:^|\s)\/[ck]\s*$/i,
   // eval "...", iex "...", Start-Process "...", -ArgumentList "...", bash <<< "..."
   /(?:^|[\s;&|(])(?:eval|iex|Invoke-Expression|Start-Process|<<<|-ArgumentList)\s*$/i,
+  // a package manager's script name: npm run "build", pnpm exec "vitest"
+  /(?:^|[\s;&|(])(?:npm|pnpm|yarn|bun)(?:\s+(?:run|exec|x))?\s+$/i,
   // an interpreter and its flags: bash -c "...", python -c '...', powershell -Command "...", python "script.py"
   /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|python[\d.]*|py|node|deno|perl|ruby)(?:\.exe)?(?:\s+-\S+)*\s*$/i,
 ]
@@ -207,7 +214,9 @@ export const stripProse = (command: string): string => {
     const c = text[i] as string
     if (c !== '"' && c !== "'") { out += c; continue }
     let j = i + 1
-    while (j < text.length && text[j] !== c) j += text[j] === '\\' && c === '"' ? 2 : 1
+    // In a double-quoted string a backslash escapes the next character, except in a Windows path ("D:\\x\\"): there it separates.
+    const escapes = c === '"' && !/^(?:[A-Za-z]:[\\/]|\\\\)/.test(text.slice(i + 1, i + 4))
+    while (j < text.length && text[j] !== c) j += text[j] === '\\' && escapes ? 2 : 1
     if (j >= text.length) return command
     const inner = text.slice(i + 1, j)
     if (QUOTE_RUNS[0]?.test(out)) out += inner.replace(/\s+/g, '_') // a path with spaces stays one word
@@ -228,12 +237,13 @@ export type Layout = { root: string; /** The folder of the per-resource locks. *
 /**
  * Paths under `<lockRoot>`, else `<home>/.claude/hardware-lock`, in forward slashes (the engine's file calls take them on
  * every platform). A lockRoot must be an absolute local path (`C:\\dir` or `C:/dir` on Windows, `/dir` elsewhere): a
- * relative path, `~`, or a network (UNC) path is refused and the default folder is used, with `rejected` naming it.
+ * relative path, `~`, a network (UNC) path, or on Windows one with a cmd metacharacter is refused and the default folder is used, with `rejected` naming it.
  */
 export const layoutOf = (home: string, lockRoot = ''): Layout => {
   const asked = lockRoot.trim()
   const isWindows = isWindowsPath(home) || isWindowsPath(asked)
-  const isLocal = isWindows ? /^[A-Za-z]:[\\/]/.test(asked) : /^\/(?!\/)/.test(asked)
+  // On Windows the folder is handed to `cmd /c`: a metacharacter in it (& | < > ^ % ! ") would run or rewrite part of the command line.
+  const isLocal = isWindows ? /^[A-Za-z]:[\\/]/.test(asked) && !/[&|<>^%!"]/.test(asked) : /^\/(?!\/)/.test(asked)
   const root = asked && isLocal ? fwd(asked) : `${fwd(home)}/.claude/hardware-lock`
   return { root, locks: `${root}/locks`, lock: `${root}/lock`, owner: `${root}/lock/owner.json`, waiters: `${root}/waiters`, isWindows, ...(asked && !isLocal ? { rejected: asked } : {}) }
 }
@@ -281,7 +291,7 @@ export const minutes = (ms: number): string => {
 export const holderText = (o: Owner, now: number): string => {
   const left = o.expectedEndAt - now
   const end = left > 0 ? `expected to finish in about ${minutes(left)} (${clock(o.expectedEndAt)})` : `past its expected end (${clock(o.expectedEndAt)}) and still alive`
-  return `${o.sessionId.startsWith('(') ? 'a session whose record is not readable yet' : `session ${o.sessionId}${o.agentId ? ` (agent ${o.agentId})` : ''}`} holds it for ${o.hardware || 'hardware'}${o.reason ? ` (${o.reason})` : ''}, ${end}`
+  return `${o.unreadable === true ? 'a session whose record is not readable yet' : `session ${o.sessionId}${o.agentId ? ` (agent ${o.agentId})` : ''}`} holds it for ${o.hardware || 'hardware'}${o.reason ? ` (${o.reason})` : ''}, ${end}`
 }
 
 /** A resource a command could not take: held by an owner, or next in line for a waiter that has not been given it yet. */
