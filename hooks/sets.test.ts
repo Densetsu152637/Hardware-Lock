@@ -294,7 +294,7 @@ test('status: every resource has a row with its holder and waiters, and the tool
   holdAs(w, 'other', 5_000, {}, 'vram')
   addWaiter(w, 'zzz', 1, NOW, ['vram', 'ram'])
   const st = await lock($, { action: 'status' }, TOOL)
-  expect(st.resources.map((r: { resource: string }) => r.resource)).toEqual(['cpu', 'ram', 'gpu', 'vram', 'device', 'disk-0', 'disk-1', 'disk-net'])
+  expect(st.resources.map((r: { resource: string }) => r.resource)).toEqual(['cpu', 'ram', 'gpu', 'vram', 'device', 'disk-0', 'disk-1', 'disk-net', 'disk-unmapped'])
   expect(rowOf(st, 'vram')).toMatchObject({ held: true, heldByYou: false })
   expect(rowOf(st, 'vram')?.waiters[0]).toMatchObject({ sessionId: 'zzz', resources: ['vram', 'ram'] })
   expect(rowOf(st, 'ram')?.waiters).toHaveLength(1)

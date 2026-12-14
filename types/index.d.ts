@@ -2,12 +2,14 @@
 export type PaneOwner = {
   sessionId: string
   isThisSession: boolean
-  /** '' for a session's main loop. */
-  agentId: string
+  /** The subagent; absent (or '') for a session's main loop. */
+  agentId?: string
   /** The subagent's name or task and type, when known. */
-  agentName: string
-  /** Where this session's subagent stands (running, idle, completed...), '' when unknown or another session's. */
-  agentStatus: string
+  agentName?: string
+  /** Where this session's subagent stands (running, idle, completed...); absent when unknown or another session's. */
+  agentStatus?: string
+  /** A stand-in for a lock whose owner record cannot be read yet: no real session behind it. */
+  unreadable?: boolean
 }
 
 export type PaneHolder = PaneOwner & {
@@ -16,8 +18,8 @@ export type PaneHolder = PaneOwner & {
   heldMinutes: number
   /** Negative once past its expected end. */
   endsInMinutes: number
-  /** How this session holds it (a running command, taken with the tool, reserved), or '' for another session's lock. */
-  mode: string
+  /** How this session holds it (a running command, taken with the tool, reserved); absent for another session's lock. */
+  mode?: string
   shared: boolean
   /** This session holds it on purpose (tool, background job or reservation), so the pane may release it. */
   canRelease: boolean
@@ -27,7 +29,8 @@ export type PaneWaiter = PaneOwner & { reason: string; resources: string[]; wait
 
 export type PaneRow = { id: string; label: string; holder: PaneHolder | null; isStale: boolean; waiters: PaneWaiter[] }
 
-export type LockView = { at: number; rows: PaneRow[]; legacy: string; error: string }
+/** `legacy` is what holds the 0.1.x single lock, `error` why the locks could not be read; each absent (or '') when there is none. */
+export type LockView = { at: number; rows: PaneRow[]; legacy?: string; error?: string }
 
 /** How the pane groups the locks. */
 export type PaneMode = 'holder' | 'resource'

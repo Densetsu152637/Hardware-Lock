@@ -1,6 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, On } from 'claude-code'
 
+import { UNREADABLE_SESSION } from './logic'
 import type { LockView, PaneHolder, PaneMode, PaneOwner, PaneRow, PaneWaiter } from '../types'
 
 // The locks pane: every resource lock on the machine, who holds it (session and subagent) and who waits for it.
@@ -13,9 +14,9 @@ export const PANE_TITLE = 'Hardware locks'
 /** Button keys register.ts answers. */
 export const REFRESH_KEY = 'refresh'
 export const RELEASE_PREFIX = 'release|'
-export const releaseKey = (agentId: string, resource: string): string => `${RELEASE_PREFIX}${agentId}|${resource}`
+export const releaseKey = (agentId: string | undefined, resource: string): string => `${RELEASE_PREFIX}${agentId ?? ''}|${resource}`
 
-const EMPTY: LockView = { at: 0, rows: [], legacy: '', error: '' }
+const EMPTY: LockView = { at: 0, rows: [] }
 // Change a tag when its value's fields change: it declines what an earlier version stored.
 const view = atom({ plugin: 'hardware-lock', key: 'view' } as const, EMPTY, { shape: 'view-2' })
 const mode = atom({ plugin: 'hardware-lock', key: 'mode' } as const, 'holder' as PaneMode, { shape: 'mode-1' })
@@ -28,15 +29,19 @@ export async function showLocks($: EngineInterface, next: LockView): Promise<voi
 // ---- words ----------------------------------------------------------------------------------------------------------
 
 const mins = (m: number): string => (m < 1 ? '<1m' : m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`)
-const shortId = (id: string): string => (id.startsWith('(') ? id : id.slice(0, 8))
-const sessionText = (o: PaneOwner): string => (o.isThisSession ? 'This session' : o.sessionId.startsWith('(') ? 'Unknown session' : `Session ${shortId(o.sessionId)}`)
+const shortId = (id: string): string => id.slice(0, 8)
+/** The stand-in for an unreadable lock record: flagged, or (from a producer that does not flag it yet) its known id. */
+const isUnreadable = (o: PaneOwner): boolean => o.unreadable === true || o.sessionId === UNREADABLE_SESSION
+const sessionText = (o: PaneOwner): string => (o.isThisSession ? 'This session' : isUnreadable(o) ? 'Unknown session' : `Session ${shortId(o.sessionId)}`)
 const agentText = (o: PaneOwner): string => (o.agentId ? o.agentName || `agent ${shortId(o.agentId)}` : 'main loop')
-const ownerKey = (o: PaneOwner): string => `${o.sessionId}|${o.agentId}`
+const ownerKey = (o: PaneOwner): string => `${o.sessionId}|${o.agentId ?? ''}`
 
 const clock = (ms: number): string => {
   const d = new Date(ms)
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
 }
+
+const assertNever = (x: never): never => { throw new Error(`unhandled pane mode: ${String(x)}`) }
 
 const isOverdue = (lk: PaneHolder): boolean => lk.endsInMinutes < 0
 const timeText = (lk: PaneHolder): string => (isOverdue(lk) ? `${mins(-lk.endsInMinutes)} over` : `${mins(lk.endsInMinutes)} left`)
@@ -76,7 +81,7 @@ export function registerPane(on: On): void {
       return (
         <Box flexDirection="column">
           {summary}
-          {held.slice(0, 4).map(r => <Text dimColor wrap="truncate-end">{`${r.id} · ${agentText(r.holder as PaneHolder)}`}</Text>)}
+          {held.slice(0, 4).map(r => <Text key={r.id} dimColor wrap="truncate-end">{`${r.id} · ${agentText(r.holder as PaneHolder)}`}</Text>)}
         </Box>
       )
     }
@@ -85,7 +90,7 @@ export function registerPane(on: On): void {
       <Text wrap="truncate-end">
         <Text bold color={o.isThisSession ? 'cyan' : 'yellow'}>{sessionText(o)}</Text>
         <Text dimColor>{' › '}</Text>
-        <Text bold={o.agentId !== ''}>{agentText(o)}</Text>
+        <Text bold={Boolean(o.agentId)}>{agentText(o)}</Text>
         {o.agentStatus ? <Text color={statusColor(o.agentStatus)}>{` ● ${o.agentStatus}`}</Text> : null}
       </Text>
     )
@@ -98,11 +103,11 @@ export function registerPane(on: On): void {
     )
 
     const timeBar = (lk: PaneHolder, label: string) => isNarrow
-      ? <Text color={isOverdue(lk) ? 'red' : undefined} dimColor={!isOverdue(lk)}>{`held ${mins(lk.heldMinutes)} · ${timeText(lk)}`}</Text>
-      : <Progress label={label} value={timeShare(lk)} valueText={`${mins(lk.heldMinutes)} held · ${timeText(lk)}`} color={isOverdue(lk) ? 'red' : 'cyan'} />
+      ? <Text key="time" color={isOverdue(lk) ? 'red' : undefined} dimColor={!isOverdue(lk)}>{`held ${mins(lk.heldMinutes)} · ${timeText(lk)}`}</Text>
+      : <Progress key="time" label={label} value={timeShare(lk)} valueText={`${mins(lk.heldMinutes)} held · ${timeText(lk)}`} color={isOverdue(lk) ? 'red' : 'cyan'} />
 
     const waitersOf = (ws: PaneWaiter[]) => ws.map((w, i) => (
-      <Text wrap="truncate-end">
+      <Text key={ownerKey(w)} wrap="truncate-end">
         <Text color="magenta">{`  ⏳ ${i + 1}. `}</Text>
         <Text>{`${sessionText(w)} › ${agentText(w)}`}</Text>
         <Text dimColor>{` · ${mins(w.waitingMinutes)}${w.reason ? ` · ${w.reason}` : ''}`}</Text>
@@ -114,9 +119,9 @@ export function registerPane(on: On): void {
       : null
 
     const lockDetail = (r: PaneRow, lk: PaneHolder) => [
-      <Text wrap="truncate-end">{what(lk)}</Text>,
+      <Text key="what" wrap="truncate-end">{what(lk)}</Text>,
       timeBar(lk, 'time'),
-      tags(lk) ? <Text dimColor wrap="truncate-end">{tags(lk)}</Text> : null,
+      tags(lk) ? <Text key="tags" dimColor wrap="truncate-end">{tags(lk)}</Text> : null,
       ...waitersOf(r.waiters),
       releaseButton(lk, r.id),
     ]
@@ -131,12 +136,12 @@ export function registerPane(on: On): void {
         groups.set(ownerKey(lk), g)
       }
       const ordered = [...groups.values()].sort((a, b) =>
-        Number(b.owner.isThisSession) - Number(a.owner.isThisSession) || a.owner.sessionId.localeCompare(b.owner.sessionId) || a.owner.agentId.localeCompare(b.owner.agentId))
+        Number(b.owner.isThisSession) - Number(a.owner.isThisSession) || a.owner.sessionId.localeCompare(b.owner.sessionId) || (a.owner.agentId ?? '').localeCompare(b.owner.agentId ?? ''))
       return ordered.map(g => (
-        <Box flexDirection="column" borderStyle="round" borderColor={g.owner.isThisSession ? 'cyan' : 'yellow'} paddingX={1}>
+        <Box key={ownerKey(g.owner)} flexDirection="column" borderStyle="round" borderColor={g.owner.isThisSession ? 'cyan' : 'yellow'} paddingX={1}>
           {ownerLine(g.owner)}
           {g.rows.map(r => (
-            <Box flexDirection="column" marginTop={1}>
+            <Box key={r.id} flexDirection="column" marginTop={1}>
               {resourceLine(r)}
               {lockDetail(r, r.holder as PaneHolder)}
             </Box>
@@ -149,13 +154,22 @@ export function registerPane(on: On): void {
     const byResource = () => held.map(r => {
       const lk = r.holder as PaneHolder
       return (
-        <Box flexDirection="column" borderStyle="round" borderColor={isOverdue(lk) ? 'red' : lk.isThisSession ? 'cyan' : 'yellow'} paddingX={1}>
+        <Box key={r.id} flexDirection="column" borderStyle="round" borderColor={isOverdue(lk) ? 'red' : lk.isThisSession ? 'cyan' : 'yellow'} paddingX={1}>
           {resourceLine(r)}
           {ownerLine(lk)}
           {lockDetail(r, lk)}
         </Box>
       )
     })
+
+    // Every grouping has its drawing: a new PaneMode fails to compile here until it is handled.
+    const groups = (m: PaneMode) => {
+      switch (m) {
+        case 'holder': return byHolder()
+        case 'resource': return byResource()
+        default: return assertNever(m)
+      }
+    }
 
     const toggle = (m: PaneMode) => (grouping === m ? { variant: 'primary' as const } : { plain: true as const })
 
@@ -173,15 +187,15 @@ export function registerPane(on: On): void {
           </Box>
         </Box>
 
-        {v.at === 0 && v.error === '' && <Text dimColor>Reading the locks…</Text>}
-        {v.error !== '' && <Text color="red">{`⚠ Could not read the locks: ${v.error}`}</Text>}
-        {v.legacy !== '' && <Text color="yellow">{`⚠ A 0.1.x session holds the old single lock (it stands for every resource): ${v.legacy}`}</Text>}
-        {v.at > 0 && held.length === 0 && v.error === '' && <Text dimColor>No session holds any hardware. Heavy commands take their locks as they run.</Text>}
+        {v.at === 0 && !v.error && <Text dimColor>Reading the locks…</Text>}
+        {v.error ? <Text color="red">{`⚠ Could not read the locks: ${v.error}`}</Text> : null}
+        {v.legacy ? <Text color="yellow">{`⚠ A 0.1.x session holds the old single lock (it stands for every resource): ${v.legacy}`}</Text> : null}
+        {v.at > 0 && held.length === 0 && !v.error && <Text dimColor>No session holds any hardware. Heavy commands take their locks as they run.</Text>}
 
-        {grouping === 'holder' ? byHolder() : byResource()}
+        {groups(grouping)}
 
         {pending.map(r => (
-          <Box flexDirection="column">
+          <Box key={r.id} flexDirection="column">
             <Text>
               <Text bold>{`○ ${r.id}`}</Text>
               <Text dimColor>{r.isStale ? '  stale holder, will be taken over' : '  free, being handed to the first waiter'}</Text>

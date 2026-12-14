@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { addWaiter, holdAs, lock, rig, runCommand, shell, start } from './harness'
+import { addWaiter, holdAs, lock, lockDir, rig, runCommand, shell, start } from './harness'
 
 const PANE = {
   plugin: 'hardware-lock',
@@ -94,5 +94,21 @@ test('pane: says so when nothing is held', async ($, on) => {
   const all = await texts(ui)
   expect(all).toContain('✓ All free')
   expect(all).toContain('No session holds any hardware')
+  await ui.unmount()
+})
+
+test('pane: a lock whose owner record cannot be read is held by an unknown session, not a session named "(unreadab"', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  await start($)
+  w.dirs.set(w.root, w.clock.now())
+  w.dirs.set(lockDir(w, 'cpu'), w.clock.now() - 10_000)
+  w.files.set(`${lockDir(w, 'cpu')}/owner.json`, '{ not json')
+  await runCommand($, 'hwlock', 'pane')
+  await w.clock.advance(6_000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const all = await texts(ui)
+  expect(all).toContain('Unknown session')
+  expect(all).not.toContain('(unreadab')
   await ui.unmount()
 })

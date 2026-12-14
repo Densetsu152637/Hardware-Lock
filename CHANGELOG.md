@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.2
+
+A guide-driven audit of every module; fixes for defects that left commands running unlocked or held locks too long:
+
+- A subagent's end is taken from its `turn.complete` (the `agent.report` event exists only in newer engines, so the mod did not load on 2.1.309).
+- Hold counting and release run on the one serial chain: a command starting while another's release was queued can no longer run unlocked, and a set that fails part way never lends its tentative holds.
+- A background command's hold is pinned only after the command started; a refused or failed one releases it.
+- Reading a lock or waiter record that fails is told apart from a missing record: a hold is no longer dropped on one failed read, a release is no longer reported done when the record could not be read, an orphaned lock after a failed read-back is moved away, and waiter files are written atomically.
+- Session end and re-registration stop in-flight polls, heartbeats and timers.
+- Command classification: no-lock and exception rules apply after `;`, `&&` and `|`; Windows switches such as `/e/y` are no longer read as drives; legacy keywords match whole words; quoted package-manager scripts are not skipped as prose.
+- A path on no listed mount locks `disk-unmapped`; a failed disk detection still excludes sessions that did detect disks; `disk:D` on POSIX is unknown, not the root disk.
+- A future heartbeat (clock skew) counts as stale; an unreadable owner is flagged, not shown as an id; a failed CPU reading is not 0% busy.
+
 ## 0.3.1
 
 - Locks pane redesign: a summary line (held, yours, waiting, free); By holder and By resource views (hotkeys `h`, `r`) as bordered cards colored by owner; time bars against the expected end, red when overdue; running/idle/completed status of this session's subagents; Release buttons for locks this session took on purpose; Refresh (`u`); a glance form when minimized to a desktop widget; narrow panes swap the bars for text.

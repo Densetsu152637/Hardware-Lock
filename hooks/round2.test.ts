@@ -7,8 +7,9 @@ import type { World } from './harness'
 import { classify, compileRules, diskOfPath, extractPaths, isDetached, parseWindowsDisks, resolveDisks } from './resources'
 import type { Disk } from './resources'
 
-const ended = ($: Engine, agentId: string) =>
-  $.agent.report({ agentId, subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'done' } as never)
+/** The subagent's run ends: its loop's turn completes (how the engine tells every hook of a subagent's end). */
+const ended = ($: Engine, agentId: string, reason: 'answer' | 'aborted' | 'error' = 'answer') =>
+  $.turn.complete({ turnId: `t-${agentId}`, agentId, reason, answer: 'done', durationMs: 1, isAborted: reason === 'aborted' } as never)
 
 // ---- A1: a subagent's locks end with it ---------------------------------------------------------------------------------
 
@@ -35,7 +36,7 @@ test('agents: a subagent that fails or is stopped is cleaned up the same way', a
   const w = await rig($, on)
   await bash($, 'python train.py', 'Bash', { agentId: 'a1', run_in_background: true })
   expect(heldDirs(w)).toEqual(['gpu', 'ram', 'vram'])
-  await $.agent.report({ agentId: 'a1', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'stopped', text: '' } as never)
+  await ended($, 'a1', 'aborted')
   await w.clock.settle()
   expect(heldDirs(w)).toEqual([])
 })
