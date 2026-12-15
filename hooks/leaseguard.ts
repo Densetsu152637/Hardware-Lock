@@ -7,6 +7,7 @@ import { setStatus } from './panelive'
 import { claimLease, unclaimLease } from './leaseclaim'
 import type { LeaseAsk, LeaseClaim, LeaseClaimResult, LeaseRefusal } from './leaseclaim'
 import { heldViewsOf } from './leaseviews'
+import { rewriteJobs } from './adjust'
 import { whoOf } from './toolviews'
 import { BUDGET_MARGIN_MS, IN_HOOK_POLL_MS, IN_HOOK_SAFE_MS, IN_HOOK_WAIT_MS, REASON_MAX, notesFor, refusal, withNotes } from './shelljob'
 import type { CallResult, LockJob, Refusal, ToolCallArgs } from './shelljob'
@@ -22,7 +23,7 @@ const busyClaim = (): LeaseClaimResult => ({ ok: false, kind: 'busy', why: 'busy
 export const refusalOfLease = (res: LeaseRefusal): Refusal => {
   const amounts = res.asked ? { amounts: res.asked } : {}
   if (res.kind === 'busy') return { held: [], error: res.why === 'waiting for a reading' ? 'waiting for a reading' : 'busy', ...amounts }
-  return { held: heldViewsOf(res), ...amounts }
+  return { held: heldViewsOf(res), ...amounts, ...(res.fitsWith !== undefined ? { fitsWith: res.fitsWith } : {}) }
 }
 
 /** Takes a claim's count off again, detached: nobody will use what it took. */
@@ -51,12 +52,23 @@ async function leaseFor(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadlin
   return res
 }
 
+/** The call with its command rewritten by adjustJobs (a Bash or PowerShell call); unchanged when there is no rewrite. */
+function withCommand(e: ToolCallArgs[1], command: string | null): ToolCallArgs[1] {
+  if (command === null) return e
+  if (e.tool === 'Bash') return { ...e, command }
+  if (e.tool === 'PowerShell') return { ...e, command }
+  return e
+}
+
 /** Runs a command with its lease, taken within the hook's budget, or refuses it; releases the lease when it ends (a background job keeps it). */
 export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2], job: LockJob): Promise<CallResult> {
   const who = await whoOf($, job.agentId)
   const budget: Budget = { left: () => next.budget?.remainingMs ?? 0, aborted: () => next.signal?.aborted === true }
+  const shell = String(e.tool) === 'PowerShell' ? 'PowerShell' : 'Bash'
+  // adjustJobs sizes a build only when its command can be rewritten to the count chosen.
+  const adjust = c.cfg.adjustJobs && rewriteJobs(job.command, job.demands, 1, shell) !== null
   const gpu = Number(/\bCUDA_VISIBLE_DEVICES\s*=\s*['"]?(\d+)/.exec(job.command)?.[1] ?? 0)
-  const ask = { who, ids: job.ids, want: { kind: 'rules' as const, demands: job.demands, adjustJobs: c.cfg.adjustJobs, gpu }, hardware: job.labels, reason: job.command.slice(0, REASON_MAX), minutes: DEFAULT_EXPECTED_MIN, shared: false }
+  const ask = { who, ids: job.ids, want: { kind: 'rules' as const, demands: job.demands, adjustJobs: adjust, gpu }, hardware: job.labels, reason: job.command.slice(0, REASON_MAX), minutes: DEFAULT_EXPECTED_MIN, shared: false }
   const got = await leaseFor(c, $, ask, job, budget).catch((err: unknown) => ({ thrown: messageOf(err) }))
   if ('thrown' in got) return { deny: `${TAG} The hardware lock could not be checked (${got.thrown}); this command needs ${job.ids.join(', ')}.` }
   if (!got.ok) return { deny: await refusal(c, $, who, job, refusalOfLease(got)) }
@@ -64,9 +76,11 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   const ledgerNote = got.ledgerOnly.length > 0 ? [`${TAG} No reading of ${got.ledgerOnly.join(', ')} is available on this machine: admitted on the ledger alone (ledger only, no probe).`] : []
   const kept = claim.hold.who.agentId === who.agentId ? Object.keys(claim.hold.lease.amounts).sort() : []
   const notes = await notesFor(c, $, job, kept, ledgerNote)
+  const k = claim.hold.lease.jobs
+  const rewritten = adjust && k !== undefined && claim.hold.refs === 1 ? rewriteJobs(job.command, job.demands, k, shell) : null
   let ran = false
   try {
-    const result = await next(e)
+    const result = await next(withCommand(e, rewritten))
     ran = result.deny === undefined && result.isError !== true
     return withNotes(result, ran ? notes : [])
   } finally {

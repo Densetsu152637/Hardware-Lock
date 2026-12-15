@@ -16,7 +16,11 @@ export type Want =
   | { kind: 'tool'; amounts: Readonly<Record<string, Amount>>; exclusive: boolean; shares: Readonly<Shares> }
 
 /** A request ready for the ledger: fixed, or elastic in the parallelism `j` from `lo` to `hi` (the largest that fits wins). */
-export type Plan = { ids: string[]; cls: string; fixed?: Request; elastic?: { lo: number; hi: number; at: (j: number) => Request } }
+export type Plan = {
+  ids: string[]; cls: string; fixed?: Request; elastic?: { lo: number; hi: number; at: (j: number) => Request }
+  /** A build's request at any count (1 to cores), to tell a refused one which -j fits now. */
+  jobsAt?: { hi: number; at: (j: number) => Request }
+}
 
 /** The ids a demand kind stands for among the command's ids: its disks, its GPU (GPU 0 unless named), or the kind itself. */
 export const idsOfKind = (kind: Kind, ids: readonly string[]): string[] => {
@@ -53,9 +57,9 @@ const scaled = (r: Request, cls: string, caps: Readonly<Record<string, Capacity>
 const choosable = (d: RuleDemand): boolean => d.jobs !== undefined && d.jobs.adjustable && d.jobs.ask.kind === 'default'
 
 /** The amounts per id of the rules run at `j` (a rule adjustJobs may size at `j`, every other at its own count): the largest per id. */
-const rulesAt = (demands: readonly RuleDemand[], ids: readonly string[], cores: number, j: number | undefined): Record<string, Amount> =>
+const rulesAt = (demands: readonly RuleDemand[], ids: readonly string[], cores: number, j: number | undefined, force = false): Record<string, Amount> =>
   demands.reduce<Record<string, Amount>>((acc, d) => {
-    const at = j !== undefined && choosable(d) ? j : d.jobs ? defaultJobs(d.jobs, cores) : 1
+    const at = j !== undefined && (force || choosable(d)) ? j : d.jobs ? defaultJobs(d.jobs, cores) : 1
     const kinds = amountsAt(d, at, cores)
     const out = { ...acc }
     for (const [kind, a] of Object.entries(kinds)) {
@@ -92,7 +96,8 @@ export const planOf = (want: Want, asked: readonly string[], caps: Readonly<Reco
     const lo = Math.min(Math.max(2, Math.floor(cores / 4)), cores)
     return { ids: all, cls, elastic: { lo, hi: cores, at: j => learnt(rulesAt(want.demands, ids, cores, j)) } }
   }
-  return { ids: all, cls, fixed: learnt(fixedAmounts) }
+  const jobsAt = want.demands.some(d => d.jobs) && !cpu.mutex ? { jobsAt: { hi: cores, at: (j: number) => learnt(rulesAt(want.demands, ids, cores, j, true)) } } : {}
+  return { ids: all, cls, fixed: learnt(fixedAmounts), ...jobsAt }
 }
 
 /** Whether a request fits inside what a lease holds: every resource it asks is held, at least as much (whole where it asks whole). */

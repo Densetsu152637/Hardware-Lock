@@ -83,9 +83,9 @@ const decideWith = (plan: Plan, f: { used: Usage; claimed: Readonly<Usage>; caps
 
 /** The largest count of an elastic plan that fits beside `active` on the ledger alone, for a refusal's advice. */
 const fitsWithOf = (plan: Plan, used: Usage, caps: Record<string, Capacity>): number | undefined => {
-  if (!plan.elastic) return undefined
-  const { at } = plan.elastic
-  return largestFit(1, plan.elastic.hi, n => fits({ req: at(n), used, claimed: {}, caps, live: {} }).ok) ?? undefined
+  const range = plan.elastic ?? plan.jobsAt
+  if (!range) return undefined
+  return largestFit(1, range.hi, n => fits({ req: range.at(n), used, claimed: {}, caps, live: {} }).ok) ?? undefined
 }
 
 /** The holders a bridge names for 0.3 sessions: this lease's owner. */
