@@ -16,6 +16,8 @@ import type { Ctx } from './state'
 
 /** The origins `/hwlock break` accepts: the person's own prompt at the terminal, over Remote Control, or through an SDK host such as the desktop app. */
 const TYPED_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
+/** The width of the resource id column in the status report. */
+const ID_COLUMN = 9
 
 /** What a /hwlock verb is handed: this session's main loop, the words after the verb, the whole text, its origin and the lock folder. */
 export type VerbInput = { who: Who; rest: string[]; args: string; origin: string; l: Layout }
@@ -50,21 +52,25 @@ async function paneVerb(c: Ctx, $: EngineInterface): Promise<string> {
 
 async function statusVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<string> {
   const { l, who } = v
-  await detectDisks(c, $, l, true)
+  await detectDisks(c, $, l, 'fresh')
   const st = await statusOf(c, $, who)
-  const lines = ['Hardware Lock']
-  for (const r of st.rows) {
+  const resourceLines = st.rows.flatMap(r => {
     const mineHere = r.holder ? c.s.holds.has(holdKey({ sessionId: r.holder.sessionId, agentId: r.holder.agentId }, r.id)) && r.holder.sessionId === who.sessionId : false
     const holder = r.holder ? `${mineHere ? 'held by THIS session' : 'held'}: ${holderText(r.holder, st.now)}` : r.isStale ? 'free (a stale holder is present and will be taken over)' : 'free'
-    lines.push(`${r.id.padEnd(9)} ${holder}`)
-    for (const [i, w] of r.waiters.entries()) lines.push(`  waiter ${i + 1}: session ${w.sessionId}${w.agentId ? ` (agent ${w.agentId})` : ''} for ${w.resources.join(', ')}${w.reason ? ` (${w.reason})` : ''}${w.notifiedAt ? ', woken' : ''}`)
-  }
-  if (st.legacy) lines.push(`0.1.x lock held by ${holderText(st.legacy, st.now)}: it stands for every resource`)
-  lines.push(`disks     ${c.s.disks.map(d => `${d.id} = ${d.label}`).join('; ')}${c.s.disksFailed ? ' (detection failed)' : ''}`)
-  lines.push(`load      ${readingsLine(st.readings)} (advisory; notes appear below ${c.cfg.th.minFreeRamPercent}% free RAM, ${c.cfg.th.minFreeVramMiB} MiB free VRAM, above ${c.cfg.th.maxCpuPercent}% CPU)`)
-  lines.push(`options   enforce=${c.cfg.enforce} lockBuilds=${c.cfg.builds ? 'on' : 'off'} rules=${c.cfg.rules.compiled.length}${c.cfg.invalid.length ? ` (${c.cfg.invalid.length} invalid ignored)` : ''}`)
-  lines.push(`root      ${l.root}`)
-  return lines.join('\n')
+    return [
+      `${r.id.padEnd(ID_COLUMN)} ${holder}`,
+      ...r.waiters.map((w, i) => `  waiter ${i + 1}: session ${w.sessionId}${w.agentId ? ` (agent ${w.agentId})` : ''} for ${w.resources.join(', ')}${w.reason ? ` (${w.reason})` : ''}${w.notifiedAt ? ', woken' : ''}`),
+    ]
+  })
+  return [
+    'Hardware Lock',
+    ...resourceLines,
+    ...(st.legacy ? [`0.1.x lock held by ${holderText(st.legacy, st.now)}: it stands for every resource`] : []),
+    `disks     ${c.s.disks.map(d => `${d.id} = ${d.label}`).join('; ')}${c.s.disksFailed ? ' (detection failed)' : ''}`,
+    `load      ${readingsLine(st.readings)} (advisory; notes appear below ${c.cfg.th.minFreeRamPercent}% free RAM, ${c.cfg.th.minFreeVramMiB} MiB free VRAM, above ${c.cfg.th.maxCpuPercent}% CPU)`,
+    `options   enforce=${c.cfg.enforce} lockBuilds=${c.cfg.builds ? 'on' : 'off'} rules=${c.cfg.rules.compiled.length}${c.cfg.invalid.length ? ` (${c.cfg.invalid.length} invalid ignored)` : ''}`,
+    `root      ${l.root}`,
+  ].join('\n')
 }
 
 /** The answer to a word that is no /hwlock verb. */

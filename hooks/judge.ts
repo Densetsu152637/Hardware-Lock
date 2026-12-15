@@ -33,9 +33,12 @@ export const holderOf = (c: Ctx, snap: Snapshot, now: number): Owner | null => {
   return snap.owner ?? unknownOwner(snap.mtime, now)
 }
 
+/** Whether `a` and `b` are the same owner: the same session and the same subagent ('' for the main loop). */
+export const sameOwner = (a: Who, b: Who): boolean => a.sessionId === b.sessionId && a.agentId === b.agentId
+
 /** Whether `owner` is the hold this process keeps for `who` on `id`: same owner, and the token of that hold. */
 export const isMine = (c: Ctx, owner: Owner | null | undefined, who: Who, id: string): boolean => {
-  if (!owner || owner.sessionId !== who.sessionId || owner.agentId !== who.agentId) return false
+  if (!owner || !sameOwner(owner, who)) return false
   const hold = c.s.holds.get(holdKey(who, id))
   return hold !== undefined && owner.token === hold.token
 }

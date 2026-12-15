@@ -4,17 +4,17 @@ import { POLL_MS, ownerKeyOf, parseWaiter, waiterPath } from './logic'
 import type { Who } from './logic'
 import { compileRules, parseUserRules } from './resources'
 import { PANE, REFRESH_KEY, RELEASE_PREFIX } from './pane'
-import { exists, messageOf, numberOption, toast } from './io'
+import { TOAST_BRIEF_MS, TOAST_ERROR_MS, TOAST_WARN_MS, exists, listDir, messageOf, numberOption, toast } from './io'
 import { layout, readOwner, releaseLock, resLayout, snapshot } from './lockfs'
-import { holderOf, tick } from './judge'
+import { holderOf, sameOwner, tick } from './judge'
 import { readWaitersSettled, writeWaiter } from './waiterfs'
 import { detectDisks } from './probes'
 import { refreshPane, setStatus, startPane, stopPane } from './panelive'
 import { ensureHeartbeat, releaseHold } from './holds'
 import { releaseAgent, startPoll, stopPoll } from './waiting'
 import { TOOL_DESCRIPTION, TOOL_SCHEMA } from './tool'
-import { COMMAND, freshState, holdKey } from './state'
-import type { Ctx } from './state'
+import { COMMAND, DEFAULT_THRESHOLDS, freshState, holdKey } from './state'
+import type { Ctx, Look } from './state'
 
 // The session's life: register (a reset and the options), session start and end, turns, and the pane's buttons.
 
@@ -44,15 +44,37 @@ export const applyOptions = (c: Ctx, options: PluginOptions) => {
   c.cfg.invalid = user.invalid
   c.cfg.lockRoot = String(options.lockRoot ?? '').trim()
   c.cfg.th = {
-    minFreeRamPercent: numberOption(options.minFreeRamPercent, 10),
-    minFreeVramMiB: numberOption(options.minFreeVramMiB, 1024),
-    maxCpuPercent: numberOption(options.maxCpuPercent, 90),
+    minFreeRamPercent: numberOption(options.minFreeRamPercent, DEFAULT_THRESHOLDS.minFreeRamPercent),
+    minFreeVramMiB: numberOption(options.minFreeVramMiB, DEFAULT_THRESHOLDS.minFreeVramMiB),
+    maxCpuPercent: numberOption(options.maxCpuPercent, DEFAULT_THRESHOLDS.maxCpuPercent),
   }
 }
 
 /** Runs one start-up step; a failure is shown and the other steps still run. */
 async function step($: EngineInterface, what: string, work: () => Promise<void>) {
-  try { await work() } catch (err) { toast($, `Hardware Lock could not ${what} (${messageOf(err)}).`, 15_000) }
+  try { await work() } catch (err) { toast($, `Hardware Lock could not ${what} (${messageOf(err)}).`, TOAST_ERROR_MS) }
+}
+
+/** After a reload or resume: takes back the live locks whose records name this session's main loop. */
+async function restoreHolds(c: Ctx, $: EngineInterface, look: Look, who: Who) {
+  const names = (await listDir($, look.l.locks))?.filter(x => x.kind === 'dir').map(x => x.name) ?? []
+  for (const id of names) {
+    const snap = await snapshot($, resLayout(look.l, id))
+    if (snap.owner && sameOwner(snap.owner, who) && holderOf(c, snap, look.now)) {
+      c.s.holds.set(holdKey(who, id), { id, who, token: snap.owner.token, refs: 0, pinned: true, shared: snap.owner.shared, reservedUntil: 0 })
+    }
+  }
+  if (c.s.holds.size > 0) ensureHeartbeat(c, $)
+}
+
+/** After a reload or resume: puts this session's main loop back in line where its waiter file says it waited, not yet woken. */
+async function restoreWaits(c: Ctx, $: EngineInterface, look: Look, who: Who) {
+  const list = await readWaitersSettled($, look.l, look.now)
+  const mine = (list.kind === 'read' ? list.waiters : []).filter(w => sameOwner(w, who) && !w.notifiedAt && w.resources.length > 0)
+  for (const w of mine) {
+    c.s.waits.set(ownerKeyOf(w), { who, resources: w.resources, hardware: w.hardware, reason: w.reason, registeredAt: w.registeredAt, agentName: w.agentName })
+    startPoll(c, $)
+  }
 }
 
 /**
@@ -87,31 +109,17 @@ export async function onSessionStart(c: Ctx, $: EngineInterface, e: Args<'sessio
     const me = await $.session.id()
     const now = await $.clock.now()
     // The first disk detection runs in the background: until it is done a drive letter locks as its own disk.
-    void detectDisks(c, $, l, false)
+    void detectDisks(c, $, l, 'cached')
     // A reload or resume of the same session: pick up what its main loop held or waited for.
     const who: Who = { sessionId: me, agentId: '' }
-    let names: string[] = []
-    try { names = (await $.fs.list(l.locks)).filter(x => x.kind === 'dir').map(x => x.name) } catch { /* no locks yet */ }
-    for (const id of names) {
-      const snap = await snapshot($, resLayout(l, id))
-      if (snap.owner && snap.owner.sessionId === me && snap.owner.agentId === '' && holderOf(c, snap, now)) {
-        c.s.holds.set(holdKey(who, id), { id, who, token: snap.owner.token, refs: 0, pinned: true, shared: snap.owner.shared, reservedUntil: 0 })
-      }
-    }
-    if (c.s.holds.size > 0) ensureHeartbeat(c, $)
-    const list = await readWaitersSettled($, l, now)
-    for (const w of list.kind === 'read' ? list.waiters : []) {
-      if (w.sessionId === me && w.agentId === '' && !w.notifiedAt && w.resources.length > 0) {
-        c.s.waits.set(ownerKeyOf(w), { who, resources: w.resources, hardware: w.hardware, reason: w.reason, registeredAt: w.registeredAt, agentName: w.agentName })
-        startPoll(c, $)
-      }
-    }
-    if (l.rejected) toast($, `Hardware Lock ignored the lockRoot option "${l.rejected}": it must be an absolute local path. Using ${l.root}.`, 15_000)
+    await restoreHolds(c, $, { l, now }, who)
+    await restoreWaits(c, $, { l, now }, who)
+    if (l.rejected) toast($, `Hardware Lock ignored the lockRoot option "${l.rejected}": it must be an absolute local path. Using ${l.root}.`, TOAST_ERROR_MS)
   })
   setStatus(c, $)
   // A reload while the pane stayed open: keep it up to date.
   try { if ((await $.ui.panes()).some(p => p.id === PANE)) startPane(c, $) } catch { /* no surface */ }
-  if (c.cfg.invalid.length) toast($, `Hardware Lock ignored ${c.cfg.invalid.length} invalid resourcePatterns entr${c.cfg.invalid.length === 1 ? 'y' : 'ies'}.`, 12_000)
+  if (c.cfg.invalid.length) toast($, `Hardware Lock ignored ${c.cfg.invalid.length} invalid resourcePatterns entr${c.cfg.invalid.length === 1 ? 'y' : 'ies'}.`, TOAST_WARN_MS)
   return r
 }
 
@@ -137,7 +145,7 @@ export async function onSessionEnd(c: Ctx, $: EngineInterface, e: Args<'session.
     await Promise.all(mine.map(async h => {
       const rl = resLayout(l, h.id)
       const owner = await readOwner($, rl.owner)
-      if (owner && owner.token === h.token) await releaseLock($, rl, false, false)
+      if (owner && owner.token === h.token) await releaseLock($, rl, 'quick')
     }))
     await Promise.all(waits.map(async w => {
       const path = waiterPath(l, ownerKeyOf(w.who))
@@ -161,9 +169,9 @@ export async function onPress(c: Ctx, $: EngineInterface, e: Args<'ui.press'>[1]
   if (h && h.pinned) {
     const outcome = await releaseHold(c, $, h, { kind: 'on-purpose' })
     const text = outcome === 'released' ? `Released ${id} (Hardware Lock).` : outcome === 'deferred' ? `${id} is in use by a running command: it is released when that command ends (Hardware Lock).` : `Could not release ${id} (Hardware Lock).`
-    toast($, text, 5000)
+    toast($, text, TOAST_BRIEF_MS)
   } else {
-    toast($, `${id} is not held by this session on purpose any more (Hardware Lock).`, 5000)
+    toast($, `${id} is not held by this session on purpose any more (Hardware Lock).`, TOAST_BRIEF_MS)
   }
   setStatus(c, $)
   return { element: e.element }

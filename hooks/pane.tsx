@@ -59,13 +59,21 @@ const tags = (lk: PaneHolder): string => [lk.mode, lk.shared ? 'shared with suba
 
 // ---- drawing --------------------------------------------------------------------------------------------------------
 
+/** Below this many columns the pane shows time as text instead of bars. */
+const NARROW_COLUMNS = 48
+/** A minimized desktop widget lists this many held locks under its summary. */
+const WIDGET_ROWS = 4
+
 /** The element table the pane draws with, and whether the pane is too narrow for time bars. */
 type Draw = { k: ReturnType<EngineInterface['ui']['resolve']>; isNarrow: boolean }
 
-const summaryLine = ({ k }: Draw, held: PaneRow[], free: PaneRow[], rows: PaneRow[]) => {
+/** A held resource with its holder. */
+type HeldRow = { row: PaneRow; holder: PaneHolder }
+
+const summaryLine = ({ k }: Draw, held: HeldRow[], free: PaneRow[], rows: PaneRow[]) => {
   const { Text } = k
   const waiterCount = new Set(rows.flatMap(r => r.waiters.map(ownerKey))).size
-  const mineCount = held.filter(r => r.holder?.isThisSession).length
+  const mineCount = held.filter(hr => hr.holder.isThisSession).length
   return (
     <Text wrap="truncate-end">
       <Text bold color={held.length ? 'yellow' : 'green'}>{held.length ? `🔒 ${held.length} held` : '✓ All free'}</Text>
@@ -135,24 +143,23 @@ const lockDetail = (d: Draw, r: PaneRow, lk: PaneHolder) => {
 }
 
 /** One card per owner: what it holds, for what, and for how long. */
-const byHolder = (d: Draw, held: PaneRow[]) => {
+const byHolder = (d: Draw, held: HeldRow[]) => {
   const { Box } = d.k
-  const groups = new Map<string, { owner: PaneHolder; rows: PaneRow[] }>()
-  for (const r of held) {
-    const lk = r.holder as PaneHolder
-    const g = groups.get(ownerKey(lk)) ?? { owner: lk, rows: [] }
-    g.rows.push(r)
-    groups.set(ownerKey(lk), g)
-  }
+  // Grouped by owner, each group in the order its rows came; the first row's holder stands for the owner.
+  const groups = held.reduce((acc, hr) => {
+    const key = ownerKey(hr.holder)
+    const g = acc.get(key)
+    return new Map(acc).set(key, g ? { ...g, rows: [...g.rows, hr] } : { owner: hr.holder, rows: [hr] })
+  }, new Map<string, { owner: PaneHolder; rows: HeldRow[] }>())
   const ordered = [...groups.values()].sort((a, b) =>
     Number(b.owner.isThisSession) - Number(a.owner.isThisSession) || a.owner.sessionId.localeCompare(b.owner.sessionId) || (a.owner.agentId ?? '').localeCompare(b.owner.agentId ?? ''))
   return ordered.map(g => (
     <Box key={ownerKey(g.owner)} flexDirection="column" borderStyle="round" borderColor={g.owner.isThisSession ? 'cyan' : 'yellow'} paddingX={1}>
       {ownerLine(d, g.owner)}
-      {g.rows.map(r => (
-        <Box key={r.id} flexDirection="column" marginTop={1}>
-          {resourceLine(d, r)}
-          {lockDetail(d, r, r.holder as PaneHolder)}
+      {g.rows.map(hr => (
+        <Box key={hr.row.id} flexDirection="column" marginTop={1}>
+          {resourceLine(d, hr.row)}
+          {lockDetail(d, hr.row, hr.holder)}
         </Box>
       ))}
     </Box>
@@ -160,10 +167,9 @@ const byHolder = (d: Draw, held: PaneRow[]) => {
 }
 
 /** One card per resource: its holder and its queue. */
-const byResource = (d: Draw, held: PaneRow[]) => {
+const byResource = (d: Draw, held: HeldRow[]) => {
   const { Box } = d.k
-  return held.map(r => {
-    const lk = r.holder as PaneHolder
+  return held.map(({ row: r, holder: lk }) => {
     return (
       <Box key={r.id} flexDirection="column" borderStyle="round" borderColor={isOverdue(lk) ? 'red' : lk.isThisSession ? 'cyan' : 'yellow'} paddingX={1}>
         {resourceLine(d, r)}
@@ -175,7 +181,7 @@ const byResource = (d: Draw, held: PaneRow[]) => {
 }
 
 /** Every grouping has its drawing: a new PaneMode fails to compile here until it is handled. */
-const groupsOf = (d: Draw, m: PaneMode, held: PaneRow[]) => {
+const groupsOf = (d: Draw, m: PaneMode, held: HeldRow[]) => {
   switch (m) {
     case 'holder': return byHolder(d, held)
     case 'resource': return byResource(d, held)
@@ -208,8 +214,8 @@ export function registerPane(on: On): void {
     const { Box, Text, Button } = k
     const v = await read($, view)
     const grouping = await read($, mode)
-    const d: Draw = { k, isNarrow: e.props.bodyColumns < 48 }
-    const held = v.rows.filter(r => r.holder)
+    const d: Draw = { k, isNarrow: e.props.bodyColumns < NARROW_COLUMNS }
+    const held = v.rows.flatMap((row): HeldRow[] => (row.holder ? [{ row, holder: row.holder }] : []))
     const free = v.rows.filter(r => !r.holder)
     const summary = summaryLine(d, held, free, v.rows)
 
@@ -218,7 +224,7 @@ export function registerPane(on: On): void {
       return (
         <Box flexDirection="column">
           {summary}
-          {held.slice(0, 4).map(r => <Text key={r.id} dimColor wrap="truncate-end">{`${r.id} · ${agentText(r.holder as PaneHolder)}`}</Text>)}
+          {held.slice(0, WIDGET_ROWS).map(hr => <Text key={hr.row.id} dimColor wrap="truncate-end">{`${hr.row.id} · ${agentText(hr.holder)}`}</Text>)}
         </Box>
       )
     }

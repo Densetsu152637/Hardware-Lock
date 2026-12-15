@@ -4,13 +4,14 @@ import { holderText, queueOf } from './logic'
 import { sortIds } from './resources'
 import { PANE, PANE_TITLE, showLocks } from './pane'
 import type { LockView, PaneOwner } from '../types'
+import type { Owner } from './logic'
 import { agentNameOf } from './agents'
 import { messageOf } from './io'
 import { layout, resLayout, snapshot } from './lockfs'
 import { holderOf, legacyHolder, staleNow, tick } from './judge'
 import { readWaiters } from './waiterfs'
 import { labelOf, validIds } from './probes'
-import { holdKey } from './state'
+import { holdKey, minutesOf } from './state'
 import type { Ctx } from './state'
 
 // The status line and the live locks pane: what this session holds or waits for, and every lock on the machine.
@@ -35,9 +36,7 @@ export async function refreshPane(c: Ctx, $: EngineInterface): Promise<void> {
   try {
     do {
       c.pane.again = false
-      let v: LockView
-      try { v = await paneView(c, $) } catch (err) { v = { at: await $.clock.now(), rows: [], legacy: '', error: messageOf(err) } }
-      await showLocks($, v)
+      await showLocks($, await readView(c, $))
     } while (c.pane.again)
   } catch { /* the next tick tries again */ } finally { c.pane.busy = false }
 }
@@ -58,6 +57,20 @@ export async function openPane(c: Ctx, $: EngineInterface): Promise<string> {
   return opened.isPlaced ? 'Hardware locks pane opened.' : `Hardware locks pane opened; it is not shown yet (${opened.reason ?? 'no room'}).`
 }
 
+/** How this session holds a lock of its own, for the pane, and whether the pane may release it (taken on purpose, unused). */
+const holdMode = (c: Ctx, holder: Owner, id: string): { mode: string; canRelease: boolean } => {
+  const h = c.s.holds.get(holdKey({ sessionId: holder.sessionId, agentId: holder.agentId }, id))
+  return {
+    mode: !h ? '' : h.reservedUntil > 0 ? 'reserved, not used yet' : h.refs > 0 ? 'a command is running' : h.pinned ? 'taken with the tool or by a background job' : '',
+    canRelease: Boolean(h && h.pinned && h.refs === 0 && h.token === holder.token),
+  }
+}
+
+/** Where this session's subagents stand, by id; none when the engine cannot list them. */
+async function agentStatuses($: EngineInterface): Promise<Map<string, string>> {
+  try { return new Map((await $.agent.list()).map(a => [a.id, a.status])) } catch { return new Map() }
+}
+
 /** What the locks pane shows: every resource, its holder (session and subagent) and its queue. No load readings. */
 async function paneView(c: Ctx, $: EngineInterface): Promise<LockView> {
   const l = await layout(c, $)
@@ -67,8 +80,7 @@ async function paneView(c: Ctx, $: EngineInterface): Promise<LockView> {
   const all = await readWaiters($, l, now)
   const legacy = await legacyHolder(c, $, l)
   // Where this session's subagents stand; another session's are not ours to ask about.
-  const statuses = new Map<string, string>()
-  try { for (const a of await $.agent.list()) statuses.set(a.id, a.status) } catch { /* no agent list */ }
+  const statuses = await agentStatuses($)
   const ownerOf = async (o: { sessionId: string; agentId: string; agentName?: string; unreadable?: boolean }): Promise<PaneOwner> => ({
     sessionId: o.sessionId, isThisSession: o.sessionId === me, agentId: o.agentId,
     agentName: o.agentName ?? (o.sessionId === me ? await agentNameOf(c, $, o.agentId) : undefined) ?? '',
@@ -79,23 +91,22 @@ async function paneView(c: Ctx, $: EngineInterface): Promise<LockView> {
   for (const id of validIds(c)) {
     const snap = await snapshot($, resLayout(l, id))
     const holder = holderOf(c, snap, now)
-    let mode = ''
-    let canRelease = false
-    if (holder && holder.sessionId === me) {
-      const h = c.s.holds.get(holdKey({ sessionId: holder.sessionId, agentId: holder.agentId }, id))
-      mode = !h ? '' : h.reservedUntil > 0 ? 'reserved, not used yet' : h.refs > 0 ? 'a command is running' : h.pinned ? 'taken with the tool or by a background job' : ''
-      canRelease = Boolean(h && h.pinned && h.refs === 0 && h.token === holder.token)
-    }
+    const { mode, canRelease } = holder && holder.sessionId === me ? holdMode(c, holder, id) : { mode: '', canRelease: false }
     rows.push({
       id, label: labelOf(c, id), isStale: staleNow(c, snap, now),
       holder: holder ? {
         ...(await ownerOf(holder)), hardware: holder.hardware, reason: holder.reason, shared: holder.shared, mode, canRelease,
-        heldMinutes: Math.max(Math.round((now - holder.acquiredAt) / 60_000), 0), endsInMinutes: Math.round((holder.expectedEndAt - now) / 60_000),
+        heldMinutes: Math.max(minutesOf(now - holder.acquiredAt), 0), endsInMinutes: minutesOf(holder.expectedEndAt - now),
       } : null,
       waiters: await Promise.all(queueOf(all.filter(w => w.resources.includes(id)), now).map(async w => ({
-        ...(await ownerOf(w)), reason: w.reason, resources: w.resources, waitingMinutes: Math.max(Math.round((now - w.registeredAt) / 60_000), 0),
+        ...(await ownerOf(w)), reason: w.reason, resources: w.resources, waitingMinutes: Math.max(minutesOf(now - w.registeredAt), 0),
       }))),
     })
   }
   return { at: now, rows, legacy: legacy ? holderText(legacy, now) : '', error: '' }
+}
+
+/** The pane's reading of the locks, or an empty one that says why they could not be read. */
+async function readView(c: Ctx, $: EngineInterface): Promise<LockView> {
+  try { return await paneView(c, $) } catch (err) { return { at: await $.clock.now(), rows: [], legacy: '', error: messageOf(err) } }
 }

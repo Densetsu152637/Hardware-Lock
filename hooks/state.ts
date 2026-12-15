@@ -19,6 +19,18 @@ export const COMMAND = 'hwlock'
 /** The error of a take or a status when the waiting list cannot be read (no caller takes that for an empty queue). */
 export const WAITERS_UNREADABLE = 'the waiting list could not be read'
 
+/** Milliseconds in a minute. */
+export const MINUTE_MS = 60_000
+
+/** `ms` in whole minutes, rounded to the nearest. */
+export const minutesOf = (ms: number): number => Math.round(ms / MINUTE_MS)
+
+/** The load check's thresholds when the options do not set them. */
+export const DEFAULT_THRESHOLDS: Readonly<Thresholds> = { minFreeRamPercent: 10, minFreeVramMiB: 1024, maxCpuPercent: 90 }
+
+/** One look at the locks: their layout and the time it is taken at. */
+export type Look = { l: Layout; now: number }
+
 /** One lease this session holds, for one owner (the session's main loop or one of its subagents). */
 export type Hold = {
   id: string
@@ -118,7 +130,7 @@ export const newCtx = (): Ctx => ({
     rules: compileRules([]),
     invalid: [],
     lockRoot: '',
-    th: { minFreeRamPercent: 10, minFreeVramMiB: 1024, maxCpuPercent: 90 },
+    th: { ...DEFAULT_THRESHOLDS },
   },
   layoutCache: null,
   agentNames: new Map<string, string>(),

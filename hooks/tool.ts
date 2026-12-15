@@ -1,25 +1,35 @@
 import type { EngineInterface, EventResult, Hook } from 'claude-code'
 
 import { DEFAULT_EXPECTED_MIN, MAX_EXPECTED_MIN, ownerKeyOf, queueOf } from './logic'
-import type { Owner, Waiter, Who } from './logic'
-import { legacyResources, loadWarnings, readingsLine, resolveResources } from './resources'
+import type { HeldView, Owner, Waiter, Who } from './logic'
+import { legacyResources, readingsLine, resolveResources } from './resources'
 import { fieldsOf, messageOf, strings, within } from './io'
 import { layout, resLayout, snapshot } from './lockfs'
-import { holderOf, legacyHolder, staleNow, tick } from './judge'
+import { holderOf, legacyHolder, sameOwner, staleNow, tick } from './judge'
 import { readWaiters } from './waiterfs'
-import { labelOf, readNow, sessionCwd, validIds } from './probes'
+import { labelOf, loadCheck, readNow, sessionCwd, validIds } from './probes'
 import { setStatus } from './panelive'
 import { releaseHold } from './holds'
+import type { ReleaseOutcome } from './holds'
 import { acquirePinned, busy } from './acquire-set'
 import type { SetResult } from './acquire-set'
+import type { TakeInfo } from './take'
 import { leaveQueueFor, queueWithin, stopPoll } from './waiting'
-import { holdKey } from './state'
-import type { Ctx } from './state'
+import type { QueueAsk } from './waiting'
+import { holdKey, minutesOf } from './state'
+import type { Ctx, Hold, Look } from './state'
 
 // The hardware_lock tool the model calls: acquire (all or none, else queued), release, and status.
 
 /** How long the tool waits for its queue entry to be written before it answers (a refused command does not wait); the poll writes it again if it is not. */
 const QUEUE_WRITE_WAIT_MS = 1_000
+/** How long an acquire waits for the lock chain when the hook's budget is not known. */
+const ACQUIRE_WAIT_MS = 6_000
+/** The hook's budget when the engine does not say, the part of it an acquire leaves for answering, and the least it gets. */
+const DEFAULT_BUDGET_MS = 8_500
+const ANSWER_MARGIN_MS = 1_000
+const MIN_ACQUIRE_MS = 500
+const IN_USE = 'in use by a running command; it is released when that command ends'
 
 /** The fields of a hardware_lock call, as the model sent them: each is checked where it is read. */
 export type ToolInput = {
@@ -48,7 +58,7 @@ export async function whoOf($: EngineInterface, agentId: unknown): Promise<Who> 
 
 const holderView = (resource: string, o: Owner, now: number) => ({
   resource, sessionId: o.sessionId, agentId: o.agentId || undefined, hardware: o.hardware, reason: o.reason,
-  expectedEndAt: new Date(o.expectedEndAt).toISOString(), expectedMinutesLeft: Math.max(Math.round((o.expectedEndAt - now) / 60_000), 0),
+  expectedEndAt: new Date(o.expectedEndAt).toISOString(), expectedMinutesLeft: Math.max(minutesOf(o.expectedEndAt - now), 0),
 })
 
 /** The resource ids a call names: `resources` (ids and aliases), else the 0.1.x `hardware` label. */
@@ -60,95 +70,132 @@ async function wanted(c: Ctx, $: EngineInterface, input: ToolInput): Promise<{ i
   return resolveResources(tokens, c.s.disks, cwd, l.isWindows)
 }
 
-/** The tool's `acquire`: takes the named set for `who` within `ms`, all or none; queues the owner when it is held. */
-async function acquire(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ms = 6_000): Promise<ToolAnswer> {
-  const want = await wanted(c, $, input)
-  if (want.unknown.length > 0) return answer({ acquired: false, error: `unknown resource(s): ${want.unknown.join(', ')}`, resources: validIds(c), note: 'Use resource ids (cpu, ram, gpu, vram, device, disk-<id>), or aliases such as "disk:D:" or "disk" (the disk of the working directory).' })
-  if (want.ids.length === 0) return answer({ acquired: false, error: 'name the resources to acquire', resources: validIds(c) })
-  const l = await layout(c, $)
-  const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+/** What an acquire writes in the records: the reason, the minutes asked (capped), the label, and sharing (main loop only). */
+const takeInfoOf = (who: Who, input: ToolInput, ids: readonly string[]): TakeInfo => {
   const asked = Number(input.expectedMinutes)
-  const minutes = Number.isFinite(asked) && asked > 0 ? Math.min(asked, MAX_EXPECTED_MIN) : DEFAULT_EXPECTED_MIN
-  const hardware = (typeof input.hardware === 'string' && input.hardware.trim()) || want.ids.join(', ')
-  const shared = input.shareWithSubagents === true && who.agentId === ''
-  const info = { hardware, reason, minutes, shared }
-  const res = await within<SetResult>($, ms, abandoned => acquirePinned(c, $, who, want.ids, { ...info, abandoned }), busy,
-    message => ({ ok: false, held: [], error: message }),
-    late => { if (late.ok) for (const id of late.taken) { const h = c.s.holds.get(holdKey(who, id)); if (h) void releaseHold(c, $, h, { kind: 'on-purpose' }).catch(() => undefined) } })
-  const now = await $.clock.now()
-  tick(c, now)
-  if (res.ok) {
-    // The lock is held from here on: what follows is bookkeeping and advice, and cannot turn the answer into a failure.
-    const problems: string[] = []
-    try { await leaveQueueFor(c, $, l, who, want.ids, now) } catch (err) { problems.push(`the queue entry could not be updated (${messageOf(err)})`) }
-    if (c.s.waits.size === 0) stopPoll(c)
-    setStatus(c, $)
-    let warnings: string[] = []
-    try { warnings = loadWarnings(await readNow(c, $, l, want.ids), want.ids, c.cfg.th) } catch { /* the check is advisory */ }
-    return answer({
-      acquired: true, resources: want.ids, expectedMinutes: minutes,
-      sharedWithSubagents: shared || undefined,
-      loadWarnings: warnings.length > 0 ? warnings : undefined,
-      problems: problems.length > 0 ? problems : undefined,
-      note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends.',
-    })
+  return {
+    hardware: (typeof input.hardware === 'string' && input.hardware.trim()) || ids.join(', '),
+    reason: typeof input.reason === 'string' ? input.reason.trim() : '',
+    minutes: Number.isFinite(asked) && asked > 0 ? Math.min(asked, MAX_EXPECTED_MIN) : DEFAULT_EXPECTED_MIN,
+    shared: input.shareWithSubagents === true && who.agentId === '',
   }
-  if (res.error === 'busy') {
-    // Other lock work of this session held it up: queue the owner as a refused command would be, so it is told when it is reserved.
-    await queueWithin(c, $, l, who, want.ids, hardware, reason, now, QUEUE_WRITE_WAIT_MS)
-    return answer({ acquired: false, queued: true, error: 'busy', note: 'The lock could not be checked in time (other locks are being taken). Nothing was taken and this owner is queued: it will be told when all of the resources are reserved for it; do other ready work meanwhile.' })
+}
+
+/** A take that came too late for its caller: what it took is given back. */
+function releaseLate(c: Ctx, $: EngineInterface, who: Who, late: SetResult) {
+  if (!late.ok) return
+  for (const id of late.taken) {
+    const h = c.s.holds.get(holdKey(who, id))
+    if (h) void releaseHold(c, $, h, { kind: 'on-purpose' }).catch(() => undefined)
   }
-  if (res.error) return answer({ acquired: false, error: res.error, note: 'The lock could not be taken: do not wait for it; tell the user.' })
-  const key = ownerKeyOf(who)
-  await queueWithin(c, $, l, who, want.ids, hardware, reason, now, QUEUE_WRITE_WAIT_MS)
-  let ahead = -1
-  try { ahead = queueOf((await readWaiters($, l, now)).filter(w => w.resources.some(r => want.ids.includes(r))), now).findIndex(w => ownerKeyOf(w) === key) } catch { /* the place is not known now */ }
+}
+
+/** The answer to an acquire that took its set: the lock is held, so the bookkeeping and advice here cannot fail it. */
+async function acquiredAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, ask: { ids: string[]; info: TakeInfo }): Promise<ToolAnswer> {
+  const queueProblem = await leaveQueueFor(c, $, look, who, ask.ids).then(() => undefined, (err: unknown) => `the queue entry could not be updated (${messageOf(err)})`)
+  if (c.s.waits.size === 0) stopPoll(c)
+  setStatus(c, $)
+  const warnings = await loadCheck(c, $, ask.ids)
+  return answer({
+    acquired: true, resources: ask.ids, expectedMinutes: ask.info.minutes,
+    sharedWithSubagents: ask.info.shared || undefined,
+    loadWarnings: warnings.length > 0 ? warnings : undefined,
+    problems: queueProblem === undefined ? undefined : [queueProblem],
+    note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends.',
+  })
+}
+
+/** This owner's place in the queue of `ids` (0 first), or -1 when the list cannot be read. */
+async function placeInLine($: EngineInterface, look: Look, ids: readonly string[], who: Who): Promise<number> {
+  try {
+    const key = ownerKeyOf(who)
+    return queueOf((await readWaiters($, look.l, look.now)).filter(w => w.resources.some(r => ids.includes(r))), look.now).findIndex(w => ownerKeyOf(w) === key)
+  } catch { return -1 }
+}
+
+/** The answer to an acquire refused because others hold or are first in line for part of the set: the owner is queued. */
+async function heldAnswer($: EngineInterface, look: Look, who: Who, ids: readonly string[], held: readonly HeldView[]): Promise<ToolAnswer> {
+  const ahead = await placeInLine($, look, ids, who)
   return answer({
     acquired: false,
-    holders: res.held.map(h => h.holder ? holderView(h.resource, h.holder, now) : { resource: h.resource, queuedFor: { sessionId: h.queuedFor?.sessionId, agentId: h.queuedFor?.agentId || undefined, reason: h.queuedFor?.reason } }),
+    holders: held.map(h => h.holder ? holderView(h.resource, h.holder, look.now) : { resource: h.resource, queuedFor: { sessionId: h.queuedFor?.sessionId, agentId: h.queuedFor?.agentId || undefined, reason: h.queuedFor?.reason } }),
     queued: true,
     waitersAhead: Math.max(ahead, 0),
     note: 'Nothing was taken (all of the resources or none). Do other ready work meanwhile. This session is queued and will be told when all of them are free; do not poll and do not run the heavy command.',
   })
 }
 
+/** The tool's `acquire`: takes the named set for `who` within `ms`, all or none; queues the owner when it is held. */
+async function acquire(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ms = ACQUIRE_WAIT_MS): Promise<ToolAnswer> {
+  const want = await wanted(c, $, input)
+  if (want.unknown.length > 0) return answer({ acquired: false, error: `unknown resource(s): ${want.unknown.join(', ')}`, resources: validIds(c), note: 'Use resource ids (cpu, ram, gpu, vram, device, disk-<id>), or aliases such as "disk:D:" or "disk" (the disk of the working directory).' })
+  if (want.ids.length === 0) return answer({ acquired: false, error: 'name the resources to acquire', resources: validIds(c) })
+  const l = await layout(c, $)
+  const info = takeInfoOf(who, input, want.ids)
+  const res = await within<SetResult>($, ms, abandoned => acquirePinned(c, $, who, want.ids, { ...info, abandoned }), {
+    busy, error: message => ({ ok: false, held: [], error: message }), late: late => releaseLate(c, $, who, late),
+  })
+  const now = await $.clock.now()
+  tick(c, now)
+  const look: Look = { l, now }
+  if (res.ok) return acquiredAnswer(c, $, look, who, { ids: want.ids, info })
+  const queue: QueueAsk = { who, ids: want.ids, hardware: info.hardware, reason: info.reason }
+  if (res.error === 'busy') {
+    // Other lock work of this session held it up: queue the owner as a refused command would be, so it is told when it is reserved.
+    await queueWithin(c, $, look, queue, QUEUE_WRITE_WAIT_MS)
+    return answer({ acquired: false, queued: true, error: 'busy', note: 'The lock could not be checked in time (other locks are being taken). Nothing was taken and this owner is queued: it will be told when all of the resources are reserved for it; do other ready work meanwhile.' })
+  }
+  if (res.error) return answer({ acquired: false, error: res.error, note: 'The lock could not be taken: do not wait for it; tell the user.' })
+  await queueWithin(c, $, look, queue, QUEUE_WRITE_WAIT_MS)
+  return heldAnswer($, look, who, want.ids, res.held)
+}
+
 /** What a release did: the ids freed, the ones it could not free and why, or why nothing was looked at. */
 export type ReleaseReport = { released: string[]; problems: string[]; error?: string }
 
+/** The holds a release is to free and the named ids it cannot, or an error for an unknown name. */
+type Picked = { targets: Hold[]; problems: string[] } | { error: string }
+
+/** The holds of `mine` that `named` (ids or aliases) names; one not held, or in use by a command, is a problem instead. */
+async function pickNamed(c: Ctx, $: EngineInterface, mine: readonly Hold[], named: string[]): Promise<Picked> {
+  const r = resolveResources(named, c.s.disks, await sessionCwd(c, $), (await layout(c, $)).isWindows)
+  if (r.unknown.length > 0) return { error: `unknown resource(s): ${r.unknown.join(', ')}` }
+  const picks = r.ids.map((id): { target?: Hold; problem?: string } => {
+    const h = mine.find(x => x.id === id)
+    return !h ? { problem: `${id}: not held by this owner` } : !h.pinned ? { problem: `${id}: ${IN_USE}` } : { target: h }
+  })
+  return { targets: picks.flatMap(p => (p.target ? [p.target] : [])), problems: picks.flatMap(p => (p.problem ? [p.problem] : [])) }
+}
+
+/** Why a release of `id` did not free it, or undefined when it did. */
+const problemOf = (id: string, outcome: ReleaseOutcome): string | undefined => {
+  switch (outcome) {
+    case 'released': return undefined
+    case 'deferred': return `${id}: ${IN_USE}`
+    case 'kept': return `${id}: still in use`
+    case 'failed': return `${id}: could not remove the lock directory`
+  }
+}
+
 /**
  * Frees the locks `who` took on purpose: those `named` (ids or aliases), or all of them. The main loop frees its
- * subagents' too. A lock a running command uses is not freed now: it goes when that command ends.
+ * subagents' too. A lock a running command uses is not freed now: it goes when that command ends. Updates the status line.
  * @returns what was released and what was not, or an error for an unknown resource name
  * @throws when the lock folder or the working directory cannot be had
  */
 export async function releaseFor(c: Ctx, $: EngineInterface, who: Who, named: string[]): Promise<ReleaseReport> {
   // The main loop frees its subagents' locks too; a subagent frees only its own.
   const mine = [...c.s.holds.values()].filter(h => (who.agentId ? ownerKeyOf(h.who) === ownerKeyOf(who) : h.who.sessionId === who.sessionId))
-  let targets = mine.filter(h => h.pinned)
-  const problems: string[] = []
-  if (named.length > 0) {
-    const r = resolveResources(named, c.s.disks, await sessionCwd(c, $), (await layout(c, $)).isWindows)
-    if (r.unknown.length > 0) return { released: [], problems: [], error: `unknown resource(s): ${r.unknown.join(', ')}` }
-    targets = []
-    for (const id of r.ids) {
-      const h = mine.find(x => x.id === id)
-      if (!h) problems.push(`${id}: not held by this owner`)
-      else if (!h.pinned) problems.push(`${id}: in use by a running command; it is released when that command ends`)
-      else targets.push(h)
-    }
-  }
-  const released: string[] = []
-  for (const h of targets) {
-    const outcome = await releaseHold(c, $, h, { kind: 'on-purpose' })
-    switch (outcome) {
-      case 'released': released.push(h.id); break
-      case 'deferred': problems.push(`${h.id}: in use by a running command; it is released when that command ends`); break
-      case 'kept': problems.push(`${h.id}: still in use`); break
-      case 'failed': problems.push(`${h.id}: could not remove the lock directory`); break
-    }
-  }
+  const picked = named.length > 0 ? await pickNamed(c, $, mine, named) : { targets: mine.filter(h => h.pinned), problems: [] }
+  if ('error' in picked) return { released: [], problems: [], error: picked.error }
+  // One release at a time, in order, on the lock chain.
+  const outcomes: { id: string; outcome: ReleaseOutcome }[] = []
+  for (const h of picked.targets) outcomes.push({ id: h.id, outcome: await releaseHold(c, $, h, { kind: 'on-purpose' }) })
   setStatus(c, $)
-  return { released, problems }
+  return {
+    released: outcomes.filter(o => o.outcome === 'released').map(o => o.id),
+    problems: [...picked.problems, ...outcomes.flatMap(o => problemOf(o.id, o.outcome) ?? [])],
+  }
 }
 
 /** The tool's `release`. */
@@ -182,9 +229,9 @@ export async function statusOf(c: Ctx, $: EngineInterface, who: Who) {
 
 const rowView = (c: Ctx, r: ResourceRow, who: Who, now: number) => ({
   resource: r.id, label: r.label !== r.id ? r.label : undefined,
-  held: Boolean(r.holder), heldByYou: Boolean(r.holder && r.holder.sessionId === who.sessionId && r.holder.agentId === who.agentId && c.s.holds.has(holdKey(who, r.id))),
+  held: Boolean(r.holder), heldByYou: Boolean(r.holder && sameOwner(r.holder, who) && c.s.holds.has(holdKey(who, r.id))),
   holder: r.holder ? holderView(r.id, r.holder, now) : undefined,
-  waiters: r.waiters.map(w => ({ sessionId: w.sessionId, agentId: w.agentId || undefined, resources: w.resources, reason: w.reason, waitingMinutes: Math.round((now - w.registeredAt) / 60_000) })),
+  waiters: r.waiters.map(w => ({ sessionId: w.sessionId, agentId: w.agentId || undefined, resources: w.resources, reason: w.reason, waitingMinutes: minutesOf(now - w.registeredAt) })),
 })
 
 /** The tool's description, as the model reads it. */
@@ -213,7 +260,7 @@ export const TOOL_SCHEMA = {
 export type ActionInput = { who: Who; input: ToolInput; remainingMs: () => number }
 
 async function acquireAction(c: Ctx, $: EngineInterface, a: ActionInput): Promise<ToolAnswer> {
-  return acquire(c, $, a.who, a.input, Math.max(a.remainingMs() - 1_000, 500))
+  return acquire(c, $, a.who, a.input, Math.max(a.remainingMs() - ANSWER_MARGIN_MS, MIN_ACQUIRE_MS))
 }
 
 async function releaseAction(c: Ctx, $: EngineInterface, a: ActionInput): Promise<ToolAnswer> {
@@ -252,7 +299,7 @@ export async function toolCall(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], n
   const input = toolInputOf(e)
   try {
     const who = await whoOf($, e.agentId)
-    return await runAction(c, $, input.action, { who, input, remainingMs: () => next.budget?.remainingMs ?? 8_500 })
+    return await runAction(c, $, input.action, { who, input, remainingMs: () => next.budget?.remainingMs ?? DEFAULT_BUDGET_MS })
   } catch (err) {
     return answer({ error: `hardware lock failed: ${messageOf(err)}` })
   }

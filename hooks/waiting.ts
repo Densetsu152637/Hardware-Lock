@@ -1,9 +1,9 @@
 import type { EngineInterface } from 'claude-code'
 
 import { DEFAULT_EXPECTED_MIN, POLL_MS, QUEUE_SCAN, STALE_MS, freedNote, freedPrompt, ownerKeyOf, queueOf } from './logic'
-import type { Layout, Owner, Waiter, Who } from './logic'
+import type { Owner, Waiter, Who } from './logic'
 import { agentNameOf, agentRunning } from './agents'
-import { note, settleWithin, toast } from './io'
+import { TOAST_MS, note, settleWithin, toast } from './io'
 import { layout, resLayout, snapshot, sweepTombs } from './lockfs'
 import { coveringHold, holderOf, legacyHolder, tick } from './judge'
 import { dequeue, dropWaiter, readWaiters, readWaitersSettled, touchWaiter, waiterRecord } from './waiterfs'
@@ -12,35 +12,45 @@ import { releaseHold } from './holds'
 import { acquireSetNow, claimsByAge, servable } from './acquire-set'
 import type { SetResult } from './acquire-set'
 import { holdKey, serial, waiterSerial } from './state'
-import type { Ctx, Wait } from './state'
+import type { Ctx, Look, Wait } from './state'
 
 // Waiting in line: queueing an owner, polling for its set, reserving it when it is first and free, and waking the owner.
+
+/** What an owner queues for: the set, and the label and reason the others read. */
+export type QueueAsk = { who: Who; ids: string[]; hardware: string; reason: string }
+
+/** One poll's look at the locks: their layout and time, the waiting list read, and the live 0.1.x holder if any. */
+type Round = Look & { all: readonly Waiter[]; legacy: Owner | null }
+
+/** When the owner `key` registered in the waiting list on disk; `look.now` when it is not there or the list cannot be read. */
+async function registeredOnDisk($: EngineInterface, look: Look, key: string): Promise<number> {
+  const list = await readWaitersSettled($, look.l, look.now)
+  return (list.kind === 'read' ? list.waiters.find(w => ownerKeyOf(w) === key)?.registeredAt : undefined) ?? look.now
+}
 
 /**
  * Puts an owner in line for a set (keeping its place if it is queued already) and starts polling for it. The owner is in
  * this session's line at once; its entry is written behind that (`written`), one write at a time, and a write that is
  * slow or fails is made again by the next poll.
  */
-async function queueOwner(c: Ctx, $: EngineInterface, l: Layout, who: Who, ids: string[], hardware: string, reason: string, now: number): Promise<{ written: Promise<void> }> {
+async function queueOwner(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk): Promise<{ written: Promise<void> }> {
+  const { who } = ask
   const key = ownerKeyOf(who)
-  let registeredAt = c.s.waits.get(key)?.registeredAt
-  if (registeredAt === undefined) {
-    const list = await readWaitersSettled($, l, now)
-    registeredAt = (list.kind === 'read' ? list.waiters.find(w => ownerKeyOf(w) === key)?.registeredAt : undefined) ?? now
-  }
-  const wait: Wait = { who, resources: ids, hardware, reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, agentName: await agentNameOf(c, $, who.agentId) }
+  const registeredAt = c.s.waits.get(key)?.registeredAt ?? (await registeredOnDisk($, look, key))
+  // Read the line again after the awaits: a queueing of the same owner meanwhile keeps its place.
+  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, agentName: await agentNameOf(c, $, who.agentId) }
   c.s.waits.set(key, wait)
   startPoll(c, $)
   setStatus(c, $)
-  return { written: touchWaiter(c, $, l, key, wait, now).catch(() => undefined) }
+  return { written: touchWaiter(c, $, look.l, key, wait, look.now).catch(() => undefined) }
 }
 
 /**
  * Queues an owner for a set (keeping its place if it is queued) and starts polling; waits for its entry to be written at
  * most `ms`, and the rest goes on behind the caller. Updates the status line.
  */
-export async function queueWithin(c: Ctx, $: EngineInterface, l: Layout, who: Who, ids: string[], hardware: string, reason: string, now: number, ms: number): Promise<void> {
-  const q = await queueOwner(c, $, l, who, ids, hardware, reason, now)
+export async function queueWithin(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk, ms: number): Promise<void> {
+  const q = await queueOwner(c, $, look, ask)
   await settleWithin($, q.written, ms)
 }
 
@@ -62,11 +72,12 @@ async function deliver(c: Ctx, $: EngineInterface, wait: Wait) {
 }
 
 /** Whether the waiter is first among the live waiters of every resource it wants, so a large set is not overtaken forever. */
-async function isHeadOfAll(c: Ctx, $: EngineInterface, l: Layout, all: readonly Waiter[], me: Waiter, now: number): Promise<boolean> {
+async function isHeadOfAll(c: Ctx, $: EngineInterface, look: Look, all: readonly Waiter[], me: Waiter): Promise<boolean> {
+  const { now } = look
   for (const r of me.resources) {
     for (const w of queueOf(all.filter(x => x.resources.includes(r)), now).slice(0, QUEUE_SCAN)) {
       if (ownerKeyOf(w) === ownerKeyOf(me)) break
-      if (await servable(c, $, l, w, now) || claimsByAge(c, w, { sessionId: me.sessionId, agentId: me.agentId }, now)) return false // a waiter ahead that could run (or has waited long) goes first
+      if (await servable(c, $, look, w) || claimsByAge(c, w, { sessionId: me.sessionId, agentId: me.agentId }, now)) return false // a waiter ahead that could run (or has waited long) goes first
     }
   }
   return true
@@ -85,17 +96,22 @@ function reserveFor(c: Ctx, $: EngineInterface, wait: Wait, now: number): Promis
   })
 }
 
+/** Whether every resource of a wait is free now (or covered by a hold of its owner), with no live 0.1.x lock. */
+async function setIsFree(c: Ctx, $: EngineInterface, round: Round, wait: Wait): Promise<boolean> {
+  if (round.legacy !== null) return false
+  for (const id of wait.resources) {
+    if (coveringHold(c, wait.who, id)) continue
+    if (holderOf(c, await snapshot($, resLayout(round.l, id)), round.now) !== null) return false
+  }
+  return true
+}
+
 /** One poll for one wait: reserve its set when it is first in line and all of it is free, else refresh its entry. */
-async function pollWait(c: Ctx, $: EngineInterface, l: Layout, all: readonly Waiter[], legacy: Owner | null, key: string, wait: Wait, now: number) {
+async function pollWait(c: Ctx, $: EngineInterface, round: Round, key: string, wait: Wait) {
+  const { l, all, now } = round
   const me = waiterRecord(wait, now)
   const queue = all.some(w => ownerKeyOf(w) === key) ? all : [...all, me]
-  let free = legacy === null
-  for (const id of wait.resources) {
-    if (!free) break
-    if (coveringHold(c, wait.who, id)) continue
-    free = holderOf(c, await snapshot($, resLayout(l, id)), now) === null
-  }
-  if (!free || !(await isHeadOfAll(c, $, l, queue, me, now))) { await touchWaiter(c, $, l, key, wait, now); return }
+  if (!(await setIsFree(c, $, round, wait)) || !(await isHeadOfAll(c, $, round, queue, me))) { await touchWaiter(c, $, l, key, wait, now); return }
   // First in line for all of it and all of it is free: take it for this owner, as a reservation, then tell it.
   if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) { await dequeue(c, $, l, key, wait); return } // the subagent ended: nothing to reserve for
   const got = await reserveFor(c, $, wait, now)
@@ -104,13 +120,13 @@ async function pollWait(c: Ctx, $: EngineInterface, l: Layout, all: readonly Wai
     // It was dequeued, or it ended, while its set was being taken: give back what was reserved for it.
     for (const id of wait.resources) {
       const h = c.s.holds.get(holdKey(wait.who, id))
-      if (h && h.reservedUntil > 0) await releaseHold(c, $, h, { kind: 'expired', at: Number.MAX_SAFE_INTEGER })
+      if (h && h.reservedUntil > 0) await releaseHold(c, $, h, { kind: 'cancelled' })
     }
     await dequeue(c, $, l, key, wait)
     return
   }
   await dequeue(c, $, l, key, wait)
-  toast($, `The hardware lock is free (${wait.resources.join(', ')}) and reserved for you (Hardware Lock).`, 8000)
+  toast($, `The hardware lock is free (${wait.resources.join(', ')}) and reserved for you (Hardware Lock).`, TOAST_MS)
   await deliver(c, $, wait)
 }
 
@@ -124,10 +140,10 @@ async function pollOnce(c: Ctx, $: EngineInterface) {
     tick(c, now)
     const list = await readWaitersSettled($, l, now)
     if (list.kind === 'failed') return // the list cannot be read now: nobody is taken out of line; the next poll looks again
-    const legacy = await legacyHolder(c, $, l)
+    const round: Round = { l, now, all: list.waiters, legacy: await legacyHolder(c, $, l) }
     for (const [key, wait] of [...c.s.waits]) {
       if (c.generation !== gen) return
-      await pollWait(c, $, l, list.waiters, legacy, key, wait, now)
+      await pollWait(c, $, round, key, wait)
     }
     if (c.s.waits.size === 0) stopPoll(c)
     setStatus(c, $)
@@ -147,9 +163,10 @@ export const stopPoll = (c: Ctx) => { c.s.poll?.cancel(); c.s.poll = null }
 
 /**
  * After a take with the tool: the queue entry goes when what it waited for is now held; acquiring something else leaves
- * it in line. Throws when the waiting list cannot be read
+ * it in line. Rejects when the waiting list cannot be read.
  */
-export function leaveQueueFor(c: Ctx, $: EngineInterface, l: Layout, who: Who, ids: readonly string[], now: number): Promise<void> {
+export function leaveQueueFor(c: Ctx, $: EngineInterface, look: Look, who: Who, ids: readonly string[]): Promise<void> {
+  const { l, now } = look
   return waiterSerial(c, async () => {
     const key = ownerKeyOf(who)
     const local = c.s.waits.get(key)?.resources
@@ -161,7 +178,7 @@ export function leaveQueueFor(c: Ctx, $: EngineInterface, l: Layout, who: Who, i
   })
 }
 
-/** Frees everything a subagent holds and takes it out of the queue: it has ended. Throws when the lock folder cannot be had */
+/** Frees everything a subagent holds and takes it out of the queue: it has ended. Rejects when the lock folder cannot be had. */
 export async function releaseAgent(c: Ctx, $: EngineInterface, agentId: string) {
   const l = await layout(c, $)
   for (const h of [...c.s.holds.values()].filter(x => x.who.agentId === agentId)) await releaseHold(c, $, h, { kind: 'owner-gone' })

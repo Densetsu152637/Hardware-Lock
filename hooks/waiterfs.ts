@@ -2,7 +2,7 @@ import type { EngineInterface } from 'claude-code'
 
 import { RENAME_RETRY_MS, STALE_MS, TOMB_SWEEP_MS, moveArgv, ownerKeyOf, parseWaiter, removeFileArgv, safeId, waiterPath } from './logic'
 import type { Layout, Waiter, Who } from './logic'
-import { exists, pause, presence, rand, retry, run } from './io'
+import { exists, listDir, pause, presence, rand, readText, retry, run } from './io'
 import { WAITERS_UNREADABLE, waiterSerial } from './state'
 import type { Ctx, Wait } from './state'
 
@@ -10,38 +10,44 @@ import type { Ctx, Wait } from './state'
 
 /** A waiter file this old is garbage from a session that is gone, and is removed when seen. */
 const WAITER_GARBAGE_MS = 10 * STALE_MS
+/** A temp file of a waiter write: <key>-<ms>-<rand>.tmp. */
+const WAITER_TMP = /-(\d{12,})-[a-z0-9]+\.tmp$/
+const JSON_INDENT = 2
 
 /** The waiting list as read: the live entries and the file names that could not be read, or a list that could not be had at all. */
 export type WaiterList = { kind: 'read'; waiters: Waiter[]; unreadable: string[] } | { kind: 'failed' }
 
+/** One waiter file as read: a live entry, one that could not be read or parsed, or nothing (gone meanwhile, or garbage now removed). */
+type EntryRead = { kind: 'live'; waiter: Waiter } | { kind: 'unreadable' } | { kind: 'none' }
+
+async function readEntry($: EngineInterface, l: Layout, name: string, now: number): Promise<EntryRead> {
+  const path = `${l.waiters}/${name}`
+  const text = await readText($, path)
+  if (text === null) return (await presence($, path)) !== false ? { kind: 'unreadable' } : { kind: 'none' }
+  const waiter = parseWaiter(text)
+  if (!waiter) return { kind: 'unreadable' }
+  if (now - waiter.heartbeatAt <= WAITER_GARBAGE_MS) return { kind: 'live', waiter }
+  await run($, removeFileArgv(path, l.isWindows))
+  return { kind: 'none' }
+}
+
 async function readWaiterList($: EngineInterface, l: Layout, now: number): Promise<WaiterList> {
-  let names: string[]
-  try {
-    const files = (await $.fs.list(l.waiters)).filter(e => e.kind === 'file').map(e => e.name)
-    // A temp file of a write that never finished: removed by whoever sees it old enough.
-    for (const name of files) {
-      const at = /-(\d{12,})-[a-z0-9]+\.tmp$/.exec(name)
-      if (at && now - Number(at[1]) > TOMB_SWEEP_MS) await run($, removeFileArgv(`${l.waiters}/${name}`, l.isWindows))
-    }
-    names = files.filter(name => name.endsWith('.json'))
-  } catch {
-    return (await presence($, l.waiters)) === false ? { kind: 'read', waiters: [], unreadable: [] } : { kind: 'failed' }
+  const listed = await listDir($, l.waiters)
+  if (!listed) return (await presence($, l.waiters)) === false ? { kind: 'read', waiters: [], unreadable: [] } : { kind: 'failed' }
+  const files = listed.filter(e => e.kind === 'file').map(e => e.name)
+  // A temp file of a write that never finished: removed by whoever sees it old enough.
+  for (const name of files) {
+    const at = WAITER_TMP.exec(name)
+    if (at && now - Number(at[1]) > TOMB_SWEEP_MS) await run($, removeFileArgv(`${l.waiters}/${name}`, l.isWindows))
   }
-  const waiters: Waiter[] = []
-  const unreadable: string[] = []
-  for (const name of names) {
-    const path = `${l.waiters}/${name}`
-    let text: string
-    try { text = String(await $.fs.read(path)) } catch {
-      if ((await presence($, path)) !== false) unreadable.push(name) // else gone meanwhile
-      continue
-    }
-    const w = parseWaiter(text)
-    if (!w) { unreadable.push(name); continue }
-    if (now - w.heartbeatAt > WAITER_GARBAGE_MS) await run($, removeFileArgv(path, l.isWindows))
-    else waiters.push(w)
+  // One file at a time, in the listed order: the unreadable ones are named in that order.
+  const reads: { name: string; read: EntryRead }[] = []
+  for (const name of files.filter(n => n.endsWith('.json'))) reads.push({ name, read: await readEntry($, l, name, now) })
+  return {
+    kind: 'read',
+    waiters: reads.flatMap(r => (r.read.kind === 'live' ? [r.read.waiter] : [])),
+    unreadable: reads.flatMap(r => (r.read.kind === 'unreadable' ? [r.name] : [])),
   }
-  return { kind: 'read', waiters, unreadable }
 }
 
 /** Reads the waiting list (removing garbage entries), once more when it could not be had. Never throws. */
@@ -69,7 +75,7 @@ export async function readWaiters($: EngineInterface, l: Layout, now: number): P
 export async function writeWaiter($: EngineInterface, l: Layout, w: Waiter): Promise<void> {
   const key = ownerKeyOf(w)
   const tmp = `${l.waiters}/${safeId(key)}-${await $.clock.now()}-${rand()}.tmp`
-  await $.fs.write(tmp, JSON.stringify(w, null, 2))
+  await $.fs.write(tmp, JSON.stringify(w, null, JSON_INDENT))
   if (await retry($, moveArgv(tmp, waiterPath(l, key), l.isWindows, true), async () => false)) return
   await run($, removeFileArgv(tmp, l.isWindows))
   throw new Error('the waiting list entry could not be written')

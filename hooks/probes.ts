@@ -3,10 +3,11 @@ import type { EngineInterface } from 'claude-code'
 import type { Layout } from './logic'
 import {
   BASE_RESOURCES, DETECT_LSBLK, DETECT_WINDOWS, FALLBACK_DISK, NET_DISK_ID, NVIDIA_SMI, READ_WINDOWS, UNMAPPED_DISK_ID,
-  parseLsblk, parseNvidiaSmi, parseProc, parseWindowsDisks, parseWindowsReadings, resolveDisks,
+  loadWarnings, parseLsblk, parseNvidiaSmi, parseProc, parseWindowsDisks, parseWindowsReadings, resolveDisks,
 } from './resources'
 import type { Disk, Readings } from './resources'
-import { fieldsOf, runOut, toast } from './io'
+import { TOAST_WARN_MS, fieldsOf, listDir, runOut, toast } from './io'
+import { layout } from './lockfs'
 import type { Ctx } from './state'
 
 // What the machine has: its physical disks (detected, cached, and placeholders for letters not seen yet), the resource
@@ -17,6 +18,12 @@ const READING_CACHE_MS = 60_000
 /** A letter no detection knows is looked up again at most this often. */
 const REDETECT_MS = 5 * 60_000
 const READING_TIMEOUT_MS = 3_000
+/** How long a disk detection may take: the PowerShell query on Windows, lsblk elsewhere. */
+const DETECT_WINDOWS_TIMEOUT_MS = 20_000
+const DETECT_LSBLK_TIMEOUT_MS = 10_000
+
+/** How a detection treats the 12-hour cache in the store: used when fresh enough, or skipped to look again. */
+export type DetectMode = 'cached' | 'fresh'
 
 /** The resource ids this session holds or waits for now. */
 const idsInUse = (c: Ctx): Set<string> => new Set([...[...c.s.holds.values()].map(h => h.id), ...[...c.s.waits.values()].flatMap(w => w.resources)])
@@ -52,10 +59,10 @@ const cachedDisks = (v: unknown): { at: number; disks: Disk[]; failed: boolean }
 }
 
 /** Detects the physical disks (cached 12 hours in the store; `force` looks again). A failure leaves one lock for all disks. */
-async function loadDisks(c: Ctx, $: EngineInterface, l: Layout, force: boolean): Promise<void> {
+async function loadDisks(c: Ctx, $: EngineInterface, l: Layout, mode: DetectMode): Promise<void> {
   const now = await $.clock.now()
   c.s.lastDetect = now
-  if (!force) {
+  if (mode === 'cached') {
     try {
       const cached = cachedDisks(await $.store.get('disks'))
       if (cached && now - cached.at < DISK_CACHE_MS) {
@@ -66,26 +73,27 @@ async function loadDisks(c: Ctx, $: EngineInterface, l: Layout, force: boolean):
     } catch { /* no store: detect */ }
   }
   const out = l.isWindows
-    ? await runOut($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', DETECT_WINDOWS], 20_000)
-    : await runOut($, DETECT_LSBLK, 10_000)
+    ? await runOut($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', DETECT_WINDOWS], DETECT_WINDOWS_TIMEOUT_MS)
+    : await runOut($, DETECT_LSBLK, DETECT_LSBLK_TIMEOUT_MS)
   const found = out === null ? null : l.isWindows ? parseWindowsDisks(out) : parseLsblk(out)
   c.s.disksFailed = found === null
-  let detected = found ?? [FALLBACK_DISK]
   // Network shares have no physical disk to look at: one lock stands for all of them.
-  if (found && l.isWindows && !found.some(d => d.id === NET_DISK_ID)) detected = [...found, { id: NET_DISK_ID, label: 'network drives and shares (one shared lock)', letters: [], mounts: [], media: 'network' }]
+  const detected = found && l.isWindows && !found.some(d => d.id === NET_DISK_ID)
+    ? [...found, { id: NET_DISK_ID, label: 'network drives and shares (one shared lock)', letters: [], mounts: [], media: 'network' }]
+    : found ?? [FALLBACK_DISK]
   applyDisks(c, detected)
   try { await $.store.set('disks', { at: now, disks: detected, failed: c.s.disksFailed }) } catch { /* not cached */ }
-  if (c.s.disksFailed) toast($, 'Hardware Lock could not detect the disks: all disk jobs share one lock (Hardware Lock).', 12_000)
+  if (c.s.disksFailed) toast($, 'Hardware Lock could not detect the disks: all disk jobs share one lock (Hardware Lock).', TOAST_WARN_MS)
 }
 
 /**
- * Runs a disk detection (`force` skips the 12-hour cache), or joins the one running: never two at once, so their results
+ * Runs a disk detection ('fresh' skips the 12-hour cache), or joins the one running: never two at once, so their results
  * cannot swap ids under each other. Never rejects. Side effects: replaces the session's disks, writes the cache, toasts a failure.
  */
-export function detectDisks(c: Ctx, $: EngineInterface, l: Layout, force: boolean): Promise<void> {
+export function detectDisks(c: Ctx, $: EngineInterface, l: Layout, mode: DetectMode): Promise<void> {
   if (c.s.detection) return c.s.detection
   const state = c.s
-  const job: Promise<void> = loadDisks(c, $, l, force).catch(() => undefined).finally(() => { if (state.detection === job) state.detection = null })
+  const job: Promise<void> = loadDisks(c, $, l, mode).catch(() => undefined).finally(() => { if (state.detection === job) state.detection = null })
   c.s.detection = job
   return job
 }
@@ -95,34 +103,47 @@ export async function sessionCwd(c: Ctx, $: EngineInterface): Promise<string> {
   try { return await $.session.cwd() } catch { return c.s.cwd }
 }
 
+/** Reads free RAM and CPU load from the machine: PowerShell on Windows, /proc elsewhere; {} when they cannot be had. */
+async function readSystem($: EngineInterface, l: Layout): Promise<Readings> {
+  if (l.isWindows) {
+    const text = await runOut($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', READ_WINDOWS], READING_TIMEOUT_MS)
+    return text === null ? {} : parseWindowsReadings(text)
+  }
+  try {
+    const cpus = Number((await runOut($, ['nproc'], READING_TIMEOUT_MS)) ?? 0)
+    return parseProc(String(await $.fs.read('/proc/meminfo')), String(await $.fs.read('/proc/loadavg')), cpus)
+  } catch { return {} }
+}
+
+/** The RAM and CPU reading, read again when the cached one is older than READING_CACHE_MS. */
+async function systemReading(c: Ctx, $: EngineInterface, l: Layout, now: number): Promise<Readings> {
+  if (!c.s.sys || now - c.s.sys.at > READING_CACHE_MS) {
+    const data = await readSystem($, l)
+    c.s.sys = { at: now, data }
+  }
+  return c.s.sys.data
+}
+
+/** The GPU reading (nvidia-smi), read again when the cached one is older than READING_CACHE_MS. */
+async function gpuReading(c: Ctx, $: EngineInterface, now: number): Promise<Readings> {
+  if (!c.s.gpu || now - c.s.gpu.at > READING_CACHE_MS) {
+    const text = await runOut($, NVIDIA_SMI, READING_TIMEOUT_MS)
+    c.s.gpu = { at: now, data: text === null ? {} : parseNvidiaSmi(text) }
+  }
+  return c.s.gpu.data
+}
+
 /** Live readings of what the needs touch, each cached READING_CACHE_MS (a minute); a reading that cannot be had is left out. Never throws. */
 export async function readNow(c: Ctx, $: EngineInterface, l: Layout, needs: readonly string[]): Promise<Readings> {
   const now = await $.clock.now()
-  const out: Readings = {}
-  if (needs.includes('cpu') || needs.includes('ram')) {
-    if (!c.s.sys || now - c.s.sys.at > READING_CACHE_MS) {
-      let data: Readings = {}
-      if (l.isWindows) {
-        const text = await runOut($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', READ_WINDOWS], READING_TIMEOUT_MS)
-        data = text === null ? {} : parseWindowsReadings(text)
-      } else {
-        try {
-          const cpus = Number((await runOut($, ['nproc'], READING_TIMEOUT_MS)) ?? 0)
-          data = parseProc(String(await $.fs.read('/proc/meminfo')), String(await $.fs.read('/proc/loadavg')), cpus)
-        } catch { data = {} }
-      }
-      c.s.sys = { at: now, data }
-    }
-    Object.assign(out, c.s.sys.data)
-  }
-  if (needs.includes('gpu') || needs.includes('vram')) {
-    if (!c.s.gpu || now - c.s.gpu.at > READING_CACHE_MS) {
-      const text = await runOut($, NVIDIA_SMI, READING_TIMEOUT_MS)
-      c.s.gpu = { at: now, data: text === null ? {} : parseNvidiaSmi(text) }
-    }
-    Object.assign(out, c.s.gpu.data)
-  }
-  return out
+  const sys = needs.includes('cpu') || needs.includes('ram') ? await systemReading(c, $, l, now) : {}
+  const gpu = needs.includes('gpu') || needs.includes('vram') ? await gpuReading(c, $, now) : {}
+  return { ...sys, ...gpu }
+}
+
+/** The advisory load warnings for a run that needs `ids`, against the configured thresholds; none when the check fails. Never throws. */
+export async function loadCheck(c: Ctx, $: EngineInterface, ids: readonly string[]): Promise<string[]> {
+  try { return loadWarnings(await readNow(c, $, await layout(c, $), ids), [...ids], c.cfg.th) } catch { return [] }
 }
 
 /** Every resource id this session knows: the base resources, the detected disks and `disk-unmapped`. */
@@ -143,23 +164,23 @@ const placeholderDisk = (id: string): Disk => {
 
 /** The disk locks in the lock folder now: what sessions hold, under whatever ids their detections gave them. */
 async function diskLocksPresent($: EngineInterface, l: Layout): Promise<string[]> {
-  try { return (await $.fs.list(l.locks)).filter(x => x.kind === 'dir' && (x.name === FALLBACK_DISK.id || x.name.startsWith('disk-'))).map(x => x.name) } catch { return [] }
+  return (await listDir($, l.locks))?.filter(x => x.kind === 'dir' && (x.name === FALLBACK_DISK.id || x.name.startsWith('disk-'))).map(x => x.name) ?? []
 }
 
 /**
- * The disk ids a command needs (`withCwd`: the working directory's disk too). A letter no detection listed locks as its own disk, and the detection is run again (not
- * more than every 5 minutes). Sessions whose detection failed lock every disk as one (FALLBACK_DISK) while others lock
+ * The disk ids a command needs (`need.withCwd`: the working directory's disk too). A letter no detection listed locks as
+ * its own disk, and the detection is run again (not more than every 5 minutes). Sessions whose detection failed lock every disk as one (FALLBACK_DISK) while others lock
  * each disk: so a session without a detection also takes every disk lock present, and a session with one also takes the
  * one-for-all lock when it is present; all or none, as always.
  */
-export async function disksFor(c: Ctx, $: EngineInterface, l: Layout, command: string, cwd: string, withCwd: boolean): Promise<string[]> {
-  const disks = resolveDisks(command, cwd, c.s.disks, l.isWindows, withCwd)
+export async function disksFor(c: Ctx, $: EngineInterface, l: Layout, cwd: string, need: { command: string; withCwd: boolean }): Promise<string[]> {
+  const disks = resolveDisks(need.command, cwd, c.s.disks, l.isWindows, need.withCwd)
   if (disks.length === 0) return disks
   const unknown = disks.filter(id => !c.s.disks.some(d => d.id === id) && id !== FALLBACK_DISK.id && id !== UNMAPPED_DISK_ID)
   if (unknown.length > 0) {
-    for (const id of unknown) c.s.disks.push(placeholderDisk(id))
+    c.s.disks = [...c.s.disks, ...unknown.map(placeholderDisk)]
     const now = await $.clock.now()
-    if (l.isWindows && !c.s.detection && now - c.s.lastDetect > REDETECT_MS) void detectDisks(c, $, l, true)
+    if (l.isWindows && !c.s.detection && now - c.s.lastDetect > REDETECT_MS) void detectDisks(c, $, l, 'fresh')
   }
   const present = await diskLocksPresent($, l)
   const extra = c.s.disksFailed ? present.filter(id => id !== FALLBACK_DISK.id) : present.filter(id => id === FALLBACK_DISK.id)
