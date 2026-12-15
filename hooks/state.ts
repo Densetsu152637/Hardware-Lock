@@ -1,0 +1,130 @@
+import type { Timer } from 'claude-code'
+
+import { ownerKeyOf } from './logic'
+import type { Layout, Who } from './logic'
+import { compileRules } from './resources'
+import type { Disk, Readings, Rules, Thresholds } from './resources'
+
+// Hardware Lock: machine-wide leases for the resources heavy local jobs compete for: cpu, ram, gpu, vram, attached
+// devices, and each physical disk. A lease is a directory created exclusively, so exactly one owner wins; its holder
+// keeps a heartbeat in it, and a waiting session's own mod polls and wakes its session when what it waits for is free.
+// No session ever messages another. This file holds the session state every other module reads through one Ctx.
+
+export const PLUGIN = 'hardware-lock'
+/** The name the engine gives the tool, until `$.tool.register` says otherwise. */
+export const TOOL = `mcp__${PLUGIN}__hardware_lock`
+export const COMMAND = 'hwlock'
+export const WAITERS_UNREADABLE = 'the waiting list could not be read'
+
+/** One lease this session holds, for one owner (the session's main loop or one of its subagents). */
+export type Hold = {
+  id: string
+  who: Who
+  token: string
+  /** Foreground and background commands using it now; an automatic hold is released when this drops to 0 and it is not pinned. */
+  refs: number
+  /** Taken with the tool, or kept for a background command that ran: released only by release or the end of the session. */
+  pinned: boolean
+  /** The main loop's hold covers its subagents too. */
+  shared: boolean
+  /** A queued owner's set was taken for it: until then (epoch ms) it may use it, else it is released. 0: not a reservation. */
+  reservedUntil: number
+}
+
+/** One owner of this session in line for a set. This record, not the file, says what it waits for and since when. */
+export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; agentName?: string }
+
+/** Runs work one item at a time, in the order asked; a failed item does not stop the next. */
+const makeQueue = () => {
+  let tail: Promise<unknown> = Promise.resolve()
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const turn = tail.then(work, work)
+    tail = turn.catch(() => undefined)
+    return turn
+  }
+}
+
+/** A new, empty session state: no holds, no waits, no timers. */
+export const freshState = () => ({
+  holds: new Map<string, Hold>(),
+  heartbeat: null as Timer | null,
+  waits: new Map<string, Wait>(),
+  poll: null as Timer | null,
+  ticker: null as Timer | null,
+  /** When this session last ran a timer or looked at a lock; a long gap means the machine slept. */
+  lastTick: 0,
+  /** Until then no lock is judged stale: after a sleep every heartbeat looks old, the holders' own included. */
+  suspectUntil: 0,
+  mainTurn: '',
+  polling: false,
+  /** The session ended: no timer is started and no hold is kept any more. */
+  ended: false,
+  /** Acquisitions and releases of this session run one at a time, so parallel commands see each other's holds. */
+  lockQueue: makeQueue(),
+  /** Writes and removals of this session's waiter files run one at a time, so a stale write never undoes a newer one. */
+  waiterQueue: makeQueue(),
+  toolName: TOOL,
+  disks: [] as Disk[],
+  disksFailed: false,
+  lastDetect: 0,
+  cwd: '',
+  sys: null as { at: number; data: Readings } | null,
+  gpu: null as { at: number; data: Readings } | null,
+  /** The disk detection running now, if any. */
+  detection: null as Promise<void> | null,
+})
+
+/** The state of this session's locks, waits, timers and machine readings. */
+export type Session = ReturnType<typeof freshState>
+
+/** The options of the mod, as read at register. */
+export type Config = {
+  enforce: 'deny' | 'warn' | 'off'
+  builds: boolean
+  rules: Rules
+  invalid: string[]
+  lockRoot: string
+  th: Thresholds
+}
+
+/** The live locks pane: its refresh timer, and whether a refresh runs now or is asked for again. */
+export type PaneState = { timer: Timer | null; busy: boolean; again: boolean }
+
+/**
+ * Everything the mod keeps between hook calls. One Ctx lives for the module's life and is reset in place at every
+ * register, never replaced: lock work begun before a reset compares `generation` to see that it is stale.
+ */
+export type Ctx = {
+  s: Session
+  /** Moves on at every register and every session end: lock work begun before it gives back what it took instead of keeping it. */
+  generation: number
+  cfg: Config
+  layoutCache: Layout | null
+  /** Names of this session's subagents, cached once found. */
+  agentNames: Map<string, string>
+  pane: PaneState
+}
+
+/** The Ctx of a module just loaded: the default options and an empty session. */
+export const newCtx = (): Ctx => ({
+  s: freshState(),
+  generation: 0,
+  cfg: {
+    enforce: 'deny',
+    builds: true,
+    rules: compileRules([]),
+    invalid: [],
+    lockRoot: '',
+    th: { minFreeRamPercent: 10, minFreeVramMiB: 1024, maxCpuPercent: 90 },
+  },
+  layoutCache: null,
+  agentNames: new Map<string, string>(),
+  pane: { timer: null, busy: false, again: false },
+})
+
+export const holdKey = (who: Who, id: string) => `${ownerKeyOf(who)}|${id}`
+
+/** Takes and frees locks of this session one at a time, so parallel commands see each other and a release finishes before the next take. */
+export const serial = <T>(c: Ctx, work: () => Promise<T>): Promise<T> => c.s.lockQueue(work)
+export const waiterSerial = <T>(c: Ctx, work: () => Promise<T>): Promise<T> => c.s.waiterQueue(work)
+
