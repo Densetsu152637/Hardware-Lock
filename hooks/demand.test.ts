@@ -11,7 +11,7 @@ import { classify, compileRules, parseUserRules } from './resources'
 
 const rules = compileRules([])
 const demandsOf = (command: string) => classify(command, rules, { builds: true }).demands
-const OPTS: CapacityOptions = { minFreeRamPercent: 10, minFreeVramMiB: 1024, diskMaxUtil: 95, gpuMaxUtil: 100, overrides: {} }
+const OPTS: CapacityOptions = { minFreeRamPercent: 10, minFreeVramMiB: 1024, diskMaxUtil: 95, gpuMaxUtil: 100, cpuMaxUtil: 100, overrides: {} }
 
 test('jobs: the counts each build tool gives in its own flags', () => {
   expect(jobsOf('cargo', 'cargo build -j 8')).toEqual({ kind: 'given', j: 8 })
@@ -130,7 +130,7 @@ test('kinds: resource ids map to their kinds', () => {
 
 test('capacity: cores, RAM less its reserve, VRAM less its margin, load scales for disks and GPUs', () => {
   const caps = capacitiesOf({ cores: 16, ramTotalMiB: 32_768, gpus: [{ index: 0, vramTotalMiB: 24_576 }, { index: 1, vramTotalMiB: 8_192 }] }, ['disk-0', 'disk-1'], OPTS)
-  expect(caps.cpu).toEqual({ cap: 16, unit: 'core', mutex: false })
+  expect(caps.cpu).toEqual({ cap: 16, unit: 'core', total: 16, mutex: false })
   expect(caps.ram).toEqual({ cap: 29_491, unit: 'MiB', total: 32_768, mutex: false })
   expect(caps.vram).toEqual({ cap: 24_576 - 1_024, unit: 'MiB', total: 24_576, mutex: false })
   expect(caps['vram-1']?.cap).toBe(8_192 - 1_024)

@@ -27,6 +27,8 @@ export type CapacityOptions = {
   diskMaxUtil: number
   /** The GPU compute ceiling in percent (default 100). */
   gpuMaxUtil: number
+  /** The CPU ceiling in percent of the logical cores (default 100). */
+  cpuMaxUtil: number
   /** The `capacity` option: an amount per resource id that replaces the detected one. */
   overrides: Readonly<Record<string, number>>
 }
@@ -51,6 +53,12 @@ const ramCapacity = (total: number, pct: number): Capacity => ({
   cap: Math.max(Math.floor(total - Math.max(RAM_RESERVE_MIN_MIB, (total * pct) / PERCENT)), 1), unit: 'MiB', total, mutex: false,
 })
 
+/** The CPU capacity: the logical cores cut to the ceiling (at least 1); the live clause measures busy cores against the same. */
+const cpuCapacity = (cores: number, ceilingPercent: number): Capacity => {
+  const total = (cores * Math.min(ceilingPercent, PERCENT)) / PERCENT
+  return { cap: Math.max(Math.floor(total), 1), unit: 'core', total, mutex: false }
+}
+
 /** A load capacity (a disk, a GPU's compute): 100 units at full use, cut to the ceiling. */
 const loadCapacity = (ceilingPercent: number): Capacity => {
   const ceiling = Math.max(Math.round((LOAD_UNITS * Math.min(ceilingPercent, PERCENT)) / PERCENT), 1)
@@ -70,7 +78,7 @@ const gpuCapacities = (gpus: readonly GpuInfo[], o: CapacityOptions): [string, C
 export const capacitiesOf = (info: MachineInfo, diskIds: readonly string[], o: CapacityOptions): Record<string, Capacity> => {
   const gpus = info.gpus ?? []
   const detected: Record<string, Capacity> = {
-    cpu: info.cores !== undefined && info.cores > 0 ? { cap: info.cores, unit: 'core', mutex: false } : MUTEX,
+    cpu: info.cores !== undefined && info.cores > 0 ? cpuCapacity(info.cores, o.cpuMaxUtil) : MUTEX,
     ram: info.ramTotalMiB !== undefined && info.ramTotalMiB > 0 ? ramCapacity(info.ramTotalMiB, o.minFreeRamPercent) : MUTEX,
     gpu: MUTEX, vram: MUTEX,
     device: { cap: 1, unit: 'slot', mutex: false },

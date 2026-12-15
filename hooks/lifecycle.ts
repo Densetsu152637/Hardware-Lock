@@ -51,7 +51,7 @@ const percentOption = (v: unknown, fallback: number): number => {
 /**
  * Reads the mod's options into the Ctx: enforce, lockBuilds, resourcePatterns (invalid entries kept to report), lockRoot,
  * the load thresholds (enforced margins in lease mode), and the lease-mode options: lockModel, capacity, defaultShares,
- * adjustJobs, diskMaxUtil, gpuMaxUtil and learn.
+ * adjustJobs, diskMaxUtil, gpuMaxUtil, cpuMaxUtil, cpuMarginCores and learn.
  */
 export const applyOptions = (c: Ctx, options: PluginOptions) => {
   const enforce = String(options.enforce ?? 'deny')
@@ -69,6 +69,8 @@ export const applyOptions = (c: Ctx, options: PluginOptions) => {
   c.cfg.learn = String(options.learn ?? 'on') !== 'off'
   c.cfg.diskMaxUtil = percentOption(options.diskMaxUtil, LEASE_DEFAULTS.diskMaxUtil)
   c.cfg.gpuMaxUtil = percentOption(options.gpuMaxUtil, LEASE_DEFAULTS.gpuMaxUtil)
+  c.cfg.cpuMaxUtil = percentOption(options.cpuMaxUtil, LEASE_DEFAULTS.cpuMaxUtil)
+  c.cfg.cpuMarginCores = numberOption(options.cpuMarginCores, LEASE_DEFAULTS.cpuMarginCores)
   c.cfg.lockRoot = String(options.lockRoot ?? '').trim()
   c.cfg.th = {
     minFreeRamPercent: numberOption(options.minFreeRamPercent, DEFAULT_THRESHOLDS.minFreeRamPercent),

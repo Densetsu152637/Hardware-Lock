@@ -22,6 +22,8 @@ import type { Ctx } from './state'
 // no guard, last writer wins) for every session.
 
 const READ_TIMEOUT_MS = 5_000
+/** In `listed`: the Windows host query answered with no CPU load, so this machine has no CPU probe. */
+const NO_CPU = '!cpu'
 const JSON_INDENT = 2
 const PERCENT = 100
 /** A raw disk reading in the file older than this gives no delta: a two-shot sample is taken instead. */
@@ -45,14 +47,16 @@ async function readHost(c: Ctx, $: EngineInterface, l: Layout, wantDisks: boolea
     const text = await runOut($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', READ_SAMPLE_WINDOWS], READ_TIMEOUT_MS)
     if (text === null) return { disks: {} }
     const got = parseWindowsSample(text)
-    return { ...(got.mem ? { mem: got.mem } : {}), disks: got.disks, listed: Object.keys(got.disks), ...(got.cpuPercent !== undefined && cores ? { busyCores: (got.cpuPercent * cores) / PERCENT } : {}) }
+    return { ...(got.mem ? { mem: got.mem } : {}), disks: got.disks, listed: [...Object.keys(got.disks), ...(got.cpuPercent === undefined ? [NO_CPU] : [])], ...(got.cpuPercent !== undefined && cores ? { busyCores: (got.cpuPercent * cores) / PERCENT } : {}) }
   }
   const meminfo = await readText($, '/proc/meminfo')
   const mem = meminfo === null ? undefined : parseMeminfo(meminfo)
-  const load = Number(((await readText($, '/proc/loadavg')) ?? '').trim().split(/\s+/)[0])
+  const loadavg = await readText($, '/proc/loadavg')
+  const load = Number((loadavg ?? '').trim().split(/\s+/)[0])
+  const busy = loadavg !== null && Number.isFinite(load) && load >= 0 ? { busyCores: load } : {}
   const stats = wantDisks ? await readText($, '/proc/diskstats') : null
   const disks = stats === null ? {} : parseDiskstats(stats, await $.clock.now(), c.s.disks.map(d => d.id))
-  return { ...(mem ? { mem } : {}), disks, ...(stats !== null ? { listed: Object.keys(disks) } : {}), ...(Number.isFinite(load) && load > 0 ? { busyCores: load } : {}) }
+  return { ...(mem ? { mem } : {}), disks, ...(stats !== null ? { listed: Object.keys(disks) } : {}), ...busy }
 }
 
 /** The GPUs' memory and compute now. */
@@ -74,7 +78,7 @@ type Measured = { derived: Derived; raw: RawDisks; rawAt: number; peaks: Samples
  */
 async function measure(c: Ctx, $: EngineInterface, l: Layout, probes: ReadonlySet<Probe>, prev: Samples | null): Promise<Measured> {
   const wantDisks = probes.has('disk')
-  const first: Host = probes.has('ram') || wantDisks ? await readHost(c, $, l, wantDisks) : { disks: {} }
+  const first: Host = probes.has('ram') || probes.has('cpu') || wantDisks ? await readHost(c, $, l, wantDisks) : { disks: {} }
   const firstAt = await $.clock.now()
   const usable = prev?.raw && prev.rawAt !== undefined && firstAt - prev.rawAt <= RAW_MAX_AGE_MS && firstAt - prev.rawAt >= TWO_SHOT_MS ? prev.raw : undefined
   let raw = first.disks
@@ -146,6 +150,7 @@ const boundOf = (c: Ctx, id: string, cap: Capacity, mem: Memory | undefined) => 
   const kind = probeOf(id)
   if (kind === 'ram') { const total = mem?.total ?? cap.total ?? cap.cap; return { total, margin: (total * c.cfg.th.minFreeRamPercent) / PERCENT } }
   if (kind === 'vram') return { total: mem?.total ?? cap.total ?? cap.cap, margin: c.cfg.th.minFreeVramMiB }
+  if (kind === 'cpu') return { total: cap.total ?? cap.cap, margin: 0, noise: c.cfg.cpuMarginCores }
   return { total: cap.total ?? cap.cap, margin: 0 }
 }
 
@@ -158,6 +163,7 @@ const boundOf = (c: Ctx, id: string, cap: Capacity, mem: Memory | undefined) => 
 export async function probeUnavailable(c: Ctx, $: EngineInterface, l: Layout, id: string, s: Samples | null): Promise<boolean> {
   const kind = probeOf(id)
   if (kind === 'ram') return !l.isWindows && (await presence($, '/proc/meminfo')) === false
+  if (kind === 'cpu') return (l.isWindows && (s?.listed ?? []).includes(NO_CPU)) || (!l.isWindows && (await presence($, '/proc/loadavg')) === false)
   if (kind !== 'disk') return false
   if (!c.s.disks.some(d => d.id === id && d.media !== 'network')) return true
   if (s?.listed && !s.listed.includes(id)) return true
@@ -212,7 +218,7 @@ async function sampleTick(c: Ctx, $: EngineInterface, v: V2, caps: Readonly<Reco
   const leases = (await listDir($, v.leases)) ?? []
   const waiters = (await listDir($, v.base.waiters)) ?? []
   if (leases.length === 0 && !waiters.some(w => w.name.endsWith('.json'))) return
-  await takeSample(c, $, v, new Set<Probe>(['ram', 'vram', 'gpu', 'disk']), caps)
+  await takeSample(c, $, v, new Set<Probe>(['cpu', 'ram', 'vram', 'gpu', 'disk']), caps)
 }
 
 /** Starts the machine-wide sampler of this session (lease mode), unless it runs or the session ended; `caps` gives the bounds. */

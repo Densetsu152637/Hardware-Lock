@@ -85,11 +85,12 @@ The user's principle: "the allocation should be serial, but the share of the res
 **Invariant**, evaluated in one serial step per admission, for every resource `r` in the request:
 
 - Ledger: `Σ amounts of all active leases[r] + request[r] ≤ capacity[r]` (an exclusive lease counts as capacity).
-- Live, for measured `r` (ram, each GPU's vram, each disk, each GPU's compute), with `outside` as estimated below. The
+- Live, for measured `r` (ram, each GPU's vram, each disk, each GPU's compute, and since 0.4.1 cpu), with `outside` as estimated below. The
   clause therefore holds against the *estimated* outside use, not a proven bound:
   `outside[r] + Σ amounts of all active leases[r] + request[r] + margin[r] ≤ total[r]`.
   - For memory, `total` is physical RAM or the GPU's VRAM, and `margin` is `minFreeRamPercent` or `minFreeVramMiB`.
   - For utilizations, `total` is the ceiling (`diskMaxUtil`, `gpuMaxUtil`) and `margin` is 0.
+  - For cpu (0.4.1), `total` is cores × `cpuMaxUtil`/100, `margin` is 0, and outside busy cores up to `cpuMarginCores` count as noise (see 0.4.1 below).
   - `outside[r] = used[r] − realized[r]`, where `used = total − free` (or the measured load).
   - `realized[r] = clamp(used[r] − baseline[r], 0, Σ grants[r])` estimates what the active leases use now, so
     `outside[r] = max(baseline[r], used[r] − Σ grants[r])`. `baseline[r]` is outside use measured exactly over sample
@@ -130,7 +131,7 @@ Amounts are integers in base units.
 
 | Resource id | Unit | Capacity | Live gate |
 | - | - | - | - |
-| `cpu` | logical core | Windows `NumberOfLogicalProcessors` (summed), Linux `nproc`, macOS `sysctl -n hw.logicalcpu` | none (CPU load stays an advisory note) |
+| `cpu` | logical core | Windows `NumberOfLogicalProcessors` (summed), Linux `nproc`, macOS `sysctl -n hw.logicalcpu`, cut to `cpuMaxUtil` (default 100 %) | busy cores (0.4.1): Windows CPU % × cores, Linux 1-minute load average; outside use up to `cpuMarginCores` (0.5) counts as noise |
 | `ram` | MiB | total − reserve; reserve = `max(2048, total × minFreeRamPercent/100)` | free RAM − margin |
 | `vram`, `vram-<i>` | MiB | `nvidia-smi memory.total` of GPU i, minus `minFreeVramMiB` | that GPU's free VRAM − margin |
 | `gpu`, `gpu-<i>` | load unit, 100 per GPU | 100 × `gpuMaxUtil`/100 (default 100) | `utilization.gpu` of GPU i |
@@ -515,3 +516,15 @@ Readings the implementation chose where the design left room:
 - Overrun notes are reliable for memory (measured from the admission-time reading); for cpu and disk the baseline absorbs use beyond the grants.
 - The HDD seek penalty uses the learned read share of the classes involved; a class with none learned counts as not read-heavy.
 - Tests drive the protocol through the hooks with other sessions as files: the engine rewrites `$` inside the mod's functions, so tests cannot call them directly with several contexts.
+
+### 0.4.1: CPU in the live clause
+
+CPU is a measured resource like the others. Busy cores come from the Windows CPU load (percent × logical cores) or
+the Linux 1-minute load average; both are noisy (an instantaneous percentage, a lagging average). The clause for cpu is
+`max(0, outside − cpuMarginCores) + Σ grants + request ≤ cores × cpuMaxUtil / 100`, with `outside` estimated as for
+memory (`max(baseline, busy − Σ grants)`). The margin is applied as a noise allowance on measured outside use rather
+than as headroom added to the sum: added to the sum, it would refuse two `cargo build -j 8` on 16 idle cores (A1). The
+fresh-reading rule applies, re-checked inside the guard. Ledger-only only where no CPU probe can exist: a POSIX system
+without `/proc/loadavg`, or a Windows host query that answers without a CPU load (marked in `samples.json`); a failed
+sample queues. A job that demands no cpu never waits on CPU readings; an exclusive request skips the live clause.
+Learned cpu profiles use the same busy-core readings.

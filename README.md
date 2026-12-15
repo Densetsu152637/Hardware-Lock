@@ -47,7 +47,7 @@ The disk is that of the absolute paths in the command (every one, so a copy betw
 
 | Resource | Unit | Capacity |
 | - | - | - |
-| `cpu` | logical core | Windows `NumberOfLogicalProcessors` (summed), Linux `nproc`, macOS `sysctl hw.logicalcpu` |
+| `cpu` | logical core | Windows `NumberOfLogicalProcessors` (summed), Linux `nproc`, macOS `sysctl hw.logicalcpu`, cut to `cpuMaxUtil` %; measured as busy cores (Windows CPU % × cores, Linux load average), outside use up to `cpuMarginCores` counting as noise |
 | `ram` | MiB | total less a reserve of the larger of 2 GiB and `minFreeRamPercent` |
 | `vram`, `vram-<i>` | MiB | the GPU's `memory.total` (nvidia-smi) less `minFreeVramMiB` |
 | `gpu`, `gpu-<i>` | load unit (100 per GPU) | 100 × `gpuMaxUtil` % |
@@ -86,6 +86,8 @@ Set in the plugin's settings.
 | `adjustJobs` | `off` | `on`: rewrite builds without a job count to the count that fits (see above). |
 | `diskMaxUtil` | `95` | Lease mode: the disk load ceiling, percent. |
 | `gpuMaxUtil` | `100` | Lease mode: the GPU compute ceiling, percent. |
+| `cpuMaxUtil` | `100` | Lease mode: the CPU ceiling, percent of the logical cores. |
+| `cpuMarginCores` | `0.5` | Lease mode: busy cores of outside use treated as noise by the CPU live clause. |
 | `learn` | `on` | Lease mode: learn workload profiles from measurements. |
 | `minFreeRamPercent` | `10` | Lease mode: RAM kept free by admission (enforced). Mutex mode: note when less RAM than this is free. |
 | `minFreeVramMiB` | `1024` | Lease mode: VRAM kept free on each GPU (enforced). Mutex mode: note when the fullest GPU has less memory free. |
@@ -145,6 +147,7 @@ A 0.1.x lock (`~/.claude/hardware-lock/lock`) that is live (fresh heartbeat) cou
 - **Races that remain.** A heartbeat checks the record just before renaming its update in, but the check and the rename are two steps: if another session takes the lock over in between, the old holder's record can replace the new one's, and the new holder finds out at its next heartbeat that it lost the lock. A tombstone put back after a takeover race can find a new lock already created; the displaced holder then learns at its next heartbeat that it lost the lock. A holder frozen for over 2 minutes (a stopped process, not a sleeping machine) can lose a lock to a takeover. In lease mode, a bridge whose heartbeats stalled long enough for a 0.3 session to take its lock leaves both jobs running: the lease stays counted, nothing of the 0.3 session's is removed, and the overlap is told to the model and shown in `/hwlock status`. In every one of these cases a displaced holder is only told it lost the lock; a job it had already started is not stopped, so the two jobs overlap for as long as that job lasts, not just until the next heartbeat.
 - **Lease mode: outside use is estimated, not bounded.** The live clause counts `outside = max(baseline, used − Σ grants)`: outside growth during a lease is booked to the leases until `used − Σ grants` exceeds the baseline, so a later grant can overcommit memory (baseline 10 GiB, A granted 8 GiB using 2 GiB, outside grows to 20 GiB: B's 6 GiB passes). Mitigations: the margin, the fresh-reading rule, re-evaluation at every admission, learned peaks, and the status warning when measured use exceeds `baseline + Σ grants`.
 - **Lease mode: a holder can grow past its share after others are admitted.** Only the granted amounts are reserved; a names-only acquire takes a share, and a job that outgrows it can run short. Measured memory beyond a tool lease's share is told in its next tool answer and in status; acquire with `amounts` or `exclusive` for more. CPU and disk overruns are absorbed by the baseline and not reported.
+- **Lease mode: CPU readings are noisy.** Busy cores are an instantaneous Windows CPU percentage or a lagging Linux 1-minute load average; a short burst of another program can refuse a cpu lease, and a fresh burst after the reading can still overcommit the cores (CPU overcommit slows jobs, it does not crash them). Outside use up to `cpuMarginCores` is ignored as noise.
 - **Lease mode: estimates.** Priors, the HDD seek penalty and NVMe peaks are unmeasured estimates; NVMe random I/O is under-measured by the throughput share. Learning is slow when jobs rarely run alone (shared intervals only raise). A brief outside spike keeps the baseline high until an interval with no lease (`/hwlock profiles reset baseline` clears it). Windows sampling costs about a second of PowerShell per 8 s while leases or waiters exist. The macOS probes and the Windows perf-counter formulas were not checked on real hardware by the tests.
 - **Lease mode: a crash in an admission** blocks other admissions for at most 10 s plus one guard takeover; a holder that freezes between its commit and its check withdraws before its command runs.
 - **Clock jumps.** Staleness uses the wall clock; a session notices its own sleeps, not another process's clock being changed by hand.

@@ -12,7 +12,11 @@ export type Usage = Record<string, number>
 export type Request = { amounts: Usage; exclusive: readonly string[]; /** The unscaled priors of learned amounts, kept on the lease. */ priors?: Usage }
 
 /** One measured resource as the live clause sees it: its total (physical or ceiling), what is used now, the outside baseline and the margin kept free. */
-export type LiveReading = { total: number; used: number; baseline: number; margin: number }
+export type LiveReading = {
+  total: number; used: number; baseline: number; margin: number
+  /** CPU: measured outside use up to this much is noise and counts as none (load averages and instantaneous CPU % are noisy). */
+  noise?: number
+}
 
 /** Why a resource refused a request. */
 export type Shortfall = { id: string; reason: 'ledger' | 'live' | 'exclusive'; need: number; free: number }
@@ -82,7 +86,8 @@ const liveShort = (id: string, f: FitInput): Shortfall | null => {
   const active = f.used[id] ?? 0
   const sum = active + (f.claimed[id] ?? 0)
   const need = f.req.amounts[id] ?? 0
-  const room = r.total - r.margin - outsideOf(r, active) - sum
+  const outside = Math.max(outsideOf(r, active) - (r.noise ?? 0), 0)
+  const room = r.total - r.margin - outside - sum
   return need <= room ? null : { id, reason: 'live', need, free: Math.max(Math.floor(room), 0) }
 }
 
