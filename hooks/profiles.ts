@@ -2,8 +2,8 @@ import { kindOfId } from './demand'
 import type { Lease } from './records'
 
 // Learned per-workload profiles (docs/semaphores.md section 5): attribution of measured use to leases per sample interval
-// (solo: full samples; shared: raise-only), the p90 run value at release, the EWMA factor over the static prior, the
-// estimate with its floor, and the bounded store. Pure.
+// (solo: full samples; shared: raise-only), the run value at release (the peak for RAM, the p90 otherwise), the EWMA
+// factor over the static prior, the estimate with its floor, and the bounded store. Pure.
 
 /** One profile entry: the factor over the prior (EWMA), how many runs it has learned from, when, and the disk read share. */
 export type Entry = { f: number; n: number; at: number; r?: number }
@@ -28,8 +28,24 @@ const P90 = 0.9
 /** An empty store. */
 export const emptyProfiles = (): Profiles => ({ v: 1, entries: {} })
 
-/** The key of a class on a resource. */
-export const profileKey = (cls: string, id: string): string => `${cls}|${id}`
+/**
+ * Whether a resource learns from a run's peak rather than its p90: RAM, the owner's decision. A build's RAM comes in
+ * short link-phase peaks (a cargo test link wave reached 21 GB against a 14.7 GB lease learned from the p90); the p90
+ * of a run skips them, and running out of RAM is the failure leases exist to prevent.
+ */
+export const learnsPeak = (id: string): boolean => kindOfId(id) === 'ram'
+
+/** Suffix of a key learned from peaks (0.4.3): `cargo|ram@peak`. A 0.4.2 session keeps such entries but never reads them. */
+const PEAK_SUFFIX = '@peak'
+
+/** The key of a class on a resource: `class|id`, with `@peak` for a resource that learns peaks. */
+export const profileKey = (cls: string, id: string): string => `${cls}|${id}${learnsPeak(id) ? PEAK_SUFFIX : ''}`
+
+/** Whether a stored key is current: a peak-learning resource's key without `@peak` was learned from the p90 (before 0.4.3). */
+const isCurrentKey = (key: string): boolean => {
+  const id = key.slice(key.lastIndexOf('|') + 1)
+  return id.endsWith(PEAK_SUFFIX) || !learnsPeak(id)
+}
 
 /** Reads the store's text; a corrupt or foreign file reads as empty (and is rewritten by the next update). Never throws. */
 export const parseProfiles = (text: string): Profiles => {
@@ -44,6 +60,8 @@ export const parseProfiles = (text: string): Profiles => {
       const m = new Map(Object.entries(e))
       const fv = m.get('f'), n = m.get('n'), at = m.get('at'), r = m.get('r')
       if (typeof fv !== 'number' || !(fv > 0) || typeof n !== 'number' || typeof at !== 'number') return []
+      // A RAM entry learned from the p90 (before 0.4.3) is dropped: its class starts again from the prior.
+      if (!isCurrentKey(k)) return []
       return [[k, { f: fv, n, at, ...(typeof r === 'number' ? { r } : {}) }]]
     })) }
   } catch { return emptyProfiles() }
@@ -85,10 +103,14 @@ export const attribute = (a: { measured: number; baseline: number; estimate: num
 /** What a run teaches one profile entry: the run's factor over its prior, and whether only raise-only samples gave it. */
 export type Run = { key: string; factor: number; raiseOnly: boolean; readShare?: number }
 
-/** The run of a lease on one resource at release: the p90 of its samples over its prior; null with fewer than MIN_SAMPLES or no prior. */
+/**
+ * The run of a lease on one resource at release: the peak (RAM) or p90 of its samples over its prior; null with fewer
+ * than MIN_SAMPLES or no prior.
+ */
 export const runOf = (cls: string, id: string, t: Track, prior: number | undefined, readShare?: number): Run | null => {
   if (t.values.length < MIN_SAMPLES || !prior || prior <= 0) return null
-  return { key: profileKey(cls, id), factor: p90(t.values) / prior, raiseOnly: t.raiseOnly.every(Boolean), ...(readShare !== undefined ? { readShare } : {}) }
+  const value = learnsPeak(id) ? Math.max(...t.values) : p90(t.values)
+  return { key: profileKey(cls, id), factor: value / prior, raiseOnly: t.raiseOnly.every(Boolean), ...(readShare !== undefined ? { readShare } : {}) }
 }
 
 /** The store after one run: the entry's factor moved by EWMA (a raise-only run never lowers it), bounded to MAX_ENTRIES. */

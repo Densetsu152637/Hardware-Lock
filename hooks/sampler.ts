@@ -224,7 +224,7 @@ export async function resetBaseline($: EngineInterface, v: V2): Promise<boolean>
 }
 
 /** How often the sampler looks, and how old the file must be before it samples. */
-const SAMPLE_EVERY_MS = 8_000
+export const SAMPLE_EVERY_MS = 8_000
 const SAMPLE_STALE_MS = 6_000
 
 /** One sampler tick: when the file is older than SAMPLE_STALE_MS and some lease or waiter exists on the machine, samples every probe. */

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.3
+
+- RAM leases are sized for the peak of a run, not its 90th percentile: a `cargo test -j 8` link wave reached about 21 GB against a 14.7 GB lease learned from the p90, which skips link-phase spikes. A ram profile now learns each run's highest sample, with the same 1.2 headroom and 0.5 floor; cpu, disk and GPU keep the p90.
+- Holders learn from the newest machine sample every 8 s instead of only at their 30 s heartbeat, which saw about one sample in four.
+- An interval is not learned when a lease its sample saw has been released since: that lease's use was booked to the leases left.
+- RAM profiles are stored under `class|ram@peak`; entries learned from the p90 (`class|ram`) are dropped on read, so those classes use their prior until three new runs are learned. Sessions still on 0.4.2 keep the new entries but never read them.
+
 ## 0.4.2
 
 - Lease mode no longer starves waiters while capacity is free. A job using far beyond its grant (cargo granted 6 cores running on all 24) raised the outside baseline, which then stayed up for as long as any lease on the resource ran. Loads (cpu, disk, GPU compute) now take outside use from the fresh reading, minus the grants of the leases that reading already saw (a grant committed after it counts in full, so back-to-back admissions cannot overcommit); the baseline decays at every sample, also during leases, and memory's never under the outside use measured with no lease (itself capped at the measured use), so the late-growth case still refuses.
