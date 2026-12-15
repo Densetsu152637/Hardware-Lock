@@ -33,7 +33,7 @@ type Args<E extends EventName> = Parameters<Hook<E>>
  * lock work still running gives back what it takes (the generation moves on). The pane's timer stops too.
  */
 export const resetCtx = (c: Ctx) => {
-  c.s.heartbeat?.cancel(); c.s.poll?.cancel(); c.s.ticker?.cancel(); c.s.leaseBeat?.cancel(); c.s.sampler?.cancel()
+  c.s.heartbeat?.cancel(); c.s.poll?.cancel(); c.s.ticker?.cancel(); c.s.leaseBeat?.cancel(); c.s.learnBeat?.cancel(); c.s.sampler?.cancel()
   c.generation++
   c.s = freshState()
   c.layoutCache = null
@@ -178,6 +178,7 @@ export async function onSessionEnd(c: Ctx, $: EngineInterface, e: Args<'session.
   c.s.ended = true
   c.s.heartbeat?.cancel(); c.s.heartbeat = null
   c.s.leaseBeat?.cancel(); c.s.leaseBeat = null
+  c.s.learnBeat?.cancel(); c.s.learnBeat = null
   stopSampler(c)
   stopPoll(c)
   c.s.holds.clear()

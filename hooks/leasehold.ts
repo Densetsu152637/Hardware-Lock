@@ -13,6 +13,7 @@ import { beatBridge, bridgeIdsFor, ensureBridge, isBridge, renewBridge, sweepBri
 import type { Owner } from './records'
 import { setStatus } from './panelive'
 import { attributeLeases, learnRuns, runsOf } from './profilesio'
+import { SAMPLE_EVERY_MS } from './sampler'
 import type { Run } from './profiles'
 import { serial } from './state'
 import type { Ctx, LeaseHold } from './state'
@@ -42,7 +43,7 @@ export const coveringLease = (c: Ctx, who: Who, ids: readonly string[]): LeaseHo
 
 /** Stops the lease heartbeat when this session holds no lease. */
 export function stopLeaseBeatIfIdle(c: Ctx) {
-  if (c.s.leases.size === 0) { c.s.leaseBeat?.cancel(); c.s.leaseBeat = null }
+  if (c.s.leases.size === 0) { c.s.leaseBeat?.cancel(); c.s.leaseBeat = null; c.s.learnBeat?.cancel(); c.s.learnBeat = null }
 }
 
 /** Forgets leases this session lost (reclaimed, or a 0.3 session took a resource), and tells the model. */
@@ -192,9 +193,23 @@ async function beatLeases(c: Ctx, $: EngineInterface) {
   } catch { /* the next beat tries again; a lease stale for 2 minutes is reclaimed by others */ }
 }
 
-/** Starts the lease heartbeat (every HEARTBEAT_MS, on the lock chain so it cannot undo a conversion), unless it runs or the session ended. */
+/**
+ * One learning tick: attributes the newest machine sample to this session's leases. Samples come every SAMPLE_EVERY_MS;
+ * learning only at the 30 s heartbeat saw about one in four, and a RAM run learns its peak, which falls between them.
+ */
+async function learnTick(c: Ctx, $: EngineInterface) {
+  if (c.s.ended || c.s.leases.size === 0) return
+  try { await attributeLeases(c, $, v2Of(await layout(c, $))) } catch { /* the next tick tries again */ }
+}
+
+/**
+ * Starts the lease heartbeat (every HEARTBEAT_MS) and the learning tick (every SAMPLE_EVERY_MS), both on the lock chain
+ * so they cannot undo a conversion or race a release, unless they run or the session ended.
+ */
 export function ensureLeaseBeat(c: Ctx, $: EngineInterface) {
-  if (!c.s.leaseBeat && !c.s.ended) c.s.leaseBeat = $.clock.every(HEARTBEAT_MS, () => { void serial(c, () => beatLeases(c, $)).catch(() => undefined) })
+  if (c.s.ended) return
+  if (!c.s.leaseBeat) c.s.leaseBeat = $.clock.every(HEARTBEAT_MS, () => { void serial(c, () => beatLeases(c, $)).catch(() => undefined) })
+  if (!c.s.learnBeat && c.cfg.learn) c.s.learnBeat = $.clock.every(SAMPLE_EVERY_MS, () => { void serial(c, () => learnTick(c, $)).catch(() => undefined) })
 }
 
 /** The session ends: each lease's directory is renamed away once (no guard, no retry); tombstones and bridges are left to others. Never throws. */

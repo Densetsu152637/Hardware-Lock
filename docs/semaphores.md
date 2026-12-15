@@ -257,8 +257,9 @@ outside the guard, and the 60 s cache stays for the advisory note only.
 ## 5. Learning profiles (all resources)
 
 **Attribution** happens per sample interval `[prev.at, at]` and per resource (each disk, each GPU's compute and VRAM, ram,
-cpu). The lease holder's own session does it at its 30 s heartbeat; it reads `samples.json` and the lease list, with no
-spawns.
+cpu). The lease holder's own session does it at every sampler period (8 s, since 0.4.3; before, only at its 30 s
+heartbeat, which saw about one sample in four), and again at the heartbeat; each sample counts once per lease. It reads
+`samples.json` and the lease list, with no spawns.
 
 - **Solo interval**: exactly one live lease had demand on the resource for the whole interval, and no live 0.3 lock is on
   it. The lease records `measured − baseline` as a full sample. For memory, the baseline is the reading taken at its
@@ -267,7 +268,9 @@ spawns.
   `estimate × (measured − baseline) / Σ estimates`. Otherwise it records nothing. Shared intervals can raise estimates
   but never lower them.
 
-**Update**: at release, a lease with at least 2 samples computes its run value, the p90 of its samples. It then updates
+**Update**: at release, a lease with at least 2 samples computes its run value: the peak of its samples for ram, the p90
+for every other resource (0.4.3, the owner's decision: a build's RAM comes in short link-phase peaks the p90 skips). It
+then updates
 its profile entry **under the guard** (release takes the guard for bridges anyway; when the guard is unavailable the
 update is dropped, not queued).
 
@@ -278,7 +281,9 @@ update is dropped, not queued).
   compute, and 0.5 for ram and vram (an under-estimate there risks OOM). Capped at capacity.
 - Exclusive classes are never learned down.
 
-**Store**: `v2/profiles.json`, `{ v: 1, entries: { key: { f, n, at } } }`, at most 256 entries (the least recently
+**Store**: `v2/profiles.json`, `{ v: 1, entries: { key: { f, n, at, r?, s? } } }` (`r` a disk's read share, `s: 'peak'`
+on ram entries learned from peaks; a ram entry without it was learned from the p90 before 0.4.3 and is dropped on
+read, so its class starts again from the prior), at most 256 entries (the least recently
 updated are dropped), written by read-modify-write under the guard with tmp + `move /y`, so updates are atomic and
 shared by every session. `learn` (on/off) turns it off; `/hwlock profiles` shows the entries and
 `/hwlock profiles reset [class]` clears them. A corrupt file is read as empty and rewritten.
@@ -548,6 +553,15 @@ one, or a POSIX system without `/proc/stat`. A failed sample (no answer, unparsa
 is never a missing probe and never marks one: cpu requests (and, on an unparsable answer, disk requests) queue until a
 fresh reading. A job that demands no cpu never waits on CPU readings; an exclusive request skips the live clause.
 Learned cpu profiles use the same busy-core readings.
+
+### 0.4.3: RAM leases sized at the peak
+
+A `cargo test -j 8` link wave peaked at about 21 GB against a 14.7 GB RAM lease: the lease came from a profile learned
+from the p90 of each run, which skips link-phase peaks lasting seconds, and attribution ran only at the 30 s heartbeat,
+so most samples were never seen. Running out of RAM is what leases exist to prevent, so ram runs now learn their peak
+sample (with the same 1.2 headroom and 0.5 floor), holders attribute every machine sample (every 8 s), and ram entries
+learned from the p90 are dropped. A spike shorter than the 8 s sampling period can still be missed; the live clause
+counts any overshoot it does see as outside use and refuses new jobs while it lasts.
 
 ### 0.4.2: waiter starvation
 

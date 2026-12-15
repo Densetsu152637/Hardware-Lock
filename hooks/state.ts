@@ -110,6 +110,8 @@ export const freshState = () => ({
   probesWorked: new Set<string>(),
   /** Lease mode: the lease heartbeat timer. */
   leaseBeat: null as Timer | null,
+  /** Lease mode: the learning timer, attributing each machine sample to this session's leases (every SAMPLE_EVERY_MS). */
+  learnBeat: null as Timer | null,
   /** Lease mode: the resources a sample has measured on this machine: one that never was is judged on the ledger alone. */
   measuredIds: new Set<string>(),
   /** Lease mode: what this session has attributed to each of its leases, by lease id. */
