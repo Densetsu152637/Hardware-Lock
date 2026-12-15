@@ -1,7 +1,10 @@
 import type { EngineInterface } from 'claude-code'
 
+import { ownerKeyOf } from './logic'
 import type { Layout, Who } from './logic'
-import type { Amount, Lease, Owner } from './records'
+import type { Amount, Lease, Owner, Waiter } from './records'
+import { readWaitersSettled } from './waiterfs'
+import { claimsOf } from './queueclaims'
 import { resLayout, snapshot } from './lockfs'
 import { holderOf, legacyHolder } from './judge'
 import { v2Of } from './ledgerguard'
@@ -23,13 +26,17 @@ import type { Ctx } from './state'
 // readings, the 0.3 locks and the absent bridges; then the serial step decides against the ledger and the live clause.
 
 /** What an admission asks: the owner, the resource ids its job needs, what it wants of them, the lease's fields, the deadline and a lease it replaces. */
-export type AdmitAsk = { who: Who; ids: readonly string[]; want: Want; info: Omit<LeaseInfo, 'class'> & { class?: string }; deadline: number; replaces?: string; claimed?: Usage }
+export type AdmitAsk = {
+  who: Who; ids: readonly string[]; want: Want; info: Omit<LeaseInfo, 'class'> & { class?: string }; deadline: number; replaces?: string
+  /** Resources the owner holds under a pinned tool lease: aged waiters' claims on them are waived (F7). */
+  exempt?: readonly string[]
+}
 
 /** What an admission came to. */
 export type AdmitResult =
   | { ok: true; name: string; lease: Lease; bridges: BridgeRef[]; ledgerOnly: string[] }
   /** Refused: the shortfalls, the leases active then (holders), and 0.3 or 0.1 locks that refused it. */
-  | { ok: false; kind: 'refused'; short: Shortfall[]; active: Lease[]; locks: LockHeld[]; caps: Record<string, Capacity>; fitsWith?: number; asked: Record<string, Amount> }
+  | { ok: false; kind: 'refused'; short: Shortfall[]; active: Lease[]; locks: LockHeld[]; caps: Record<string, Capacity>; fitsWith?: number; asked: Record<string, Amount>; claimants?: Record<string, Waiter> }
   /** Not decided now: no guard in time, a lease unreadable, or a reading missing; the owner may queue. */
   | { ok: false; kind: 'busy'; why: string; waiting?: string[]; asked?: Record<string, Amount> }
 
@@ -55,7 +62,7 @@ async function precreate(c: Ctx, $: EngineInterface, l: Layout, ids: readonly st
 }
 
 /** The fit of a plan against the active leases: fixed, or the largest elastic count that fits (with the request it gives). */
-const decideWith = (plan: Plan, f: { used: Usage; claimed: Usage; caps: Record<string, Capacity>; live: Record<string, LiveReading> }): { fit: Fit; req?: Request; jobs?: number } => {
+const decideWith = (plan: Plan, f: { used: Usage; claimed: Readonly<Usage>; caps: Record<string, Capacity>; live: Record<string, LiveReading> }): { fit: Fit; req?: Request; jobs?: number } => {
   const check = (req: Request) => fits({ req, used: f.used, claimed: f.claimed, caps: f.caps, live: f.live })
   if (plan.elastic) {
     const { lo, hi, at } = plan.elastic
@@ -83,13 +90,13 @@ export const askedOf = (plan: Plan): Record<string, Amount> => {
 }
 
 /** The admission's answer from its serial step. */
-const answerOf = (step: StepResult, plan: Plan, caps: Record<string, Capacity>, ledgerOnly: string[], locks: LockHeld[]): AdmitResult => {
+const answerOf = (step: StepResult, plan: Plan, caps: Record<string, Capacity>, ledgerOnly: string[], locks: LockHeld[], claimants: Record<string, Waiter>): AdmitResult => {
   const asked = askedOf(plan)
   if (step.ok) return { ok: true, name: step.name, lease: step.lease, bridges: step.bridges, ledgerOnly }
   if (step.kind === 'busy') return { ok: false, kind: 'busy', why: step.why, asked }
   if (step.kind === 'locked') return { ok: false, kind: 'refused', short: [], active: [], locks: step.held, caps, asked }
   const active = step.active.map(e => e.lease)
-  return { ok: false, kind: 'refused', short: step.short, active, locks, caps, asked, fitsWith: fitsWithOf(plan, ledgerUsed(active, caps, locks.map(x => x.id)), caps) }
+  return { ok: false, kind: 'refused', short: step.short, active, locks, caps, asked, claimants, fitsWith: fitsWithOf(plan, ledgerUsed(active, caps, locks.map(x => x.id)), caps) }
 }
 
 /**
@@ -106,18 +113,23 @@ export async function admit(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk
   if (legacy) return { ok: false, kind: 'refused', short: [], active: [], locks: plan.ids.map(id => ({ id, holder: legacy })), caps, asked: askedOf(plan) }
   const inputs = await liveFor(c, $, v, plan.ids, caps)
   if (inputs.waiting.length > 0) return { ok: false, kind: 'busy', why: 'waiting for a reading', waiting: inputs.waiting, asked: askedOf(plan) }
+  const list = await readWaitersSettled($, l, now)
+  if (list.kind === 'failed') return { ok: false, kind: 'busy', why: 'the waiting list could not be read', asked: askedOf(plan) }
   const old = await lockedByOld(c, $, l, plan.ids, now)
   const locks: LockHeld[] = old.map(o => ({ id: o.id, holder: o.holder }))
   const bridgeIds = bridgeIdsFor(plan.ids)
   const holders = holdersText(ask.who, ask.info.hardware)
   const precreated = await precreate(c, $, l, bridgeIds, holders)
+  let claimants: Record<string, Waiter> = {}
   const decide = (active: readonly Lease[]): Decided => {
     const used = ledgerUsed(active, caps, old.map(o => o.id))
-    const d = decideWith(plan, { used, claimed: ask.claimed ?? {}, caps, live: inputs.live })
+    const claims = claimsOf({ waiters: list.waiters, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps, exempt: ask.exempt ?? [] })
+    claimants = claims.by
+    const d = decideWith(plan, { used, claimed: claims.claimed, caps, live: inputs.live })
     if (!d.fit.ok || !d.req) return { ok: false, short: d.fit.ok ? [] : d.fit.short }
     return { ok: true, grant: { amounts: d.req.amounts, exclusive: [...d.req.exclusive], ...(d.jobs !== undefined ? { jobs: d.jobs } : {}) } }
   }
   const info: LeaseInfo = { ...ask.info, class: ask.info.class ?? plan.cls }
   const step = await admitStep(c, $, v, { who: ask.who, deadline: ask.deadline, info, bridgeIds, holders, precreated, ...(ask.replaces ? { replaces: ask.replaces } : {}) }, decide)
-  return answerOf(step, plan, caps, inputs.ledgerOnly, locks)
+  return answerOf(step, plan, caps, inputs.ledgerOnly, locks, claimants)
 }

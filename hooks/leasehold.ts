@@ -155,6 +155,8 @@ async function beatLeases(c: Ctx, $: EngineInterface) {
     const now = await $.clock.now()
     tick(c, now)
     const v = v2Of(await layout(c, $))
+    // A reservation nobody used by its time is released.
+    for (const h of [...c.s.leases.values()].filter(x => x.lease.kind === 'reservation' && x.refs === 0 && now > x.lease.reservedUntil)) await releaseLeaseNow(c, $, h)
     const gone = await beatRecords(c, $, v, now)
     const bridgeLost = await beatBridges(c, $, v)
     for (const h of bridgeLost) await removeLeaseDir($, v, h.name, 'lost')

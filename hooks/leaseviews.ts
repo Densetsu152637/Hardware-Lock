@@ -1,5 +1,5 @@
 import type { HeldView } from './logic'
-import type { Lease, Owner } from './records'
+import type { Lease, Owner, Waiter } from './records'
 import type { Shortfall } from './ledger'
 import type { Capacity } from './capacity'
 import type { LockHeld } from './admitcore'
@@ -26,10 +26,12 @@ export const shortText = (s: Shortfall, cap: Capacity | undefined): string => {
 }
 
 /** The views of a refusal: each short resource with its largest holder (or why, when no lease explains it), and each old lock with its holder. */
-export const heldViewsOf = (refused: { short: readonly Shortfall[]; active: readonly Lease[]; locks: readonly LockHeld[]; caps: Readonly<Record<string, Capacity>> }): HeldView[] => {
+export const heldViewsOf = (refused: { short: readonly Shortfall[]; active: readonly Lease[]; locks: readonly LockHeld[]; caps: Readonly<Record<string, Capacity>>; claimants?: Readonly<Record<string, Waiter>> }): HeldView[] => {
   const locked = new Set(refused.locks.map(x => x.id))
   const fromShort = refused.short.filter(s => !locked.has(s.id)).map((s): HeldView => {
     const top = holdersOn(refused.active, s.id)[0]
+    const claimant = refused.claimants?.[s.id]
+    if (claimant && s.reason !== 'live') return { resource: s.id, holder: null, queuedFor: claimant }
     return { resource: s.id, holder: top ? ownerOfLease(top) : null, note: shortText(s, refused.caps[s.id]) }
   })
   const fromLocks = refused.locks.map((x): HeldView => ({ resource: x.id, holder: x.holder }))

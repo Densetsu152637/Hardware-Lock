@@ -78,3 +78,24 @@ export const planOf = (want: Want, ids: readonly string[], caps: Readonly<Record
   }
   return { ids: all, cls, fixed: requestOf(withIds(fixedAmounts), caps) }
 }
+
+/** Whether a request fits inside what a lease holds: every resource it asks is held, at least as much (whole where it asks whole). */
+const inside = (r: Request, held: { amounts: Readonly<Record<string, number>>; exclusive: readonly string[] }): boolean =>
+  Object.entries(r.amounts).every(([id, n]) => {
+    const has = held.amounts[id]
+    return has !== undefined && (r.exclusive.includes(id) ? held.exclusive.includes(id) : n <= has)
+  })
+
+/**
+ * The request of a plan that fits inside a reservation, to convert it in place: the fixed request, or the largest elastic
+ * count that fits; null when the plan needs more than was reserved (it is then admitted under the guard instead).
+ */
+export const fitInto = (plan: Plan, held: { amounts: Readonly<Record<string, number>>; exclusive: readonly string[] }): { req: Request; jobs?: number } | null => {
+  if (plan.fixed) return inside(plan.fixed, held) ? { req: plan.fixed } : null
+  if (!plan.elastic) return null
+  for (let j = plan.elastic.hi; j >= plan.elastic.lo; j--) {
+    const req = plan.elastic.at(j)
+    if (inside(req, held)) return { req, jobs: j }
+  }
+  return null
+}

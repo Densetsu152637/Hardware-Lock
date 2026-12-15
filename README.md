@@ -158,6 +158,7 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `leasetool.ts` | Lease mode: the tool's acquire and release, and `/hwlock break` of leases. |
 | `leaseviews.ts` | Lease mode: refusals and holders as the texts and answers show them. |
 | `shelljob.ts` | What both shell guard paths share: the job, refusal text and queueing, advisory notes. |
+| `queueclaims.ts` | Lease mode: what waiters ahead claim (servable or aged; a 0.3 waiter wants its resources whole). |
 | `capacity.ts` | Lease mode: the capacity of each resource and reading the machine's cores and memory. |
 
 ### Manual two-session smoke check (Windows)
