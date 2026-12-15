@@ -1,7 +1,8 @@
 import type { EngineInterface } from 'claude-code'
 
+import type { Amount, Owner, Waiter } from './records'
 import { DEFAULT_EXPECTED_MIN, POLL_MS, QUEUE_SCAN, STALE_MS, freedNote, freedPrompt, ownerKeyOf, queueOf } from './logic'
-import type { Owner, Waiter, Who } from './logic'
+import type { Who } from './logic'
 import { agentNameOf, agentRunning } from './agents'
 import { TOAST_MS, note, settleWithin, toast } from './io'
 import { layout, resLayout, snapshot, sweepTombs } from './lockfs'
@@ -9,6 +10,13 @@ import { coveringHold, holderOf, legacyHolder, tick } from './judge'
 import { dequeue, dropWaiter, readWaiters, readWaitersSettled, touchWaiter, waiterRecord } from './waiterfs'
 import { setStatus } from './panelive'
 import { releaseHold } from './holds'
+import { releaseLease } from './leasehold'
+import { reserveLease } from './leaseclaim'
+import { capacitiesFor } from './machine'
+import { scanLeases } from './leasefs'
+import { v2Of } from './ledgerguard'
+import { fits, ledgerUsed } from './ledger'
+import { claimsOf, waiterRequest } from './queueclaims'
 import { acquireSetNow, claimsByAge, servable } from './acquire-set'
 import type { SetResult } from './acquire-set'
 import { holdKey, serial, waiterSerial } from './state'
@@ -16,8 +24,11 @@ import type { Ctx, Look, Wait } from './state'
 
 // Waiting in line: queueing an owner, polling for its set, reserving it when it is first and free, and waking the owner.
 
+/** How long a lease-mode poll waits for the guard to commit a reservation. */
+const RESERVE_GUARD_MS = 4_000
+
 /** What an owner queues for: the set, and the label and reason the others read. */
-export type QueueAsk = { who: Who; ids: string[]; hardware: string; reason: string }
+export type QueueAsk = { who: Who; ids: string[]; hardware: string; reason: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount> }
 
 /** One poll's look at the locks: their layout and time, the waiting list read, and the live 0.1.x holder if any. */
 type Round = Look & { all: readonly Waiter[]; legacy: Owner | null }
@@ -38,7 +49,7 @@ async function queueOwner(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk)
   const key = ownerKeyOf(who)
   const registeredAt = c.s.waits.get(key)?.registeredAt ?? (await registeredOnDisk($, look, key))
   // Read the line again after the awaits: a queueing of the same owner meanwhile keeps its place.
-  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, agentName: await agentNameOf(c, $, who.agentId) }
+  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}) }
   c.s.waits.set(key, wait)
   startPoll(c, $)
   setStatus(c, $)
@@ -130,6 +141,37 @@ async function pollWait(c: Ctx, $: EngineInterface, round: Round, key: string, w
   await deliver(c, $, wait)
 }
 
+/** Whether a lease-mode wait fits now on the ledger, behind the waiters ahead of it (a read: no guard, stale leases skipped). */
+async function leaseWaitFits(c: Ctx, $: EngineInterface, round: Round, key: string, wait: Wait): Promise<boolean> {
+  const caps = await capacitiesFor(c, $, round.l, wait.resources)
+  const scan = await scanLeases(c, $, v2Of(round.l), round.now, false)
+  if (scan.kind === 'failed') return false
+  const used = ledgerUsed(scan.active.map(e => e.lease), caps, [])
+  const exempt = [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind === 'tool' && ownerKeyOf(h.who) === key).flatMap(h => Object.keys(h.lease.amounts))
+  const claims = claimsOf({ waiters: round.all, me: key, ids: wait.resources, now: round.now, used, caps, exempt })
+  return fits({ req: waiterRequest(waiterRecord(wait, round.now), caps), used, claimed: claims.claimed, caps, live: {} }).ok
+}
+
+/** One lease-mode poll for one wait: when its demand fits behind the waiters ahead, a reservation lease is committed for it under the guard (F8), and it is told. */
+async function pollLeaseWait(c: Ctx, $: EngineInterface, round: Round, key: string, wait: Wait) {
+  const { l, now } = round
+  if (round.legacy !== null || !(await leaseWaitFits(c, $, round, key, wait))) { await touchWaiter(c, $, l, key, wait, now); return }
+  if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) { await dequeue(c, $, l, key, wait); return }
+  const got = await reserveLease(c, $, {
+    who: wait.who, ids: wait.resources, hardware: wait.hardware, reason: wait.reason, minutes: DEFAULT_EXPECTED_MIN, shared: false, deadline: now + RESERVE_GUARD_MS,
+    want: { kind: 'tool', amounts: wait.amounts ?? {}, exclusive: wait.amounts === undefined, shares: c.cfg.shares },
+  })
+  if (!got.ok) { await touchWaiter(c, $, l, key, wait, now); return }
+  if (c.s.waits.get(key) !== wait || (wait.who.agentId && !(await agentRunning($, wait.who.agentId)))) {
+    await releaseLease(c, $, got.hold).catch(() => false)
+    await dequeue(c, $, l, key, wait)
+    return
+  }
+  await dequeue(c, $, l, key, wait)
+  toast($, `The hardware is free (${wait.resources.join(', ')}) and reserved for you (Hardware Lock).`, TOAST_MS)
+  await deliver(c, $, wait)
+}
+
 async function pollOnce(c: Ctx, $: EngineInterface) {
   if (c.s.polling || c.s.waits.size === 0 || c.s.ended) return
   c.s.polling = true
@@ -143,7 +185,8 @@ async function pollOnce(c: Ctx, $: EngineInterface) {
     const round: Round = { l, now, all: list.waiters, legacy: await legacyHolder(c, $, l) }
     for (const [key, wait] of [...c.s.waits]) {
       if (c.generation !== gen) return
-      await pollWait(c, $, round, key, wait)
+      if (c.cfg.lockModel === 'leases') await pollLeaseWait(c, $, round, key, wait)
+      else await pollWait(c, $, round, key, wait)
     }
     if (c.s.waits.size === 0) stopPoll(c)
     setStatus(c, $)
@@ -202,6 +245,7 @@ export function leaveQueueOnRelease(c: Ctx, $: EngineInterface, look: Look, who:
 /** Frees everything a subagent holds and takes it out of the queue: it has ended. Rejects when the lock folder cannot be had. */
 export async function releaseAgent(c: Ctx, $: EngineInterface, agentId: string) {
   const l = await layout(c, $)
+  for (const h of [...c.s.leases.values()].filter(x => x.who.agentId === agentId)) await releaseLease(c, $, h)
   for (const h of [...c.s.holds.values()].filter(x => x.who.agentId === agentId)) await releaseHold(c, $, h, { kind: 'owner-gone' })
   for (const [key, w] of [...c.s.waits]) {
     if (w.who.agentId === agentId) await dequeue(c, $, l, key, w)

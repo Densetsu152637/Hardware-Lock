@@ -1,7 +1,9 @@
 import type { EngineInterface } from 'claude-code'
 
-import { isStale, mkdirArgv, moveArgv, ownerKeyOf, removeDirArgv, unknownOwner } from './logic'
-import type { Layout, Owner, Who } from './logic'
+import { unknownOwner } from './records'
+import type { Owner } from './records'
+import { isStale, mkdirArgv, moveArgv, ownerKeyOf, removeDirArgv } from './logic'
+import type { Layout, Who } from './logic'
 import { agentNameOf } from './agents'
 import { exists, mtimeOf, rand, run } from './io'
 import { moveLock, ownerIn, placeOwner, readOwner, readOwnerSettled, snapshot, tombPath } from './lockfs'

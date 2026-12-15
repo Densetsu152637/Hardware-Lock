@@ -1,8 +1,11 @@
 import type { EngineInterface, EventName, EventResult, Hook, PluginOptions } from 'claude-code'
 
-import { POLL_MS, ownerKeyOf, parseWaiter, waiterPath } from './logic'
+import { parseWaiter } from './records'
+import { POLL_MS, ownerKeyOf, waiterPath } from './logic'
 import type { Who } from './logic'
 import { compileRules, parseUserRules } from './resources'
+import { parseShares } from './demand'
+import { parseCapacityOption } from './capacity'
 import { PANE, REFRESH_KEY, RELEASE_PREFIX } from './pane'
 import { TOAST_BRIEF_MS, TOAST_ERROR_MS, TOAST_WARN_MS, exists, listDir, messageOf, numberOption, toast } from './io'
 import { layout, readOwner, releaseLock, resLayout, snapshot } from './lockfs'
@@ -12,8 +15,13 @@ import { detectDisks } from './probes'
 import { refreshPane, setStatus, startPane, stopPane } from './panelive'
 import { ensureHeartbeat, releaseHold } from './holds'
 import { releaseAgent, startPoll, stopPoll } from './waiting'
-import { TOOL_DESCRIPTION, TOOL_SCHEMA } from './tool'
-import { COMMAND, DEFAULT_THRESHOLDS, freshState, holdKey } from './state'
+import { endLeases, ensureLeaseBeat, shrinkLease } from './leasehold'
+import { stopSampler } from './sampler'
+import { scanLeases } from './leasefs'
+import { v2Of } from './ledgerguard'
+import { bridgeIdsFor } from './bridge'
+import { TOOL_DESCRIPTION, TOOL_DESCRIPTION_LEASES, TOOL_SCHEMA } from './toolviews'
+import { COMMAND, DEFAULT_THRESHOLDS, LEASE_DEFAULTS, freshState, holdKey } from './state'
 import type { Ctx, Look } from './state'
 
 // The session's life: register (a reset and the options), session start and end, turns, and the pane's buttons.
@@ -25,7 +33,7 @@ type Args<E extends EventName> = Parameters<Hook<E>>
  * lock work still running gives back what it takes (the generation moves on). The pane's timer stops too.
  */
 export const resetCtx = (c: Ctx) => {
-  c.s.heartbeat?.cancel(); c.s.poll?.cancel(); c.s.ticker?.cancel()
+  c.s.heartbeat?.cancel(); c.s.poll?.cancel(); c.s.ticker?.cancel(); c.s.leaseBeat?.cancel(); c.s.sampler?.cancel()
   c.generation++
   c.s = freshState()
   c.layoutCache = null
@@ -34,14 +42,33 @@ export const resetCtx = (c: Ctx) => {
   c.pane.busy = false
 }
 
-/** Reads the mod's options into the Ctx: enforce, lockBuilds, resourcePatterns (invalid entries kept to report), lockRoot and the load thresholds. */
+/** A percentage option from 1 to 100, else `fallback`. */
+const percentOption = (v: unknown, fallback: number): number => {
+  const n = numberOption(v, fallback)
+  return n >= 1 && n <= 100 ? n : fallback
+}
+
+/**
+ * Reads the mod's options into the Ctx: enforce, lockBuilds, resourcePatterns (invalid entries kept to report), lockRoot,
+ * the load thresholds (enforced margins in lease mode), and the lease-mode options: lockModel, capacity, defaultShares,
+ * adjustJobs, diskMaxUtil, gpuMaxUtil and learn.
+ */
 export const applyOptions = (c: Ctx, options: PluginOptions) => {
   const enforce = String(options.enforce ?? 'deny')
   c.cfg.enforce = enforce === 'warn' || enforce === 'off' ? enforce : 'deny'
   c.cfg.builds = String(options.lockBuilds ?? 'on') !== 'off'
   const user = parseUserRules(String(options.resourcePatterns ?? ''))
   c.cfg.rules = compileRules(user.rules)
-  c.cfg.invalid = user.invalid
+  const caps = parseCapacityOption(String(options.capacity ?? ''))
+  const shares = parseShares(String(options.defaultShares ?? ''))
+  c.cfg.invalid = [...user.invalid, ...caps.invalid, ...shares.invalid]
+  c.cfg.capacity = caps.overrides
+  c.cfg.shares = shares.shares
+  c.cfg.lockModel = String(options.lockModel ?? LEASE_DEFAULTS.lockModel) === 'leases' ? 'leases' : 'mutex'
+  c.cfg.adjustJobs = String(options.adjustJobs ?? 'off') === 'on'
+  c.cfg.learn = String(options.learn ?? 'on') !== 'off'
+  c.cfg.diskMaxUtil = percentOption(options.diskMaxUtil, LEASE_DEFAULTS.diskMaxUtil)
+  c.cfg.gpuMaxUtil = percentOption(options.gpuMaxUtil, LEASE_DEFAULTS.gpuMaxUtil)
   c.cfg.lockRoot = String(options.lockRoot ?? '').trim()
   c.cfg.th = {
     minFreeRamPercent: numberOption(options.minFreeRamPercent, DEFAULT_THRESHOLDS.minFreeRamPercent),
@@ -65,6 +92,17 @@ async function restoreHolds(c: Ctx, $: EngineInterface, look: Look, who: Who) {
     }
   }
   if (c.s.holds.size > 0) ensureHeartbeat(c, $)
+  await restoreLeases(c, $, look, who)
+}
+
+/** After a reload or resume: takes back the live leases whose records name this session's main loop, kept until released. */
+async function restoreLeases(c: Ctx, $: EngineInterface, look: Look, who: Who) {
+  const scan = await scanLeases(c, $, v2Of(look.l), look.now, false)
+  if (scan.kind === 'failed') return
+  for (const e of scan.active.filter(x => sameOwner(x.lease, who))) {
+    c.s.leases.set(e.lease.leaseId, { name: e.name, who, lease: e.lease, refs: 0, pinned: true, bridges: bridgeIdsFor(Object.keys(e.lease.amounts)) })
+  }
+  if (c.s.leases.size > 0) ensureLeaseBeat(c, $)
 }
 
 /** After a reload or resume: puts this session's main loop back in line where its waiter file says it waited, not yet woken. */
@@ -87,14 +125,15 @@ export async function onSessionStart(c: Ctx, $: EngineInterface, e: Args<'sessio
   c.s.ended = false
   c.s.cwd = e.cwd
   await step($, 'register its tool', async () => {
-    const registered = await $.tool.register({ name: 'hardware_lock', description: TOOL_DESCRIPTION, inputSchema: TOOL_SCHEMA, isDeferred: false })
+    const description = c.cfg.lockModel === 'leases' ? TOOL_DESCRIPTION_LEASES : TOOL_DESCRIPTION
+    const registered = await $.tool.register({ name: 'hardware_lock', description, inputSchema: TOOL_SCHEMA, isDeferred: false })
     if (registered && typeof registered.tool === 'string' && registered.tool) c.s.toolName = registered.tool
   })
   await step($, 'register /hwlock', async () => {
     await $.command.register({
       name: COMMAND,
-      description: 'Hardware Lock: status shows every resource lock, its holder and waiters, the disks and the load; pane opens a live pane of who holds and waits for each lock, subagents included; release [resources] frees this session\'s locks; break [resources] force-clears locks held by OTHER sessions (user-only escape hatch)',
-      argumentHint: '[status | pane | release [resources] | break [resources]]',
+      description: 'Hardware Lock: status shows every resource lock, its holder and waiters, the disks and the load; pane opens a live pane of who holds and waits for each lock, subagents included; release [resources] frees this session\'s locks; break [resources] force-clears locks held by OTHER sessions (user-only escape hatch); profiles [reset [class|baseline]] shows or clears the learned profiles (lease mode)',
+      argumentHint: '[status | pane | release [resources] | break [resources] | profiles [reset [class|baseline]]]',
       immediate: true,
     })
   })
@@ -119,7 +158,7 @@ export async function onSessionStart(c: Ctx, $: EngineInterface, e: Args<'sessio
   setStatus(c, $)
   // A reload while the pane stayed open: keep it up to date.
   try { if ((await $.ui.panes()).some(p => p.id === PANE)) startPane(c, $) } catch { /* no surface */ }
-  if (c.cfg.invalid.length) toast($, `Hardware Lock ignored ${c.cfg.invalid.length} invalid resourcePatterns entr${c.cfg.invalid.length === 1 ? 'y' : 'ies'}.`, TOAST_WARN_MS)
+  if (c.cfg.invalid.length) toast($, `Hardware Lock ignored ${c.cfg.invalid.length} invalid resourcePatterns, capacity or defaultShares entr${c.cfg.invalid.length === 1 ? 'y' : 'ies'}.`, TOAST_WARN_MS)
   return r
 }
 
@@ -131,17 +170,22 @@ export async function onSessionStart(c: Ctx, $: EngineInterface, e: Args<'sessio
  */
 export async function onSessionEnd(c: Ctx, $: EngineInterface, e: Args<'session.end'>[1], next: Args<'session.end'>[2]): Promise<EventResult<'session.end'>> {
   const mine = [...c.s.holds.values()].filter(h => h.who.sessionId === e.sessionId)
+  const leases = [...c.s.leases.values()].filter(h => h.who.sessionId === e.sessionId)
   const waits = [...c.s.waits.values()]
   c.generation++
   c.s.ended = true
   c.s.heartbeat?.cancel(); c.s.heartbeat = null
+  c.s.leaseBeat?.cancel(); c.s.leaseBeat = null
+  stopSampler(c)
   stopPoll(c)
   c.s.holds.clear()
+  c.s.leases.clear()
   c.s.waits.clear()
   // A clear ends the conversation but not the process: its ticker goes on.
   if (e.reason !== 'clear') { c.s.ticker?.cancel(); c.s.ticker = null; stopPane(c) }
   try {
     const l = await layout(c, $)
+    await endLeases($, l, leases)
     await Promise.all(mine.map(async h => {
       const rl = resLayout(l, h.id)
       const owner = await readOwner($, rl.owner)
@@ -165,7 +209,15 @@ export async function onPress(c: Ctx, $: EngineInterface, e: Args<'ui.press'>[1]
   if (e.element === REFRESH_KEY) { void refreshPane(c, $); return { element: e.element } }
   if (!e.element.startsWith(RELEASE_PREFIX)) return next(e)
   const [agentId = '', id = ''] = e.element.slice(RELEASE_PREFIX.length).split('|')
-  const h = c.s.holds.get(holdKey({ sessionId: await $.session.id(), agentId }, id))
+  const who = { sessionId: await $.session.id(), agentId }
+  const lease = [...c.s.leases.values()].find(x => x.pinned && x.refs === 0 && x.who.agentId === agentId && id in x.lease.amounts)
+  if (lease) {
+    const ok = await shrinkLease(c, $, lease, [id])
+    toast($, ok ? `Released ${id} (Hardware Lock).` : `Could not release ${id} (Hardware Lock).`, TOAST_BRIEF_MS)
+    setStatus(c, $)
+    return { element: e.element }
+  }
+  const h = c.s.holds.get(holdKey(who, id))
   if (h && h.pinned) {
     const outcome = await releaseHold(c, $, h, { kind: 'on-purpose' })
     const text = outcome === 'released' ? `Released ${id} (Hardware Lock).` : outcome === 'deferred' ? `${id} is in use by a running command: it is released when that command ends (Hardware Lock).` : `Could not release ${id} (Hardware Lock).`

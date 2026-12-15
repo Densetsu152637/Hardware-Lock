@@ -24,13 +24,23 @@ export type PaneHolder = PaneOwner & {
   shared: boolean
   /** This session holds it on purpose (tool, background job or reservation), so the pane may release it. */
   canRelease: boolean
+  /** Lease mode: what it holds of the resource, in the row's unit (absent for a 0.3 lock, which holds it whole). */
+  amount?: number
 }
 
 /** A session or subagent queued for the resources in `resources`, and for how long. */
 export type PaneWaiter = PaneOwner & { reason: string; resources: string[]; waitingMinutes: number }
 
-/** One resource in the pane: its holder (null when free), whether that lock is stale, and its queue. */
-export type PaneRow = { id: string; label: string; holder: PaneHolder | null; isStale: boolean; waiters: PaneWaiter[] }
+/**
+ * One resource in the pane: its holders (none when free; one for a 0.3 lock; every lease in lease mode), whether a lock
+ * is stale, its queue, and in lease mode the ledger's use of its capacity and the measured use.
+ */
+export type PaneRow = {
+  id: string; label: string; holders: PaneHolder[]; isStale: boolean; waiters: PaneWaiter[]
+  used?: number; capacity?: number; unit?: string
+  /** The latest measured use, in `unit`. */
+  live?: number
+}
 
 /** `legacy` is what holds the 0.1.x single lock, `error` why the locks could not be read; each absent (or '') when there is none. */
 export type LockView = { at: number; rows: PaneRow[]; legacy?: string; error?: string }

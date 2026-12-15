@@ -1,8 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 
-import { SID, addWaiter, holdAs, lock, ownerOf, rig, runCommand, shell } from './harness'
+import { SID, addWaiter, holdAs, lock, ownerOf, rig, runCommand, shell, MUTEX } from './harness'
 
-test('/hwlock: status is the default and names the holder and waiters', async ($, on) => {
+test('/hwlock: status is the default and names the holder and waiters', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
@@ -16,7 +16,7 @@ test('/hwlock: status is the default and names the holder and waiters', async ($
   }
 })
 
-test('/hwlock release: frees this session\'s lock; says so when it holds none', async ($, on) => {
+test('/hwlock release: frees this session\'s lock; says so when it holds none', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   expect(await runCommand($, 'hwlock', 'release')).toContain('Nothing released')
@@ -25,7 +25,7 @@ test('/hwlock release: frees this session\'s lock; says so when it holds none', 
   expect(w.dirs.has(w.lock)).toBe(false)
 })
 
-test('/hwlock release: never releases another session\'s lock', async ($, on) => {
+test('/hwlock release: never releases another session\'s lock', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
@@ -33,7 +33,7 @@ test('/hwlock release: never releases another session\'s lock', async ($, on) =>
   expect(ownerOf(w)?.sessionId).toBe('other')
 })
 
-test('/hwlock break: force-clears a lock held by another session', async ($, on) => {
+test('/hwlock break: force-clears a lock held by another session', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
@@ -42,7 +42,7 @@ test('/hwlock break: force-clears a lock held by another session', async ($, on)
   expect((await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
 })
 
-test('/hwlock: an unknown word is refused', async ($, on) => {
+test('/hwlock: an unknown word is refused', MUTEX, async ($, on) => {
   shell(on)
   await rig($, on)
   expect(await runCommand($, 'hwlock', 'nuke')).toContain('is not a Hardware Lock command')

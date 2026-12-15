@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { SID, bash, heldDirs, holdAs, lock, notes, ownerOf, rig, runCommand, shell, start, waiterFile } from './harness'
+import { SID, bash, heldDirs, holdAs, lock, notes, ownerOf, rig, runCommand, shell, start, waiterFile, MUTEX } from './harness'
 import type { World } from './harness'
 
 // Races and failed reads inside one session's lock work (audit of register.ts): each test fails on the 0.3.1 code.
@@ -27,7 +27,7 @@ const gatedShell = (on: On, world: () => World | undefined) => {
 
 // ---- B1: a hold's last user and the next one ------------------------------------------------------------------------
 
-test('B1 refs: a command that starts while the previous one\'s release waits on the chain keeps the lock through its run', { options: { resourcePatterns: RULES } }, async ($, on) => {
+test('B1 refs: a command that starts while the previous one\'s release waits on the chain keeps the lock through its run', { options: { lockModel: 'mutex', resourcePatterns: RULES } }, async ($, on) => {
   let world: World | undefined
   const sh = gatedShell(on, () => world)
   const w = world = await rig($, on)
@@ -53,7 +53,7 @@ test('B1 refs: a command that starts while the previous one\'s release waits on 
 
 // ---- B2: holds of a set join only when the whole set is taken -------------------------------------------------------
 
-test('B2 sets: a parallel command never builds on a hold that a failing set gives back', { options: { resourcePatterns: RULES } }, async ($, on) => {
+test('B2 sets: a parallel command never builds on a hold that a failing set gives back', { options: { lockModel: 'mutex', resourcePatterns: RULES } }, async ($, on) => {
   let world: World | undefined
   const sh = gatedShell(on, () => world)
   const w = world = await rig($, on)
@@ -75,7 +75,7 @@ test('B2 sets: a parallel command never builds on a hold that a failing set give
 
 // ---- B3: a background job keeps its lock only when it ran -----------------------------------------------------------
 
-test('B3 background: a background command refused or failed beneath keeps nothing; one that ran keeps its lock', async ($, on) => {
+test('B3 background: a background command refused or failed beneath keeps nothing; one that ran keeps its lock', MUTEX, async ($, on) => {
   on('tool.call', { tool: 'Bash' }, ((_$: unknown, e: { command?: string }) =>
     String(e.command).includes('refused') ? { deny: 'not here' } : String(e.command).includes('broken') ? { result: 'boom', isError: true } : { result: 'ok' }) as never)
   const w = await rig($, on)
@@ -93,7 +93,7 @@ test('B3 background: a background command refused or failed beneath keeps nothin
 
 // ---- B4, B5: the waiting list ---------------------------------------------------------------------------------------
 
-test('B4 waiters: an own entry that cannot be read keeps the owner in line, and it is still woken', async ($, on) => {
+test('B4 waiters: an own entry that cannot be read keeps the owner in line, and it is still woken', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 1_000)
@@ -107,7 +107,7 @@ test('B4 waiters: an own entry that cannot be read keeps the owner in line, and 
   expect(w.submitted).toHaveLength(1)
 })
 
-test('B4 waiters: an entry is written whole, through a temp file renamed over it, and no temp file is left', async ($, on) => {
+test('B4 waiters: an entry is written whole, through a temp file renamed over it, and no temp file is left', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 1_000)
@@ -118,7 +118,7 @@ test('B4 waiters: an entry is written whole, through a temp file renamed over it
   expect([...w.files.keys()].filter(f => f.endsWith('.tmp'))).toEqual([])
 })
 
-test('B5 waiters: a poll in flight does not put back an entry that a newer queueing replaced', async ($, on) => {
+test('B5 waiters: a poll in flight does not put back an entry that a newer queueing replaced', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 0)
@@ -138,7 +138,7 @@ test('B5 waiters: a poll in flight does not put back an entry that a newer queue
 
 // ---- B6, B7, B8: records that cannot be read ------------------------------------------------------------------------
 
-test('B6 heartbeat: a record unreadable for a moment does not make the session forget its lock', async ($, on) => {
+test('B6 heartbeat: a record unreadable for a moment does not make the session forget its lock', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'x' })
@@ -152,7 +152,7 @@ test('B6 heartbeat: a record unreadable for a moment does not make the session f
   expect(heldDirs(w)).toEqual([])
 })
 
-test('B7 acquire: our own record that cannot be read back is moved away, not left as a lock nobody holds', async ($, on) => {
+test('B7 acquire: our own record that cannot be read back is moved away, not left as a lock nobody holds', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   w.afterOwnerMove = () => { w.files.set(w.owner, '{"half') }
@@ -164,7 +164,7 @@ test('B7 acquire: our own record that cannot be read back is moved away, not lef
   expect(w.dirs.has(w.lock)).toBe(false)
 })
 
-test('B8 release: a record that cannot be read is not reported released, and the lock is released once it can be', async ($, on) => {
+test('B8 release: a record that cannot be read is not reported released, and the lock is released once it can be', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'x' })
@@ -183,7 +183,7 @@ test('B8 release: a record that cannot be read is not reported released, and the
 
 // ---- R1: the end of the session -------------------------------------------------------------------------------------
 
-test('R1 end: a take still running when the session ends gives back what it took and starts no heartbeat', async ($, on) => {
+test('R1 end: a take still running when the session ends gives back what it took and starts no heartbeat', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   w.slowProcess = 2_000
@@ -200,7 +200,7 @@ test('R1 end: a take still running when the session ends gives back what it took
 
 // ---- R3: a command whose lock cannot be looked up -------------------------------------------------------------------
 
-test('R3 classify: a heavy command whose locks cannot be looked up (no home folder) is refused, not run unlocked', async ($, on) => {
+test('R3 classify: a heavy command whose locks cannot be looked up (no home folder) is refused, not run unlocked', MUTEX, async ($, on) => {
   const seen = shell(on)
   await rig($, on, { home: '' })
   const r = await bash($, 'cargo bench')
@@ -212,7 +212,7 @@ test('R3 classify: a heavy command whose locks cannot be looked up (no home fold
 
 // ---- R4: release of a hold a command uses ---------------------------------------------------------------------------
 
-test('R4 release: a lock taken with the tool and used by a running command is freed when that command ends, not under it', async ($, on) => {
+test('R4 release: a lock taken with the tool and used by a running command is freed when that command ends, not under it', MUTEX, async ($, on) => {
   let world: World | undefined
   const sh = gatedShell(on, () => world)
   const w = world = await rig($, on)
@@ -230,7 +230,7 @@ test('R4 release: a lock taken with the tool and used by a running command is fr
   expect(heldDirs(w)).toEqual([])
 })
 
-test('R4 release: a main-loop lock shared with subagents is not freed under a subagent\'s running command', async ($, on) => {
+test('R4 release: a main-loop lock shared with subagents is not freed under a subagent\'s running command', MUTEX, async ($, on) => {
   let world: World | undefined
   const sh = gatedShell(on, () => world)
   const w = world = await rig($, on)
@@ -248,7 +248,7 @@ test('R4 release: a main-loop lock shared with subagents is not freed under a su
 
 // ---- R5: disk detection ---------------------------------------------------------------------------------------------
 
-test('R5 disks: a disk this session holds keeps its id when a later detection lists its letter under another', async ($, on) => {
+test('R5 disks: a disk this session holds keeps its id when a later detection lists its letter under another', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on, { start: false })
   w.answers.disks = JSON.stringify([{ number: 0, name: 'Example SSD', media: 'SSD', bus: 'NVMe', letters: ['C'] }])
@@ -265,7 +265,7 @@ test('R5 disks: a disk this session holds keeps its id when a later detection li
 
 // ---- modules R2: sessions with and without a disk detection ---------------------------------------------------------
 
-test('disks: a session whose detection failed also takes the per-disk locks other sessions hold', async ($, on) => {
+test('disks: a session whose detection failed also takes the per-disk locks other sessions hold', MUTEX, async ($, on) => {
   const seen = shell(on)
   const w = await rig($, on, { start: false })
   w.answers.disks = null
@@ -279,7 +279,7 @@ test('disks: a session whose detection failed also takes the per-disk locks othe
   expect(seen.ran).toEqual([])
 })
 
-test('disks: a session with a detection also takes the one-for-all lock of a session whose detection failed', async ($, on) => {
+test('disks: a session with a detection also takes the one-for-all lock of a session whose detection failed', MUTEX, async ($, on) => {
   const seen = shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 1_000, {}, 'disk')

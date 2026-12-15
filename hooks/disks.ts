@@ -16,6 +16,8 @@ export type Disk = {
   /** POSIX mount points on this physical disk. */
   mounts: string[]
   media: string
+  /** Windows: the bus (NVMe, SATA, ...), when detected: an NVMe disk's load is measured by throughput. */
+  bus?: string
 }
 
 // ---- paths and disks --------------------------------------------------------------------------------------------
@@ -106,12 +108,12 @@ const jsonOf = (text: string): { value: unknown } | undefined => {
 }
 
 /** One disk of DETECT_WINDOWS output (its number is checked by the caller), or null when it has no drive letter. */
-const windowsDisk = (o: { number: number; name?: unknown; media?: unknown; letters?: unknown }): Disk | null => {
+const windowsDisk = (o: { number: number; name?: unknown; media?: unknown; bus?: unknown; letters?: unknown }): Disk | null => {
   const letters = lettersOf(o.letters)
   if (letters.length === 0) return null
   const media = mediaName(o.media)
   return {
-    id: `disk-${o.number}`, letters, mounts: [], media,
+    id: `disk-${o.number}`, letters, mounts: [], media, ...(typeof o.bus === 'string' && o.bus ? { bus: o.bus } : {}),
     label: `${letters.map(l => `${l}:`).join(' ')} (${media}${typeof o.name === 'string' && o.name ? `, ${o.name.trim()}` : ''})`,
   }
 }
@@ -127,7 +129,7 @@ export const parseWindowsDisks = (stdout: string): Disk[] | null => {
   const data = isWrapped ? wrapped?.disks : parsed.value
   const list: unknown[] | null = Array.isArray(data) ? data : data && typeof data === 'object' ? [data] : null
   if (!list) return null
-  const items = list as ({ number?: unknown; name?: unknown; media?: unknown; letters?: unknown } | null | undefined)[]
+  const items = list as ({ number?: unknown; name?: unknown; media?: unknown; bus?: unknown; letters?: unknown } | null | undefined)[]
   if (items.some(o => typeof o?.number !== 'number')) return null
   const disks = items
     .flatMap(o => (o && typeof o.number === 'number' ? windowsDisk({ ...o, number: o.number }) ?? [] : []))

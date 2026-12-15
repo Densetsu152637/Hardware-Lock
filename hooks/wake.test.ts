@@ -1,11 +1,11 @@
 import { expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { MIN, NOW, SID, addWaiter, freeLock, holdAs, lock, notes, ownerOf, rig, shell, waiterFile } from './harness'
+import { MIN, NOW, SID, addWaiter, freeLock, holdAs, lock, notes, ownerOf, rig, shell, waiterFile, MUTEX } from './harness'
 
 const turn = async ($: Engine, id = 't1') => { await $.turn.start({ text: 'go', turnId: id } as never) }
 
-test('wake: a waiter whose turn is running gets a note when the lock frees; no prompt is started', async ($, on) => {
+test('wake: a waiter whose turn is running gets a note when the lock frees; no prompt is started', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
@@ -21,7 +21,7 @@ test('wake: a waiter whose turn is running gets a note when the lock frees; no p
   expect(ownerOf(w)?.sessionId).toBe(SID)
 })
 
-test('wake: an idle waiter is woken with a short prompt to acquire and continue', async ($, on) => {
+test('wake: an idle waiter is woken with a short prompt to acquire and continue', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
@@ -34,7 +34,7 @@ test('wake: an idle waiter is woken with a short prompt to acquire and continue'
   expect(notes(w)).toEqual([])
 })
 
-test('wake: it fires once, and polling stops after the wake', async ($, on) => {
+test('wake: it fires once, and polling stops after the wake', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
@@ -44,7 +44,7 @@ test('wake: it fires once, and polling stops after the wake', async ($, on) => {
   expect(w.submitted.length).toBe(1)
 })
 
-test('wake: while the holder is alive the waiter stays quiet and keeps its place fresh', async ($, on) => {
+test('wake: while the holder is alive the waiter stays quiet and keeps its place fresh', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 1_000)
@@ -57,7 +57,7 @@ test('wake: while the holder is alive the waiter stays quiet and keeps its place
   expect(Number(entry?.heartbeatAt)).toBeGreaterThan(NOW + 2 * MIN)
 })
 
-test('wake: a stale holder counts as free, so the waiter is woken and can take over', async ($, on) => {
+test('wake: a stale holder counts as free, so the waiter is woken and can take over', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'dead', 1_000)
@@ -70,7 +70,7 @@ test('wake: a stale holder counts as free, so the waiter is woken and can take o
   expect(ownerOf(w)?.sessionId).toBe(SID)
 })
 
-test('wake: only sessions that registered as waiters are woken', async ($, on) => {
+test('wake: only sessions that registered as waiters are woken', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 1_000)
@@ -80,7 +80,7 @@ test('wake: only sessions that registered as waiters are woken', async ($, on) =
   expect(notes(w)).toEqual([])
 })
 
-test('wake: acquiring removes the waiter entry and ends polling', async ($, on) => {
+test('wake: acquiring removes the waiter entry and ends polling', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
@@ -92,7 +92,7 @@ test('wake: acquiring removes the waiter entry and ends polling', async ($, on) 
   expect(w.submitted).toEqual([])
 })
 
-test('wake: waiters are woken in queue order; one ahead and alive holds this one back until it ages out', async ($, on) => {
+test('wake: waiters are woken in queue order; one ahead and alive holds this one back until it ages out', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
@@ -106,7 +106,7 @@ test('wake: waiters are woken in queue order; one ahead and alive holds this one
   expect(w.submitted.length).toBe(1)
 })
 
-test('wake: a waiter registered later does not hold an earlier one back', async ($, on) => {
+test('wake: a waiter registered later does not hold an earlier one back', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)

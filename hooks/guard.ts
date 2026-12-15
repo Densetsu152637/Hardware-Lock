@@ -1,39 +1,33 @@
-import type { EngineInterface, EventResult, Hook } from 'claude-code'
+import type { EngineInterface } from 'claude-code'
 
-import { DEFAULT_EXPECTED_MIN, TAG, denyHeld, warnUnlocked } from './logic'
+import { DEFAULT_EXPECTED_MIN, TAG, warnUnlocked } from './logic'
 import type { Who } from './logic'
 import { classify, isDetached, sortIds } from './resources'
 import type { Classified } from './resources'
+import type { RuleDemand } from './demand'
 import { fieldsOf, messageOf, settleWithin, within } from './io'
 import type { Budget } from './io'
 import { layout } from './lockfs'
-import { coveringHold } from './judge'
-import { disksFor, loadCheck, sessionCwd } from './probes'
+import { disksFor, sessionCwd } from './probes'
 import { setStatus } from './panelive'
 import { claimHolds, unclaim } from './holds'
 import type { Claim, RunKind } from './holds'
 import { busy, claimOnChain } from './acquire-set'
-import type { ClaimAsk, ClaimResult, Refused } from './acquire-set'
-import { queueWithin } from './waiting'
-import { whoOf } from './tool'
+import type { ClaimAsk, ClaimResult } from './acquire-set'
+import { whoOf } from './toolviews'
+import { BUDGET_MARGIN_MS, IN_HOOK_POLL_MS, IN_HOOK_SAFE_MS, IN_HOOK_WAIT_MS, REASON_MAX, notesFor, refusal, withNotes } from './shelljob'
+import type { CallResult, LockJob, ToolCallArgs } from './shelljob'
+import { runLeased } from './leaseguard'
 import type { Config, Ctx } from './state'
 
 // The shell guard: a heavy-looking Bash or PowerShell command takes the locks it needs around its run, or is refused.
 
 const SHELLS = new Set(['Bash', 'PowerShell'])
-/** The hook waits this long at most for a busy resource, polling this often, and only while this much of its 10 s budget is left. */
-const IN_HOOK_WAIT_MS = 6_000
-const IN_HOOK_POLL_MS = 500
-const IN_HOOK_SAFE_MS = 2_500
-/** What a take or a release leaves of the hook's budget for the hook's own answer. */
-const BUDGET_MARGIN_MS = 1_500
-/** The command text kept as a lock's reason (others read it). */
-const REASON_MAX = 120
 
 /** What a command needs: nothing, a set of resources, or not known (the classification or the disk lookup failed). */
 type Need =
   | { kind: 'none' }
-  | { kind: 'needs'; ids: string[]; labels: string; buildOnly: boolean }
+  | { kind: 'needs'; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[] }
   | { kind: 'unclassified'; error: string }
   | { kind: 'unresolved'; error: string; labels: string }
 
@@ -51,7 +45,7 @@ async function needFor(c: Ctx, $: EngineInterface, command: string): Promise<Nee
   try {
     const l = await layout(c, $)
     const disks = cls.wantsDisk ? await disksFor(c, $, l, await sessionCwd(c, $), { command, withCwd: cls.wantsCwdDisk }) : []
-    return { kind: 'needs', ids: sortIds([...cls.resources, ...disks]), labels, buildOnly: cls.buildOnly }
+    return { kind: 'needs', ids: sortIds([...cls.resources, ...disks]), labels, buildOnly: cls.buildOnly, demands: cls.demands }
   } catch (err) {
     return { kind: 'unresolved', error: messageOf(err), labels }
   }
@@ -100,51 +94,12 @@ const shellCallOf = (e: { tool: unknown; agentId?: unknown }): { command: string
   return { command, run: f.get('run_in_background') === true || isDetached(command) ? 'background' : 'foreground', agentId: e.agentId }
 }
 
-type ShellCall = NonNullable<ReturnType<typeof shellCallOf>>
-type ToolCallArgs = Parameters<Hook<'tool.call'>>
-type CallResult = EventResult<'tool.call'>
 
 /** What becomes of a command: it runs as it is (with notes for the model), it is refused, or it runs with its locks. */
 type Verdict =
   | { kind: 'run'; notes: string[] }
   | { kind: 'deny'; reason: string }
-  | { kind: 'lock'; ids: string[]; labels: string; buildOnly: boolean }
-
-/** A command to run with its locks: the call and what it needs. */
-type LockJob = ShellCall & Extract<Verdict, { kind: 'lock' }>
-
-/** The refusal of a command whose locks were not had; the owner is queued for them unless queueing cannot help. */
-async function refusal(c: Ctx, $: EngineInterface, who: Who, job: LockJob, res: Refused): Promise<string> {
-  const { ids, labels } = job
-  if (res.error && res.error !== 'busy') return `${TAG} This command needs ${ids.join(', ')} but the lock could not be taken (${res.error}).`
-  // A subagent whose own main loop holds it cannot be helped by queueing: the main loop has to share or release.
-  const ownMain = who.agentId !== '' && res.held.some(h => h.holder && h.holder.sessionId === who.sessionId && h.holder.agentId === '')
-  const agent = who.agentId !== ''
-  const missing = sortIds(ids.filter(id => !coveringHold(c, who, id)))
-  if (!ownMain) {
-    try {
-      const look = { l: await layout(c, $), now: await $.clock.now() }
-      await queueWithin(c, $, look, { who, ids: missing.length > 0 ? missing : [...ids], hardware: labels, reason: job.command.slice(0, REASON_MAX) }, 0)
-    } catch { /* the refusal stands */ }
-  }
-  if (res.error === 'busy') {
-    return `${TAG} The hardware lock was busy and could not be checked in time for this command (it needs ${ids.join(', ')}). ${agent ? 'You are queued: do other ready work and retry this command later (hardware_lock status shows the queue).' : 'This session is queued for it (hardware_lock status shows the queue): do other ready work and retry the command later; do not run it another way.'}`
-  }
-  return denyHeld(`${labels}: ${ids.join(', ')}`, res.held, await $.clock.now(), { agent, queued: !ownMain, ownMain })
-}
-
-/** The advisory notes a command runs with: a loaded machine, and for a background job the lock it keeps. */
-async function notesFor(c: Ctx, $: EngineInterface, who: Who, job: LockJob, claims: readonly Claim[]): Promise<string[]> {
-  const { ids } = job
-  const found = job.buildOnly ? [] : await loadCheck(c, $, ids)
-  const loadNote = found.length > 0 ? [`${TAG} Load check before running (${ids.join(', ')}): ${found.join('; ')}. The run goes ahead; its timing or success may suffer.`] : []
-  // The holds that are this owner's own: those it can release (a main loop's shared hold is the main loop's to release).
-  const kept = claims.filter(cl => cl.hold.who.agentId === who.agentId).map(cl => cl.hold.id)
-  const keptNote = job.run === 'background' && kept.length > 0
-    ? [`${TAG} This background command holds the hardware lock for ${kept.join(', ')} until you call hardware_lock with action "release" (or the session ends): release it when the job finishes.`]
-    : []
-  return [...loadNote, ...keptNote]
-}
+  | { kind: 'lock'; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[] }
 
 /** The verdict on a command from what it needs and the enforcement mode (never 'off': the guard does not look then). */
 const verdictFor = (enforce: Config['enforce'], need: Need): Verdict => {
@@ -157,13 +112,9 @@ const verdictFor = (enforce: Config['enforce'], need: Need): Verdict => {
       : { kind: 'deny', reason: `${TAG} The hardware lock could not be checked (${need.error}); this command looks like ${need.labels || 'a heavy run'} and is not run without it.` }
     case 'needs': return enforce === 'warn'
       ? { kind: 'run', notes: [warnUnlocked(`${need.labels}: ${need.ids.join(', ')}`)] }
-      : { kind: 'lock', ids: need.ids, labels: need.labels, buildOnly: need.buildOnly }
+      : { kind: 'lock', ids: need.ids, labels: need.labels, buildOnly: need.buildOnly, demands: need.demands }
   }
 }
-
-/** A command's result with the notes added for the model, unless it was refused or failed, or there are none. */
-const withNotes = (ran: CallResult, notes: string[]): CallResult =>
-  ran.deny !== undefined || ran.isError === true || notes.length === 0 ? ran : { ...ran, context: [...(ran.context ?? []), ...notes] }
 
 /** Runs a command with the locks it needs, taken within the hook's budget, or refuses it; frees what it took when it ends. */
 async function runLocked(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2], job: LockJob): Promise<CallResult> {
@@ -177,7 +128,8 @@ async function runLocked(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: T
   if ('thrown' in got) return { deny: `${TAG} The hardware lock could not be checked (${got.thrown}); this command needs ${ids.join(', ')}.` }
   if (!got.ok) return { deny: await refusal(c, $, who, job, got) }
   const claims = got.claims
-  const notes = await notesFor(c, $, who, job, claims)
+  // The holds that are this owner's own: those it can release (a main loop's shared hold is the main loop's to release).
+  const notes = await notesFor(c, $, job, claims.filter(cl => cl.hold.who.agentId === who.agentId).map(cl => cl.hold.id))
   let ran = false
   try {
     const result = await next(e)
@@ -204,6 +156,9 @@ export async function guardShell(c: Ctx, $: EngineInterface, e: ToolCallArgs[1],
   switch (verdict.kind) {
     case 'run': return withNotes(await next(e), verdict.notes)
     case 'deny': return { deny: verdict.reason }
-    case 'lock': return runLocked(c, $, e, next, { ...call, ...verdict })
+    case 'lock': {
+      const job: LockJob = { command: call.command, run: call.run, agentId: call.agentId, ids: verdict.ids, labels: verdict.labels, buildOnly: verdict.buildOnly, demands: verdict.demands }
+      return c.cfg.lockModel === 'leases' ? runLeased(c, $, e, next, job) : runLocked(c, $, e, next, job)
+    }
   }
 }

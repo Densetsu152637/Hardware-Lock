@@ -1,7 +1,9 @@
 import type { EngineInterface } from 'claude-code'
 
-import { RENAME_RETRY_MS, RENAME_TRIES, TOMB_SWEEP_MS, layoutOf, moveArgv, parseOwner, removeDirArgv, removeFileArgv, safeId } from './logic'
-import type { Layout, Owner } from './logic'
+import { parseOwner } from './records'
+import type { Owner } from './records'
+import { RENAME_RETRY_MS, RENAME_TRIES, TOMB_SWEEP_MS, layoutOf, moveArgv, removeDirArgv, removeFileArgv, safeId } from './logic'
+import type { Layout } from './logic'
 import { exists, listDir, mtimeOf, pause, presence, rand, readText, retry, run } from './io'
 import type { Ctx } from './state'
 

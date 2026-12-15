@@ -1,4 +1,8 @@
 import { AT, stripProse } from './logic'
+import { amountMap } from './records'
+import type { Amount } from './records'
+import { demandOf } from './demand'
+import type { RuleDemand } from './demand'
 
 // Classifying commands: the built-in and user rules, what a command needs, and the canonical order of lock ids. Pure.
 
@@ -6,9 +10,17 @@ import { AT, stripProse } from './logic'
 export const BASE_RESOURCES = ['cpu', 'ram', 'gpu', 'vram', 'device'] as const
 
 /** One rule: a case-insensitive pattern, the resources a command that matches it needs (`disk` for its disks), a label, and whether it is a build. */
-export type Rule = { pattern: string; resources: string[]; label: string; kind?: 'build'; /** A command of this rule that also matches this (listing, dry run, help) needs nothing. */ unless?: string }
+export type Rule = {
+  pattern: string; resources: string[]; label: string; kind?: 'build'
+  /** A command of this rule that also matches this (listing, dry run, help) needs nothing. */
+  unless?: string
+  /** A user rule's demand in lease mode: an amount per resource kind; its other resources are taken whole. */
+  demand?: Record<string, Amount>
+  /** A user rule (resourcePatterns): its demand is its own, not a built-in prior. */
+  isUser?: boolean
+}
 /** `re` has the g flag: it is matched with matchAll, which works on a copy and leaves this one untouched. */
-type Compiled = { re: RegExp; resources: string[]; label: string; kind?: 'build'; unless?: RegExp }
+type Compiled = { re: RegExp; resources: string[]; label: string; kind?: 'build'; unless?: RegExp; demand?: Record<string, Amount>; isUser: boolean }
 
 const R = (pattern: string, resources: string[], label: string, kind?: 'build', unless?: string): Rule => ({ pattern, resources, label, kind, unless })
 
@@ -90,10 +102,15 @@ const usefulPattern = (pattern: string): boolean => {
 
 /** One entry of `resourcePatterns` as a rule, or null when it is not a valid one. */
 const userRule = (item: unknown): Rule | null => {
-  const o = item as { pattern?: unknown; resources?: unknown; label?: unknown } | null
-  if (!o || typeof o.pattern !== 'string' || !Array.isArray(o.resources) || !o.resources.every(r => typeof r === 'string' && TOKENS.has(r))) return null
-  if (!usefulPattern(o.pattern)) return null
-  return { pattern: o.pattern, resources: o.resources as string[], label: typeof o.label === 'string' ? o.label : o.pattern }
+  if (item === null || typeof item !== 'object' || Array.isArray(item)) return null
+  const o = new Map(Object.entries(item))
+  const pattern = o.get('pattern'), resources = o.get('resources'), label = o.get('label'), demand = o.get('demand')
+  if (typeof pattern !== 'string' || !Array.isArray(resources)) return null
+  const ids = resources.filter((r): r is string => typeof r === 'string' && TOKENS.has(r))
+  if (ids.length !== resources.length || !usefulPattern(pattern)) return null
+  const amounts = demand === undefined ? undefined : amountMap(demand)
+  if (demand !== undefined && (!amounts || Object.keys(amounts).some(k => !TOKENS.has(k)))) return null
+  return { pattern, resources: ids, label: typeof label === 'string' ? label : pattern, isUser: true, ...(amounts ? { demand: amounts } : {}) }
 }
 
 /** The JSON value of `text`, or undefined when it is not JSON. */
@@ -122,7 +139,10 @@ export type Rules = { compiled: Compiled[] }
 
 /** Compiles user rules first, then the built-in table. Throws when a user pattern is not a valid regular expression (parseUserRules drops those). */
 export const compileRules = (user: readonly Rule[]): Rules => ({
-  compiled: [...user, ...BUILTIN_RULES].map(r => ({ re: new RegExp(r.pattern, 'gi'), resources: r.resources, label: r.label, kind: r.kind, unless: r.unless ? new RegExp(r.unless, 'i') : undefined })),
+  compiled: [...user, ...BUILTIN_RULES].map(r => ({
+    re: new RegExp(r.pattern, 'gi'), resources: r.resources, label: r.label, kind: r.kind, unless: r.unless ? new RegExp(r.unless, 'i') : undefined,
+    demand: r.demand, isUser: r.isUser === true,
+  })),
 })
 
 /** What a command needs, as classify reads it. */
@@ -138,6 +158,8 @@ export type Classified = {
   labels: string[]
   /** A user rule with no resources matched: the command is never locked. */
   isExempt: boolean
+  /** Lease mode: what each matched rule demands (its class, a term per resource kind, its parallelism). */
+  demands: RuleDemand[]
 }
 
 /** The command a match belongs to: from the match to the next separator, past the separator that anchors it (AT matches from the one before the command). */
@@ -146,20 +168,24 @@ const segmentAt = (text: string, index: number, matched: string): string => {
   return text.slice(from).split(/[;&|\n]/)[0] ?? ''
 }
 
-/** Whether rule `r` matches a real command in `text`: each command it matches, up to the next separator, counts unless it is a listing, dry-run or help form. */
-const matchesReally = (text: string, r: Compiled): boolean => {
+/** The first real command in `text` that rule `r` matches, up to the next separator; a listing, dry-run or help form does not count. Null when none. */
+const realMatch = (text: string, r: Compiled): string | null => {
   for (const m of text.matchAll(r.re)) {
     const segment = segmentAt(text, m.index, m[0])
-    if (!NOOP.test(segment) && !(r.unless && r.unless.test(segment))) return true
+    if (!NOOP.test(segment) && !(r.unless && r.unless.test(segment))) return segment
   }
-  return false
+  return null
 }
 
 /** What a command needs, from its text with prose removed (quoted words, heredoc bodies and the like never count). `options.builds` false skips build rules. */
 export const classify = (command: string, rules: Rules, options: { builds: boolean }): Classified => {
   const text = stripProse(command)
-  const matched = rules.compiled.filter(r => (r.kind !== 'build' || options.builds) && matchesReally(text, r))
-  if (matched.some(r => r.resources.length === 0)) return { resources: [], wantsDisk: false, wantsCwdDisk: false, buildOnly: false, labels: [], isExempt: true }
+  const hits = rules.compiled.flatMap(r => {
+    const segment = r.kind !== 'build' || options.builds ? realMatch(text, r) : null
+    return segment === null ? [] : [{ r, segment }]
+  })
+  const matched = hits.map(x => x.r)
+  if (matched.some(r => r.resources.length === 0)) return { resources: [], wantsDisk: false, wantsCwdDisk: false, buildOnly: false, labels: [], isExempt: true, demands: [] }
   const wantsCwdDisk = matched.some(r => r.kind === 'build')
   const labels = [...new Set(matched.map(r => r.label))]
   return {
@@ -169,6 +195,7 @@ export const classify = (command: string, rules: Rules, options: { builds: boole
     buildOnly: labels.length > 0 && matched.every(r => r.kind === 'build'),
     labels,
     isExempt: false,
+    demands: hits.map(({ r, segment }) => demandOf({ label: r.label, resources: r.resources, demand: r.demand, segment, isUser: r.isUser })),
   }
 }
 

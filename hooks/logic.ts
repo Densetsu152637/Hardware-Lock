@@ -1,4 +1,7 @@
-// Pure logic of Hardware Lock: shapes, staleness, pattern matching and the texts the model reads. No engine calls.
+import type { Owner, Waiter } from './records'
+
+// Pure logic of Hardware Lock: staleness, the queue order, pattern matching, paths and the texts the model reads. No engine
+// calls. The records on disk and their parsers live in records.ts.
 
 /** Prefix of every text this plugin shows the model. */
 export const TAG = '[Hardware Lock]'
@@ -25,106 +28,6 @@ export const TICK_GAP_MS = 2 * POLL_MS
 export const AGING_MS = 5 * 60_000
 /** How many waiters of a resource are looked at when deciding who is next in line. */
 export const QUEUE_SCAN = 8
-
-/** The record of a lock holder (the contents of a lock's `owner.json`). */
-export type Owner = {
-  sessionId: string
-  hardware: string
-  reason: string
-  acquiredAt: number
-  expectedEndAt: number
-  heartbeatAt: number
-  /** Random per acquisition: proves a record is this holder's and not a later one's. */
-  token: string
-  /** The subagent that holds it ('' for the main loop of the session). */
-  agentId: string
-  /** Held by the main loop with shareWithSubagents: its subagents are covered by it. */
-  shared: boolean
-  /** What the holding subagent is (its name or task description, and type), for people looking at the locks. */
-  agentName?: string
-  /** A stand-in for a lock directory whose owner.json cannot be read (see unknownOwner): not a real session. */
-  unreadable?: boolean
-}
-
-/** The record of a session or subagent queued for one or more resources. */
-export type Waiter = {
-  sessionId: string
-  hardware: string
-  reason: string
-  /** Queue order: the earliest live waiter is woken first. */
-  registeredAt: number
-  /** Refreshed at every poll while waiting; stops once the waiter has been woken, so it ages out unless it acquires. */
-  heartbeatAt: number
-  /** Set when this waiter was told the resources are free. */
-  notifiedAt?: number
-  /** The subagent that waits ('' for the main loop). */
-  agentId: string
-  /** The resources it waits for, all of them at once. */
-  resources: string[]
-  /** What the waiting subagent is (its name or task description, and type). */
-  agentName?: string
-}
-
-const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
-const str = (v: unknown): v is string => typeof v === 'string'
-
-/**
- * Reads an `owner.json` text. Returns null when it is not JSON or lacks a string `sessionId` and numeric `heartbeatAt` and
- * `acquiredAt`; other fields that are missing or mistyped fall back to defaults. Never throws.
- */
-export const parseOwner = (text: string): Owner | null => {
-  try {
-    const o = JSON.parse(text) as Partial<Owner> | null
-    if (o && typeof o === 'object' && str(o.sessionId) && num(o.heartbeatAt) && num(o.acquiredAt)) {
-      return {
-        sessionId: o.sessionId,
-        hardware: str(o.hardware) ? o.hardware : '',
-        reason: str(o.reason) ? o.reason : '',
-        acquiredAt: o.acquiredAt,
-        expectedEndAt: num(o.expectedEndAt) ? o.expectedEndAt : o.acquiredAt,
-        heartbeatAt: o.heartbeatAt,
-        token: str(o.token) ? o.token : '',
-        agentId: str(o.agentId) ? o.agentId : '',
-        shared: o.shared === true,
-        agentName: str(o.agentName) && o.agentName ? o.agentName : undefined,
-      }
-    }
-  } catch { /* not JSON */ }
-  return null
-}
-
-/** The holder of a lock directory whose owner.json is missing or unreadable and which is not stale yet. */
-export const UNREADABLE_SESSION = '(unreadable)'
-
-/** A stand-in Owner for an unreadable lock directory, timed from its `mtime` (or `now` when unknown) so it ages out like a real one. */
-export const unknownOwner = (mtime: number | undefined, now: number): Owner => ({
-  sessionId: UNREADABLE_SESSION, unreadable: true, hardware: 'unknown hardware', reason: 'owner not readable yet', acquiredAt: mtime ?? now,
-  expectedEndAt: (mtime ?? now) + STALE_MS, heartbeatAt: mtime ?? now, token: '', agentId: '', shared: false,
-})
-
-/**
- * Reads a waiter file's text. Returns null when it is not JSON or lacks a string `sessionId` and numeric `registeredAt`
- * and `heartbeatAt`; other fields fall back to defaults. Never throws.
- */
-export const parseWaiter = (text: string): Waiter | null => {
-  try {
-    const w = JSON.parse(text) as Partial<Waiter> | null
-    if (w && typeof w === 'object' && str(w.sessionId) && num(w.registeredAt) && num(w.heartbeatAt)) {
-      return {
-        sessionId: w.sessionId,
-        hardware: str(w.hardware) ? w.hardware : '',
-        reason: str(w.reason) ? w.reason : '',
-        registeredAt: w.registeredAt,
-        heartbeatAt: w.heartbeatAt,
-        notifiedAt: num(w.notifiedAt) ? w.notifiedAt : undefined,
-        agentId: str(w.agentId) ? w.agentId : '',
-        resources: Array.isArray(w.resources) ? w.resources.filter(str) : [],
-        agentName: str(w.agentName) && w.agentName ? w.agentName : undefined,
-      }
-    }
-  } catch { /* not JSON */ }
-  return null
-}
 
 /** Whether a heartbeat is out of step with the clock by more than STALE_MS: too old, or so far ahead that it cannot be a live one. */
 const isOffClock = (heartbeatAt: number, now: number): boolean => Math.abs(now - heartbeatAt) > STALE_MS
@@ -319,12 +222,12 @@ export const holderText = (o: Owner, now: number): string => {
 }
 
 /** A resource a command could not take: held by an owner, or next in line for a waiter that has not been given it yet. */
-export type HeldView = { resource: string; holder: Owner | null; queuedFor?: Waiter }
+export type HeldView = { resource: string; holder: Owner | null; queuedFor?: Waiter; /** Lease mode: why it does not fit, when no holder alone explains it (measured use, a share too large). */ note?: string }
 
 /** The deny text of the hook: what the command needs, who has it, and what happens next for the caller. */
-export const denyHeld = (labels: string, held: HeldView[], now: number, ctx: { agent: boolean; queued: boolean; ownMain: boolean }): string => {
+export const denyHeld = (labels: string, held: HeldView[], now: number, ctx: { agent: boolean; queued: boolean; ownMain: boolean; leases?: boolean }): string => {
   const who = (w: Waiter) => `session ${w.sessionId}${w.agentId ? ` (agent ${w.agentId})` : ''}`
-  const parts = held.map(h => h.holder ? `${h.resource} is held: ${holderText(h.holder, now)}` : h.queuedFor ? `${h.resource} is next in line for ${who(h.queuedFor)}${h.queuedFor.reason ? ` (${h.queuedFor.reason})` : ''}` : `${h.resource} is not free`)
+  const parts = held.map(h => h.holder ? `${h.resource} is held: ${holderText(h.holder, now)}${h.note ? ` (${h.note})` : ''}` : h.queuedFor ? `${h.resource} is next in line for ${who(h.queuedFor)}${h.queuedFor.reason ? ` (${h.queuedFor.reason})` : ''}` : h.note ? `${h.resource}: ${h.note}` : `${h.resource} is not free`)
   const tail = ctx.ownMain
     ? ' It is held by your own main loop: ask it to acquire with shareWithSubagents (or to release it), then retry; the hardware_lock tool is the main loop\'s to call.'
     : ctx.agent && ctx.queued
@@ -332,7 +235,7 @@ export const denyHeld = (labels: string, held: HeldView[], now: number, ctx: { a
       : ctx.queued
         ? ' This session is queued for it and is told when it is reserved for this session (hardware_lock status shows the queue): do other ready work meanwhile, do not poll, and do not run the command another way.'
         : ' Do other ready work meanwhile, or call the hardware_lock tool with action "acquire" for the resources to queue and be told when they are free. Do not poll, and do not run the command another way.'
-  return `${TAG} This command needs exclusive use of hardware (${labels}), and ${parts.join('; ')}.${tail}`
+  return `${TAG} This command needs ${ctx.leases ? 'a share of' : 'exclusive use of'} hardware (${labels}), and ${parts.join('; ')}.${tail}`
 }
 
 /** The warning shown when a heavy command runs without the lock because enforcement is set to "warn". */

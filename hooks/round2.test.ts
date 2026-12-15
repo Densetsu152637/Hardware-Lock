@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 
-import { MIN, NOW, SID, addWaiter, bash, bashLater, freeLock, heldDirs, holdAs, lock, notes, ownerOf, rig, runCommand, shell, waiterFile } from './harness'
+import { MIN, NOW, SID, addWaiter, bash, bashLater, freeLock, heldDirs, holdAs, lock, notes, ownerOf, rig, runCommand, shell, waiterFile, MUTEX } from './harness'
 import type { World } from './harness'
 import { classify, compileRules, diskOfPath, extractPaths, isDetached, parseWindowsDisks, resolveDisks } from './resources'
 import type { Disk } from './resources'
@@ -13,7 +13,7 @@ const ended = ($: Engine, agentId: string, reason: 'answer' | 'aborted' | 'error
 
 // ---- A1: a subagent's locks end with it ---------------------------------------------------------------------------------
 
-test('agents: a subagent that ends releases what it holds and leaves the queue', async ($, on) => {
+test('agents: a subagent that ends releases what it holds and leaves the queue', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   expect((await bash($, 'cargo bench', 'Bash', { agentId: 'a1', run_in_background: true })).deny).toBeUndefined()
@@ -31,7 +31,7 @@ test('agents: a subagent that ends releases what it holds and leaves the queue',
   expect(w.ran.length).toBe(before)
 })
 
-test('agents: a subagent that fails or is stopped is cleaned up the same way', async ($, on) => {
+test('agents: a subagent that fails or is stopped is cleaned up the same way', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await bash($, 'python train.py', 'Bash', { agentId: 'a1', run_in_background: true })
@@ -41,7 +41,7 @@ test('agents: a subagent that fails or is stopped is cleaned up the same way', a
   expect(heldDirs(w)).toEqual([])
 })
 
-test('agents: the main loop releasing frees its subagents\' locks too, by the tool and by /hwlock', async ($, on) => {
+test('agents: the main loop releasing frees its subagents\' locks too, by the tool and by /hwlock', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await bash($, 'cargo bench', 'Bash', { agentId: 'a1', run_in_background: true })
@@ -54,7 +54,7 @@ test('agents: the main loop releasing frees its subagents\' locks too, by the to
   expect(heldDirs(w)).toEqual([])
 })
 
-test('agents: a subagent cannot release the main loop\'s locks or another subagent\'s', async ($, on) => {
+test('agents: a subagent cannot release the main loop\'s locks or another subagent\'s', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await bash($, 'cargo bench', 'Bash', { agentId: 'a1', run_in_background: true })
@@ -70,7 +70,7 @@ const setup = async ($: Engine, on: On) => {
   return rig($, on)
 }
 
-test('hook: a busy resource that frees within seconds is waited for, and the command then runs', async ($, on) => {
+test('hook: a busy resource that frees within seconds is waited for, and the command then runs', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
   const pending = bash($, 'cargo bench')
@@ -82,7 +82,7 @@ test('hook: a busy resource that frees within seconds is waited for, and the com
   expect(waiterFile(w, SID)).toBeUndefined()
 })
 
-test('hook: the wait is bounded; then the command is refused and its owner queued', async ($, on) => {
+test('hook: the wait is bounded; then the command is refused and its owner queued', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, { reason: 'long run' }, 'cpu')
   const pending = bash($, 'cargo bench')
@@ -98,7 +98,7 @@ test('hook: the wait is bounded; then the command is refused and its owner queue
   expect(waiterFile(w, SID)).toMatchObject({ resources: ['cpu'], agentId: '' })
 })
 
-test('hook: it does not take a resource whose first live waiter is another owner', async ($, on) => {
+test('hook: it does not take a resource whose first live waiter is another owner', MUTEX, async ($, on) => {
   const w = await setup($, on)
   addWaiter(w, 'early', NOW - MIN, NOW, ['cpu'])
   const denied = await bashLater($, w, 'cargo bench')
@@ -113,7 +113,7 @@ test('hook: it does not take a resource whose first live waiter is another owner
   expect((await bash($, 'cargo bench')).deny).toBeUndefined()
 })
 
-test('queue: when a queued set is free and it is first in line, it is taken for the waiter and the waiter is told', async ($, on) => {
+test('queue: when a queued set is free and it is first in line, it is taken for the waiter and the waiter is told', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
   expect((await lock($, { action: 'acquire', resources: ['cpu', 'ram'], reason: 'x' })).acquired).toBe(false)
@@ -128,7 +128,7 @@ test('queue: when a queued set is free and it is first in line, it is taken for 
   expect((await lock($, { action: 'status' })).resources.find((r: { resource: string }) => r.resource === 'cpu').heldByYou).toBe(true)
 })
 
-test('queue: the next command of the reserved owner uses the reservation and releases it after a foreground run', async ($, on) => {
+test('queue: the next command of the reserved owner uses the reservation and releases it after a foreground run', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'x' })
@@ -140,7 +140,7 @@ test('queue: the next command of the reserved owner uses the reservation and rel
   expect(heldDirs(w)).toEqual([])
 })
 
-test('queue: a reservation that is not used is released after two minutes, and a background use keeps it', async ($, on) => {
+test('queue: a reservation that is not used is released after two minutes, and a background use keeps it', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'x' })
@@ -159,7 +159,7 @@ test('queue: a reservation that is not used is released after two minutes, and a
   expect(heldDirs(w)).toEqual(['gpu'])
 })
 
-test('queue: an explicit release gives a reservation up at once', async ($, on) => {
+test('queue: an explicit release gives a reservation up at once', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'x' })
@@ -169,7 +169,7 @@ test('queue: an explicit release gives a reservation up at once', async ($, on) 
   expect(heldDirs(w)).toEqual([])
 })
 
-test('queue: a subagent is queued by a refused command, gets the set reserved, and is sent a message', async ($, on) => {
+test('queue: a subagent is queued by a refused command, gets the set reserved, and is sent a message', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
   w.agents = [{ id: 'a1', status: 'running' }]
@@ -191,7 +191,7 @@ test('queue: a subagent is queued by a refused command, gets the set reserved, a
   expect(heldDirs(w)).toEqual([])
 })
 
-test('queue: a subagent whose own main loop holds the resource is told to ask for sharing, and is not queued', async ($, on) => {
+test('queue: a subagent whose own main loop holds the resource is told to ask for sharing, and is not queued', MUTEX, async ($, on) => {
   const w = await setup($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'x' })
   const denied = await bashLater($, w, 'cargo bench', 'Bash', { agentId: 'a1' })
@@ -200,7 +200,7 @@ test('queue: a subagent whose own main loop holds the resource is told to ask fo
   expect(waiterFile(w, `${SID}_a1`)).toBeUndefined()
 })
 
-test('queue: a main-loop wake while a turn runs is a note, and a set with a covered resource is reserved whole', async ($, on) => {
+test('queue: a main-loop wake while a turn runs is a note, and a set with a covered resource is reserved whole', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'gpu')
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'mine' })
@@ -245,7 +245,7 @@ test('disks: detection reports mapped network drives, which share one lock', () 
   expect(parseWindowsDisks(JSON.stringify({ disks: [{ number: 0, name: 'x', media: 'HDD', bus: 'SATA', letters: ['C'] }], network: [] }))).toHaveLength(1)
 })
 
-test('disks: a build on an unlisted letter locks that letter, and the detection is run again (not more than every 5 minutes)', async ($, on) => {
+test('disks: a build on an unlisted letter locks that letter, and the detection is run again (not more than every 5 minutes)', MUTEX, async ($, on) => {
   let world: World | undefined
   on('tool.call', { tool: 'Bash' }, (() => ({ result: 'ok' })) as never)
   world = await rig($, on)
@@ -267,7 +267,7 @@ test('disks: a build on an unlisted letter locks that letter, and the detection 
   expect(detects()).toBe(3)
 })
 
-test('disks: the lock of an unlisted letter and of a network path is taken for a command', async ($, on) => {
+test('disks: the lock of an unlisted letter and of a network path is taken for a command', MUTEX, async ($, on) => {
   const seen: string[][] = []
   let world: World | undefined
   on('tool.call', { tool: 'Bash' }, (() => { if (world) seen.push(heldDirs(world)); return { result: 'ok' } }) as never)
@@ -290,7 +290,7 @@ test('detached: a trailing &, start, Start-Process, nohup and setsid keep the lo
   }
 })
 
-test('detached: a foreground command that detaches its job keeps the locks until released', async ($, on) => {
+test('detached: a foreground command that detaches its job keeps the locks until released', MUTEX, async ($, on) => {
   const w = await setup($, on)
   const done = await bash($, 'nohup stress-ng --cpu 2 &')
   expect(heldDirs(w)).toEqual(['cpu', 'ram'])
@@ -301,7 +301,7 @@ test('detached: a foreground command that detaches its job keeps the locks until
 
 // ---- N3: loads and builds ------------------------------------------------------------------------------------------------------
 
-test('load check: build commands take no readings', async ($, on) => {
+test('load check: build commands take no readings', MUTEX, async ($, on) => {
   const w = await setup($, on)
   await bash($, 'cargo build')
   await bash($, 'npm test')
@@ -312,7 +312,7 @@ test('load check: build commands take no readings', async ($, on) => {
 
 // ---- N5: releases and takes run in order -----------------------------------------------------------------------------------------
 
-test('serial: a command that starts as another ends takes the lock only after the release has finished', async ($, on) => {
+test('serial: a command that starts as another ends takes the lock only after the release has finished', MUTEX, async ($, on) => {
   const w = await setup($, on)
   const first = bash($, 'cargo bench')
   const second = bash($, 'hyperfine x')
@@ -344,7 +344,7 @@ test('classify: listing, dry-run and help forms need nothing, the real ones stil
   }
 })
 
-test('classify: a build locks the disks of its paths and the disk of the working directory', async ($, on) => {
+test('classify: a build locks the disks of its paths and the disk of the working directory', MUTEX, async ($, on) => {
   const seen: string[][] = []
   let world: World | undefined
   on('tool.call', { tool: 'Bash' }, (() => { if (world) seen.push(heldDirs(world)); return { result: 'ok' } }) as never)

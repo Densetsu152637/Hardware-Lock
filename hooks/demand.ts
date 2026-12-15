@@ -1,0 +1,210 @@
+import { jobsCount, jobsOf, testThreadsOf } from './jobs'
+import type { JobsAsk, JobsTool } from './jobs'
+import type { Amount } from './records'
+
+// What a job demands of each resource in lease mode: the static priors per workload class, the parallelism of elastic
+// builds, the default share of a names-only tool acquire, and checking the amounts a tool call names. Pure.
+
+/** The kinds of resource a demand names; `disk` stands for each disk the command needs, `gpu`/`vram` for its GPU. */
+export type Kind = 'cpu' | 'ram' | 'disk' | 'gpu' | 'vram' | 'device'
+
+/** One resource's prior: a fixed amount, linear in the parallelism `j`, or the whole resource. */
+export type Term = { kind: 'fixed'; n: number } | { kind: 'linear'; base: number; perJob: number } | { kind: 'all' }
+
+/** How an elastic job's parallelism is read and defaulted. */
+export type Elastic = {
+  ask: JobsAsk
+  /** The tool's own default when no count is given: every core, or a number. */
+  fallback: 'cores' | number
+  /** adjustJobs may choose the count (cargo, make, ninja, cmake). */
+  adjustable: boolean
+  /** cargo test also runs this many test threads (undefined: as many as cores). */
+  testThreads?: number | 'cores'
+}
+
+/** What one matched rule demands: its workload class, a term per resource kind, and its parallelism when elastic. */
+export type RuleDemand = { cls: string; terms: Partial<Record<Kind, Term>>; jobs?: Elastic }
+
+const fixed = (n: number): Term => ({ kind: 'fixed', n })
+const linear = (base: number, perJob: number): Term => ({ kind: 'linear', base, perJob })
+const ALL: Term = { kind: 'all' }
+
+/** A static prior: its terms, and the tool whose flags give `j` when it is elastic. */
+type Prior = { terms: Partial<Record<Kind, Term>>; tool?: JobsTool; fallback?: 'cores' | number; adjustable?: boolean }
+
+/** The static priors per workload class *(estimates)*; learned profiles scale them. */
+export const PRIORS: Readonly<Record<string, Prior>> = {
+  cargo: { terms: { cpu: linear(0, 1), ram: linear(1024, 768), disk: fixed(30) }, tool: 'cargo', fallback: 'cores', adjustable: true },
+  make: { terms: { cpu: linear(0, 1), ram: linear(512, 512), disk: fixed(30) }, tool: 'make', fallback: 1, adjustable: true },
+  'cmake --build': { terms: { cpu: linear(0, 1), ram: linear(512, 512), disk: fixed(30) }, tool: 'cmake', fallback: 'cores', adjustable: true },
+  ninja: { terms: { cpu: linear(0, 1), ram: linear(512, 512), disk: fixed(30) }, tool: 'ninja', fallback: 'cores', adjustable: true },
+  dotnet: { terms: { cpu: linear(0, 1), ram: linear(1024, 512), disk: fixed(30) }, tool: 'msbuild', fallback: 'cores' },
+  gradle: { terms: { cpu: linear(0, 1), ram: fixed(4096), disk: fixed(30) }, tool: 'gradle', fallback: 'cores' },
+  maven: { terms: { cpu: linear(0, 1), ram: fixed(4096), disk: fixed(30) }, tool: 'maven', fallback: 'cores' },
+  'go test': { terms: { cpu: linear(0, 1), ram: linear(1024, 256), disk: fixed(30) }, tool: 'go', fallback: 'cores' },
+  'npm build or test': { terms: { cpu: fixed(2), ram: fixed(2048), disk: fixed(20) } },
+  pytest: { terms: { cpu: linear(0, 1), ram: fixed(1024), disk: fixed(20) }, tool: 'pytest', fallback: 1 },
+  benchmark: { terms: { cpu: ALL, ram: fixed(1024) } },
+  'load generator': { terms: { cpu: ALL, ram: fixed(1024) } },
+  stress: { terms: { cpu: ALL, ram: ALL } },
+  training: { terms: { cpu: fixed(2), ram: fixed(4096), gpu: fixed(100), vram: ALL } },
+  serving: { terms: { cpu: fixed(2), ram: fixed(4096), gpu: fixed(60), vram: ALL } },
+  'gpu benchmark': { terms: { cpu: fixed(2), ram: fixed(4096), gpu: ALL, vram: ALL } },
+  emulator: { terms: { cpu: fixed(4), ram: fixed(4096), device: fixed(1) } },
+  flashing: { terms: { device: fixed(1) } },
+  'bulk io': { terms: { disk: fixed(80) } },
+  'disk benchmark': { terms: { disk: ALL } },
+}
+
+/** The class of each built-in rule label. */
+const CLASS_OF_LABEL: Readonly<Record<string, string>> = {
+  'cargo bench': 'benchmark', benchmark: 'benchmark', hyperfine: 'benchmark', 'cargo criterion': 'benchmark', 'vitest bench': 'benchmark',
+  'go test -bench': 'benchmark', 'bench script': 'benchmark',
+  'training script': 'training', torchrun: 'training', 'accelerate launch': 'training', deepspeed: 'training', 'torch.distributed': 'training',
+  'vllm serve': 'serving', 'docker --gpus': 'serving', 'llama-bench': 'gpu benchmark', 'nvidia-smi clocks': 'gpu benchmark',
+  stress: 'stress', 'load generator': 'load generator', 'stress script': 'load generator',
+  emulator: 'emulator', 'flutter run': 'emulator', simulator: 'emulator',
+  espflash: 'flashing', esptool: 'flashing', avrdude: 'flashing', openocd: 'flashing', 'dfu-util': 'flashing', 'probe-rs': 'flashing',
+  'cargo flash': 'flashing', 'fastboot flash': 'flashing', 'flash image': 'flashing',
+  'bulk copy or disk benchmark': 'bulk io', dd: 'disk benchmark', 'recursive copy': 'bulk io', archive: 'bulk io',
+  'PowerShell copy or archive': 'bulk io', 'docker build': 'bulk io', 'git clone': 'bulk io',
+  cargo: 'cargo', 'npm build or test': 'npm build or test', pytest: 'pytest', dotnet: 'dotnet', msbuild: 'dotnet',
+  'gradle or maven': 'gradle', make: 'make', 'cmake --build': 'cmake --build', 'go test ./...': 'go test',
+}
+
+/** The class a built-in rule's command falls in: its label's class, refined by the command where one label covers two. */
+const classOf = (label: string, segment: string): string | undefined => {
+  const cls = CLASS_OF_LABEL[label]
+  if (cls === 'bulk io' && /(?:^|[\s;&|(\\/])(?:fio|diskspd)(?:\.exe)?(?![\w-])/i.test(segment)) return 'disk benchmark'
+  if (cls === 'gradle' && /(?:^|[\s\\/])mvnw?(?:\.cmd|\.bat)?(?![\w-])/i.test(segment)) return 'maven'
+  return cls
+}
+
+/** The terms of a rule with no prior (a user rule without `demand`): each of its resources whole, as in 0.3. */
+const wholeTerms = (resources: readonly string[]): Partial<Record<Kind, Term>> =>
+  Object.fromEntries(resources.flatMap(r => (isKind(r) ? [[r, ALL]] : [])))
+
+/** Whether `r` is a resource kind. */
+export const isKind = (r: string): r is Kind => ['cpu', 'ram', 'disk', 'gpu', 'vram', 'device'].includes(r)
+
+/** User-given terms (`demand` of a resourcePatterns rule): numbers or "all" per kind; the rule's other resources whole. */
+const userTerms = (resources: readonly string[], demand: Readonly<Record<string, Amount>>): Partial<Record<Kind, Term>> => ({
+  ...wholeTerms(resources),
+  ...Object.fromEntries(Object.entries(demand).flatMap(([k, v]) => (isKind(k) ? [[k, v === 'all' ? ALL : fixed(v)]] : []))),
+})
+
+/** What a matched rule names: its label, its resources, its user `demand` if any, and the command it matched. */
+export type MatchedRule = { label: string; resources: readonly string[]; demand?: Readonly<Record<string, Amount>>; segment: string; isUser: boolean }
+
+/**
+ * The demand of one matched rule: a user rule's own `demand` (its other resources whole), a built-in rule's prior with the
+ * parallelism read from its command, or (no prior) each of its resources whole.
+ */
+export const demandOf = (m: MatchedRule): RuleDemand => {
+  if (m.isUser) return { cls: m.label, terms: m.demand ? userTerms(m.resources, m.demand) : wholeTerms(m.resources) }
+  const cls = classOf(m.label, m.segment)
+  const prior = cls === undefined ? undefined : PRIORS[cls]
+  if (cls === undefined || !prior) return { cls: m.label, terms: wholeTerms(m.resources) }
+  const terms = { ...wholeTerms(m.resources.filter(r => !(r in prior.terms))), ...prior.terms }
+  if (!prior.tool) return { cls, terms }
+  const isTest = cls === 'cargo' && /\bcargo\s+(?:\+\S+\s+)?test\b/.test(m.segment)
+  const jobs: Elastic = {
+    ask: jobsOf(prior.tool, m.segment), fallback: prior.fallback ?? 'cores', adjustable: prior.adjustable === true,
+    ...(isTest ? { testThreads: testThreadsOf(m.segment) ?? 'cores' } : {}),
+  }
+  return { cls, terms, jobs }
+}
+
+/** A term at parallelism `j`: the whole resource, or its amount (capped at capacity where the demand is resolved). */
+export const termAt = (t: Term, j: number): Amount => {
+  switch (t.kind) {
+    case 'all': return 'all'
+    case 'fixed': return t.n
+    case 'linear': return t.base + t.perJob * j
+  }
+}
+
+/** The parallelism a rule runs at when nothing chooses it: its given count, or its tool's default, on `cores` cores. */
+export const defaultJobs = (e: Elastic, cores: number): number => jobsCount(e.ask, cores, e.fallback === 'cores' ? cores : e.fallback)
+
+/** The amount per kind of a rule run at `j`; cargo test's cpu is at least its test threads. */
+export const amountsAt = (d: RuleDemand, j: number, cores: number): Partial<Record<Kind, Amount>> => {
+  const base: Partial<Record<Kind, Amount>> = Object.fromEntries(Object.entries(d.terms).map(([k, t]) => [k, termAt(t, j)]))
+  const threads = d.jobs?.testThreads
+  if (threads === undefined || base.cpu === undefined || base.cpu === 'all') return base
+  return { ...base, cpu: Math.max(base.cpu, threads === 'cores' ? cores : threads) }
+}
+
+/** Two amounts combined for one resource (commands of one line run in turn): the larger; 'all' wins. */
+export const maxAmount = (a: Amount | undefined, b: Amount): Amount =>
+  a === undefined ? b : a === 'all' || b === 'all' ? 'all' : Math.max(a, b)
+
+/** The kind of a resource id: cpu, ram, device, gpu (`gpu`, `gpu-<i>`), vram (`vram`, `vram-<i>`) or disk (`disk`, `disk-<id>`). */
+export const kindOfId = (id: string): Kind | undefined => {
+  if (id === 'cpu' || id === 'ram' || id === 'device') return id
+  if (/^gpu(?:-\d+)?$/.test(id)) return 'gpu'
+  if (/^vram(?:-\d+)?$/.test(id)) return 'vram'
+  return id === 'disk' || id.startsWith('disk-') ? 'disk' : undefined
+}
+
+/** The default share of a names-only tool acquire: cpu in cores; ram, vram, gpu compute and disk load in percent of capacity. */
+export type Shares = { cpu: number; ram: number; vram: number; gpu: number; disk: number }
+
+/** The user's decision: cpu 1 core, ram and vram 25 %, gpu compute 50 %, disk 25 % (a device is always whole). */
+export const DEFAULT_SHARES: Readonly<Shares> = { cpu: 1, ram: 25, vram: 25, gpu: 50, disk: 25 }
+
+const PERCENT = 100
+
+/**
+ * The `defaultShares` option: a JSON object with any of the keys of Shares (cpu in cores, the others in percent from
+ * above 0 to 100). Keys not given keep the default; entries that are not valid are named in `invalid`. Never throws.
+ */
+export const parseShares = (text: string): { shares: Shares; invalid: string[] } => {
+  if (!text.trim()) return { shares: { ...DEFAULT_SHARES }, invalid: [] }
+  const parsed = jsonObject(text)
+  if (!parsed) return { shares: { ...DEFAULT_SHARES }, invalid: ['defaultShares is not a JSON object'] }
+  const valid = (k: string, v: unknown): v is number =>
+    k in DEFAULT_SHARES && typeof v === 'number' && Number.isFinite(v) && v > 0 && (k === 'cpu' || v <= PERCENT)
+  const entries = Object.entries(parsed)
+  return {
+    shares: { ...DEFAULT_SHARES, ...Object.fromEntries(entries.filter(([k, v]) => valid(k, v))) },
+    invalid: entries.filter(([k, v]) => !valid(k, v)).map(([k]) => `defaultShares.${k}`),
+  }
+}
+
+/** The object of a JSON text, or null when it is not one. */
+export const jsonObject = (text: string): Record<string, unknown> | null => {
+  try {
+    const v: unknown = JSON.parse(text)
+    return v !== null && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v)) : null
+  } catch { return null }
+}
+
+/** A resource's capacity as a share sees it: its amount, and whether it fell back to a 0.3 mutex (capacity 1). */
+export type ShareBase = { cap: number; mutex: boolean }
+
+/** The default share of resource `id`: a device, or a resource degraded to a mutex, is taken whole (1). */
+export const shareOf = (id: string, base: ShareBase, shares: Readonly<Shares>): number => {
+  const kind = kindOfId(id)
+  if (base.mutex || kind === undefined || kind === 'device') return base.cap
+  if (kind === 'cpu') return Math.min(Math.max(Math.round(shares.cpu), 1), base.cap)
+  return Math.min(Math.max(Math.ceil((base.cap * shares[kind]) / PERCENT), 1), base.cap)
+}
+
+/** What checking a tool call's `amounts` found: the amounts per id, or why they are refused. */
+export type AmountsCheck = { ok: true; amounts: Record<string, Amount> } | { ok: false; error: string }
+
+/**
+ * Checks a tool call's `amounts` (resource id to a number or "all"): every id must be one `isKnown` accepts, every number
+ * above 0 and at most the resource's capacity (rounded up to a whole unit). Undefined `raw` is no amounts at all.
+ */
+export const checkAmounts = (raw: unknown, isKnown: (id: string) => boolean, capOf: (id: string) => number): AmountsCheck => {
+  if (raw === undefined || raw === null) return { ok: true, amounts: {} }
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, error: 'amounts must be an object of resource id to a number or "all"' }
+  const entries = Object.entries(raw)
+  const unknown = entries.filter(([id]) => !isKnown(id)).map(([id]) => id)
+  if (unknown.length > 0) return { ok: false, error: `amounts names unknown resource(s): ${unknown.join(', ')}` }
+  const bad = entries.filter(([id, v]) => v !== 'all' && !(typeof v === 'number' && Number.isFinite(v) && v > 0 && Math.ceil(v) <= capOf(id)))
+  if (bad.length > 0) return { ok: false, error: `amounts must be above 0 and at most the capacity: ${bad.map(([id, v]) => `${id}=${String(v)} (capacity ${capOf(id)})`).join(', ')}` }
+  return { ok: true, amounts: Object.fromEntries(entries.map(([id, v]) => [id, typeof v === 'number' ? Math.ceil(v) : 'all'])) }
+}

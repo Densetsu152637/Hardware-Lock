@@ -11,6 +11,8 @@ export const TOOL = 'mcp__hardware-lock__hardware_lock'
 export const SID = 'sess-me'
 export const NOW = Date.parse('2026-10-26T12:00:00Z')
 export const MIN = 60_000
+/** The tests' options for a mutex-mode session (0.3 behaviour, the rollback): the suite of 0.3 runs under it. */
+export const MUTEX = { options: { lockModel: 'mutex' } }
 
 export const HOME_WIN = 'C:\\Users\\me'
 export const HOME_POSIX = '/home/me'
@@ -45,6 +47,10 @@ export type World = {
   stall: boolean
   /** Runs after the mod writes a file whose path contains the text (a heartbeat already in flight). */
   onWrite?: { match: string; run: () => void }
+  /** Lease mode: the raw disk sample answer at a moment (mock ms); set, it is used instead of `answers.perf`. */
+  perfAt?: (nowMs: number) => string
+  /** The next `count` reads of a file whose path contains `match` fail, as during a replace on Windows. */
+  failReads?: { match: string; count: number }
   root: string
   locks: string
   /** The cpu lock: the default resource of the helpers below. */
@@ -54,7 +60,7 @@ export type World = {
   /** The session's directory. */
   cwd: string
   /** What the commands that read the machine answer; null is a failed command. */
-  answers: { disks: string | null; readings: string | null; nvidia: string | null; lsblk: string | null; nproc: string }
+  answers: { disks: string | null; readings: string | null; nvidia: string | null; lsblk: string | null; nproc: string; machine: string | null; gpus: string | null; /** Lease mode: the raw disk sample answers, used in turn (the last one stays); null: memory only. */ perf: string[] | null }
 }
 
 export const DISKS_JSON = JSON.stringify([
@@ -62,6 +68,8 @@ export const DISKS_JSON = JSON.stringify([
   { number: 1, name: 'Example HDD', media: 'HDD', bus: 'SATA', letters: ['D', 'E'] },
 ])
 export const READINGS_OK = JSON.stringify({ ramFreeKb: 8_000_000, ramTotalKb: 16_000_000, cpu: 10 })
+/** Lease mode: 16 logical cores and 16 000 000 KiB of RAM (15 625 MiB), as READ_MACHINE_WINDOWS answers. */
+export const MACHINE_OK = JSON.stringify({ cores: 16, ramTotalKb: 16_000_000 })
 
 export const LSBLK_JSON = JSON.stringify({ blockdevices: [
   { name: 'sda', type: 'disk', rota: false, mountpoints: [null], children: [{ name: 'sda1', type: 'part', rota: false, mountpoints: ['/'] }, { name: 'sda2', type: 'part', rota: false, mountpoints: ['/home'] }] },
@@ -93,7 +101,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
     clock, session, files: new Map(), dirs: new Map(), ran: [], sent: [], agents: [], slowProcess: 0, submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
     root, locks: `${root}/locks`, lock: `${root}/locks/cpu`, owner: `${root}/locks/cpu/owner.json`, waiters: `${root}/waiters`,
     cwd: opts.cwd ?? (home.includes('\\') ? 'C:/Projects/app' : '/home/me/app'),
-    answers: { disks: DISKS_JSON, readings: READINGS_OK, nvidia: null, lsblk: null, nproc: '8' },
+    answers: { disks: DISKS_JSON, readings: READINGS_OK, nvidia: null, lsblk: null, nproc: '8', machine: MACHINE_OK, gpus: null, perf: null },
   }
   const mkdirs = (p: string) => { for (const d of [p, ...parentsOf(p)]) if (!w.dirs.has(d)) w.dirs.set(d, clock.now()) }
   const touch = (d: string | undefined) => { if (d && w.dirs.has(d)) w.dirs.set(d, clock.now()) }
@@ -120,6 +128,8 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
 
   on('fs.exists', async (_$, e) => { if (w.stall) await clock.sleep(10 * MIN); const p = norm(e.path); return { value: w.files.has(p) || w.dirs.has(p) } as never })
   on('fs.read', (_$, e) => {
+    const fr = w.failReads
+    if (fr && fr.count > 0 && norm(e.path).includes(fr.match)) { fr.count--; throw new Error(`EBUSY ${e.path}`) }
     const t = w.files.get(norm(e.path))
     if (t === undefined) throw new Error(`ENOENT ${e.path}`)
     return { value: t } as never
@@ -156,8 +166,8 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
     const res = (exitCode: number) => ({ value: { exitCode, stdout: '', stderr: exitCode ? 'failed' : '' } }) as never
     const answered = (text: string | null) => ({ value: { exitCode: text === null ? 1 : 0, stdout: text ?? '', stderr: '' } }) as never
     const joined = argv.join(' ')
-    if (argv[0] === 'powershell') return answered(joined.includes('Get-PhysicalDisk') ? w.answers.disks : joined.includes('Win32_OperatingSystem') ? w.answers.readings : null)
-    if (argv[0] === 'nvidia-smi') return answered(w.answers.nvidia)
+    if (argv[0] === 'powershell') return answered(joined.includes('Get-PhysicalDisk') ? w.answers.disks : joined.includes('NumberOfLogicalProcessors') ? w.answers.machine : joined.includes('PerfDisk') ? (w.perfAt ? w.perfAt(clock.now()) : w.answers.perf ? (w.answers.perf.length > 1 ? w.answers.perf.shift() ?? null : w.answers.perf[0] ?? null) : w.answers.readings) : joined.includes('Win32_OperatingSystem') ? w.answers.readings : null)
+    if (argv[0] === 'nvidia-smi') return answered(joined.includes('index,utilization.gpu') ? w.answers.gpus : w.answers.nvidia)
     if (argv[0] === 'lsblk') return answered(w.answers.lsblk)
     if (argv[0] === 'nproc') return answered(w.answers.nproc)
     if (argv[0] === 'cmd' && argv[1] === '/c') argv.splice(0, 2)
@@ -312,3 +322,4 @@ export const bashLater = async ($: Engine, w: World, command: string, tool = 'Ba
   await w.clock.advance(7_000)
   return done
 }
+

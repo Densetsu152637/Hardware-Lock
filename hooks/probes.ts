@@ -26,7 +26,7 @@ const DETECT_LSBLK_TIMEOUT_MS = 10_000
 export type DetectMode = 'cached' | 'fresh'
 
 /** The resource ids this session holds or waits for now. */
-const idsInUse = (c: Ctx): Set<string> => new Set([...[...c.s.holds.values()].map(h => h.id), ...[...c.s.waits.values()].flatMap(w => w.resources)])
+const idsInUse = (c: Ctx): Set<string> => new Set([...[...c.s.holds.values()].map(h => h.id), ...[...c.s.leases.values()].flatMap(h => Object.keys(h.lease.amounts)), ...[...c.s.waits.values()].flatMap(w => w.resources)])
 
 /**
  * Puts a detection in place. A disk this session holds or waits for keeps its id while it does, ahead of the detected

@@ -1,14 +1,14 @@
 import { expect, test } from 'claude-code/testing'
 
 import { freedPrompt } from './logic'
-import { MIN, NOW, SID, bash, freeLock, holdAs, lock, notes, ownerOf, bashLater, rig, rowOf, runCommand, shell, waiterFile } from './harness'
+import { MIN, NOW, SID, bash, freeLock, holdAs, lock, notes, ownerOf, bashLater, rig, rowOf, runCommand, shell, waiterFile, MUTEX } from './harness'
 
 const tombs = (w: { dirs: Map<string, number> }) => [...w.dirs.keys()].filter(d => /\/stale-/.test(d))
 const tmps = (w: { files: Map<string, string> }) => [...w.files.keys()].filter(f => f.endsWith('.tmp'))
 
 // ---- F1: takeover and acquisition cannot produce two holders ------------------------------------------------------
 
-test('F1 acquire: the owner record comes from a temporary file under the root, renamed in, and carries a token', async ($, on) => {
+test('F1 acquire: the owner record comes from a temporary file under the root, renamed in, and carries a token', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
@@ -21,7 +21,7 @@ test('F1 acquire: the owner record comes from a temporary file under the root, r
   expect([...w.files.keys()].filter(f => f.startsWith(`${w.lock}/`))).toEqual([`${w.owner}`])
 })
 
-test('F1 takeover: a stale lock swapped for a live one under the rename is put back, and the live holder keeps it', async ($, on) => {
+test('F1 takeover: a stale lock swapped for a live one under the rename is put back, and the live holder keeps it', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'dead', 3 * MIN)
@@ -34,7 +34,7 @@ test('F1 takeover: a stale lock swapped for a live one under the rename is put b
   expect(tombs(w)).toEqual([])
 })
 
-test('F1 takeover: a fresh lock directory whose owner is not written yet is put back too', async ($, on) => {
+test('F1 takeover: a fresh lock directory whose owner is not written yet is put back too', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'dead', 3 * MIN)
@@ -46,7 +46,7 @@ test('F1 takeover: a fresh lock directory whose owner is not written yet is put 
   expect(w.files.has(w.owner)).toBe(false)
 })
 
-test('F1 acquire: the lock is this session own only when the token read back matches', async ($, on) => {
+test('F1 acquire: the lock is this session own only when the token read back matches', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   w.afterOwnerMove = () => holdAs(w, 'rival', 0)
@@ -59,7 +59,7 @@ test('F1 acquire: the lock is this session own only when the token read back mat
 
 // ---- F2: a heartbeat in flight never resurrects or overwrites ------------------------------------------------------
 
-test('F2 heartbeat: one in flight when the lock is cleared does not recreate it, and leaves no temp file', async ($, on) => {
+test('F2 heartbeat: one in flight when the lock is cleared does not recreate it, and leaves no temp file', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
@@ -72,7 +72,7 @@ test('F2 heartbeat: one in flight when the lock is cleared does not recreate it,
   expect(w.dirs.has(w.lock)).toBe(false)
 })
 
-test('F2 heartbeat: one in flight when the lock is released does not recreate it', async ($, on) => {
+test('F2 heartbeat: one in flight when the lock is released does not recreate it', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
@@ -84,7 +84,7 @@ test('F2 heartbeat: one in flight when the lock is released does not recreate it
   expect(tmps(w)).toEqual([])
 })
 
-test('F2 heartbeat: one in flight when another session takes the lock over does not overwrite its record', async ($, on) => {
+test('F2 heartbeat: one in flight when another session takes the lock over does not overwrite its record', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
@@ -99,7 +99,7 @@ test('F2 heartbeat: one in flight when another session takes the lock over does 
 
 // ---- F3: session end is one rename ---------------------------------------------------------------------------------
 
-test('F3 session end: one rename of the lock directory to a tombstone, nothing else spawned', async ($, on) => {
+test('F3 session end: one rename of the lock directory to a tombstone, nothing else spawned', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
@@ -111,7 +111,7 @@ test('F3 session end: one rename of the lock directory to a tombstone, nothing e
   expect(w.dirs.has(w.lock)).toBe(false)
 })
 
-test('F3 session end: a lock whose token is not this session\'s is left alone', async ($, on) => {
+test('F3 session end: a lock whose token is not this session\'s is left alone', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
@@ -124,7 +124,7 @@ test('F3 session end: a lock whose token is not this session\'s is left alone', 
   expect(ownerOf(w)?.sessionId).toBe('other')
 })
 
-test('F3 tombstones: left behind by a release, they are swept by the next acquire once old enough', async ($, on) => {
+test('F3 tombstones: left behind by a release, they are swept by the next acquire once old enough', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
@@ -137,7 +137,7 @@ test('F3 tombstones: left behind by a release, they are swept by the next acquir
 
 // ---- F4: transient rename failures --------------------------------------------------------------------------------
 
-test('F4 takeover: a rename that fails twice while the lock is still there is retried and succeeds', async ($, on) => {
+test('F4 takeover: a rename that fails twice while the lock is still there is retried and succeeds', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'dead', 3 * MIN)
@@ -149,7 +149,7 @@ test('F4 takeover: a rename that fails twice while the lock is still there is re
   expect(ownerOf(w)?.sessionId).toBe(SID)
 })
 
-test('F4 takeover: a rename that keeps failing queues the session instead of reporting an error', async ($, on) => {
+test('F4 takeover: a rename that keeps failing queues the session instead of reporting an error', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'dead', 3 * MIN)
@@ -165,7 +165,7 @@ test('F4 takeover: a rename that keeps failing queues the session instead of rep
 
 // ---- F5: sleep and hibernate ---------------------------------------------------------------------------------------
 
-test('F5 sleep: with the ticker running, a gap in this session\'s timers means no lock is judged stale for STALE_MS after resuming', async ($, on) => {
+test('F5 sleep: with the ticker running, a gap in this session\'s timers means no lock is judged stale for STALE_MS after resuming', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'holder', 1_000)
@@ -183,7 +183,7 @@ test('F5 sleep: with the ticker running, a gap in this session\'s timers means n
   expect(w.submitted.length).toBe(1)
 })
 
-test('R3 clear: a /clear does not stop the ticker, so staleness is still judged afterwards', async ($, on) => {
+test('R3 clear: a /clear does not stop the ticker, so staleness is still judged afterwards', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await $.session.end({ sessionId: SID, reason: 'clear' } as never)
@@ -192,7 +192,7 @@ test('R3 clear: a /clear does not stop the ticker, so staleness is still judged 
   expect((await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })).acquired).toBe(true)
 })
 
-test('R1 token: a record of this session left by a write that outlived the release is not this session\'s hold', async ($, on) => {
+test('R1 token: a record of this session left by a write that outlived the release is not this session\'s hold', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' })
@@ -208,7 +208,7 @@ test('R1 token: a record of this session left by a write that outlived the relea
   expect((await bashLater($, w, 'cargo bench')).deny).toContain('hardware_lock')
 })
 
-test('R1 token: a resumed session takes the token from the record on disk and keeps its hold', async ($, on) => {
+test('R1 token: a resumed session takes the token from the record on disk and keeps its hold', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on, { start: false })
   holdAs(w, SID, 10_000)
@@ -217,7 +217,7 @@ test('R1 token: a resumed session takes the token from the record on disk and ke
   expect((await bash($, 'cargo bench')).deny).toBeUndefined()
 })
 
-test('R2 acquire: an owner record that cannot be placed does not leave an empty lock directory behind', async ($, on) => {
+test('R2 acquire: an owner record that cannot be placed does not leave an empty lock directory behind', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   w.failOwnerMoves = 99
@@ -229,7 +229,7 @@ test('R2 acquire: an owner record that cannot be placed does not leave an empty 
   expect(tmps(w)).toEqual([])
 })
 
-test('R4 sweep: owner temp files older than a minute are deleted with the tombstones, fresh ones are not', async ($, on) => {
+test('R4 sweep: owner temp files older than a minute are deleted with the tombstones, fresh ones are not', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   w.dirs.set(w.root, NOW)
@@ -239,7 +239,7 @@ test('R4 sweep: owner temp files older than a minute are deleted with the tombst
   expect(tmps(w)).toEqual([`${w.root}/owner-abc-${NOW - 5_000}-yyy.tmp`])
 })
 
-test('R5 /hwlock break: only the person own prompt is accepted (composer, bridge, sdk)', async ($, on) => {
+test('R5 /hwlock break: only the person own prompt is accepted (composer, bridge, sdk)', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
@@ -253,7 +253,7 @@ test('R5 /hwlock break: only the person own prompt is accepted (composer, bridge
   }
 })
 
-test('N-a acquire: a lock directory another session created since our mkdir is not moved away', async ($, on) => {
+test('N-a acquire: a lock directory another session created since our mkdir is not moved away', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   w.failOwnerMoves = 99
@@ -268,7 +268,7 @@ test('N-a acquire: a lock directory another session created since our mkdir is n
 
 // ---- N1: unreadable owner ------------------------------------------------------------------------------------------
 
-test('N1 unreadable owner: a fresh lock with a garbled owner.json is held by an unknown session until it is stale', async ($, on) => {
+test('N1 unreadable owner: a fresh lock with a garbled owner.json is held by an unknown session until it is stale', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   w.dirs.set(w.root, NOW)
@@ -286,7 +286,7 @@ test('N1 unreadable owner: a fresh lock with a garbled owner.json is held by an 
 
 // ---- N3: the turn ended while the note was stored ------------------------------------------------------------------
 
-test('N3 wake: a note appended as the turn ends is followed by a prompt', async ($, on) => {
+test('N3 wake: a note appended as the turn ends is followed by a prompt', MUTEX, async ($, on) => {
   let armed = false
   on('session.append', { door: 'note' }, async (_$, e, next) => {
     if (armed) {
@@ -309,7 +309,7 @@ test('N3 wake: a note appended as the turn ends is followed by a prompt', async 
 
 // ---- N4: the registered tool name ---------------------------------------------------------------------------------
 
-test('N4 tool name: the name $.tool.register returns is the one the mod answers', async ($, on) => {
+test('N4 tool name: the name $.tool.register returns is the one the mod answers', MUTEX, async ($, on) => {
   shell(on)
   await rig($, on, { toolName: 'mcp__renamed__lockbox' })
   expect((await lock($, { action: 'acquire', resources: ['cpu'], hardware: 'GPU', reason: 'x' }, 'mcp__renamed__lockbox')).acquired).toBe(true)
@@ -317,7 +317,7 @@ test('N4 tool name: the name $.tool.register returns is the one the mod answers'
 
 // ---- N7: wording and /hwlock break ---------------------------------------------------------------------------------
 
-test('N7 wake: a woken session that finds the lock taken is queued again by acquire, and woken again', async ($, on) => {
+test('N7 wake: a woken session that finds the lock taken is queued again by acquire, and woken again', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)
@@ -333,7 +333,7 @@ test('N7 wake: a woken session that finds the lock taken is queued again by acqu
   expect(w.submitted.length).toBe(2)
 })
 
-test('N7 /hwlock break: refused when it does not come from the person typing', async ($, on) => {
+test('N7 /hwlock break: refused when it does not come from the person typing', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000)

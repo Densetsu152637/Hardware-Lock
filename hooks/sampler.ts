@@ -1,0 +1,225 @@
+import type { EngineInterface } from 'claude-code'
+
+import { moveArgv, removeFileArgv } from './logic'
+import type { Layout } from './logic'
+import { GPU_QUERY, parseGpuQuery, parseMeminfo } from './resources'
+import type { Memory } from './resources'
+import { listDir, pause, presence, rand, readText, run, runOut } from './io'
+import { gpuId, vramId } from './capacity'
+import type { Capacity } from './capacity'
+import { leaseUsage } from './ledger'
+import type { LiveReading, Usage } from './ledger'
+import { scanLeases } from './leasefs'
+import type { V2 } from './ledgerguard'
+import { READ_SAMPLE_WINDOWS, diskLoads, parseDiskstats, parseWindowsSample } from './diskload'
+import type { RawDisks } from './diskload'
+import { baselinesAfter, isFresh, liveReading, parseSamples, probeOf } from './samples'
+import type { Derived, Probe, Samples } from './samples'
+import type { Ctx } from './state'
+
+// Taking samples for the live clause, outside the guard: RAM, each GPU's memory and compute, and each disk's load from
+// raw counters (deltas against the file's last reading, or a 1 s two-shot), written to `v2/samples.json` (tmp + rename,
+// no guard, last writer wins) for every session.
+
+const READ_TIMEOUT_MS = 5_000
+const JSON_INDENT = 2
+const PERCENT = 100
+/** A raw disk reading in the file older than this gives no delta: a two-shot sample is taken instead. */
+const RAW_MAX_AGE_MS = 120_000
+/** The pause between the two readings of a two-shot sample. */
+const TWO_SHOT_MS = 1_000
+
+/** Reads the samples file; null when there is none or it is not one. Never throws. */
+export async function readSamples($: EngineInterface, v: V2): Promise<Samples | null> {
+  const text = await readText($, v.samples)
+  return text === null ? null : parseSamples(text)
+}
+
+/** What the host measured: RAM, busy cores, and the raw disk counters. */
+type Host = { mem?: Memory; busyCores?: number; disks: RawDisks; /** The disks the host query listed, when it answered at all. */ listed?: string[] }
+
+/** RAM, busy cores and the raw disk counters: one PowerShell call on Windows (CPU load × cores), /proc elsewhere (loadavg). */
+async function readHost(c: Ctx, $: EngineInterface, l: Layout, wantDisks: boolean): Promise<Host> {
+  const cores = c.s.machine?.info.cores
+  if (l.isWindows) {
+    const text = await runOut($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', READ_SAMPLE_WINDOWS], READ_TIMEOUT_MS)
+    if (text === null) return { disks: {} }
+    const got = parseWindowsSample(text)
+    return { ...(got.mem ? { mem: got.mem } : {}), disks: got.disks, listed: Object.keys(got.disks), ...(got.cpuPercent !== undefined && cores ? { busyCores: (got.cpuPercent * cores) / PERCENT } : {}) }
+  }
+  const meminfo = await readText($, '/proc/meminfo')
+  const mem = meminfo === null ? undefined : parseMeminfo(meminfo)
+  const load = Number(((await readText($, '/proc/loadavg')) ?? '').trim().split(/\s+/)[0])
+  const stats = wantDisks ? await readText($, '/proc/diskstats') : null
+  const disks = stats === null ? {} : parseDiskstats(stats, await $.clock.now(), c.s.disks.map(d => d.id))
+  return { ...(mem ? { mem } : {}), disks, ...(stats !== null ? { listed: Object.keys(disks) } : {}), ...(Number.isFinite(load) && load > 0 ? { busyCores: load } : {}) }
+}
+
+/** The GPUs' memory and compute now. */
+async function readGpus($: EngineInterface): Promise<Pick<Derived, 'mem' | 'load'>> {
+  const text = await runOut($, GPU_QUERY, READ_TIMEOUT_MS)
+  const gpus = text === null ? [] : parseGpuQuery(text)
+  return {
+    mem: Object.fromEntries(gpus.map(g => [vramId(g.index), { used: g.usedMiB, total: g.totalMiB }])),
+    load: Object.fromEntries(gpus.map(g => [gpuId(g.index), Math.min(Math.max(g.util, 0), PERCENT)])),
+  }
+}
+
+/** What a measurement found: the derived values, the raw disk counters read last, and when. */
+type Measured = { derived: Derived; raw: RawDisks; rawAt: number; peaks: Samples['peaks']; listed?: string[] }
+
+/**
+ * Measures what `probes` cover now. Disk load comes from the delta of a raw reading against the file's (at most
+ * RAW_MAX_AGE_MS old), else from a second reading TWO_SHOT_MS later.
+ */
+async function measure(c: Ctx, $: EngineInterface, l: Layout, probes: ReadonlySet<Probe>, prev: Samples | null): Promise<Measured> {
+  const wantDisks = probes.has('disk')
+  const first: Host = probes.has('ram') || wantDisks ? await readHost(c, $, l, wantDisks) : { disks: {} }
+  const firstAt = await $.clock.now()
+  const usable = prev?.raw && prev.rawAt !== undefined && firstAt - prev.rawAt <= RAW_MAX_AGE_MS && firstAt - prev.rawAt >= TWO_SHOT_MS ? prev.raw : undefined
+  let raw = first.disks
+  let base = usable
+  if (wantDisks && !base && Object.keys(first.disks).length > 0) {
+    await pause($, TWO_SHOT_MS)
+    base = first.disks
+    raw = (await readHost(c, $, l, true)).disks
+  }
+  const now = await $.clock.now()
+  const loads = wantDisks && base ? diskLoads(base, raw, c.s.disks, prev?.peaks ?? {}, now) : { load: {}, readShare: {}, peaks: prev?.peaks ?? {} }
+  const gpus = probes.has('vram') || probes.has('gpu') ? await readGpus($) : { mem: {}, load: {} }
+  const mem: Record<string, Memory> = { ...(first.mem ? { ram: first.mem } : {}), ...gpus.mem }
+  const cpu: Record<string, number> = first.busyCores !== undefined ? { cpu: first.busyCores } : {}
+  return { derived: { mem, load: { ...loads.load, ...gpus.load, ...cpu }, readShare: loads.readShare }, raw, rawAt: now, peaks: loads.peaks, ...(first.listed ? { listed: first.listed } : {}) }
+}
+
+/** Writes the samples file whole: a temp file in `v2/tmp` renamed over it. Never throws. */
+async function writeSamples($: EngineInterface, v: V2, s: Samples): Promise<void> {
+  const tmp = `${v.tmp}/samples-${await $.clock.now()}-${rand()}.json`
+  try { await $.fs.write(tmp, JSON.stringify(s, null, JSON_INDENT)) } catch { return }
+  if (!(await run($, moveArgv(tmp, v.samples, v.isWindows, true)))) await run($, removeFileArgv(tmp, v.isWindows))
+}
+
+/** The full grants of the active leases per resource and their ids (a read, no reclaim). */
+async function activeGrants(c: Ctx, $: EngineInterface, v: V2, caps: Readonly<Record<string, Capacity>>, now: number): Promise<{ grants: Usage; ids: string[] }> {
+  const scan = await scanLeases(c, $, v, now, false)
+  if (scan.kind === 'failed') return { grants: {}, ids: [] }
+  const grants = scan.active.map(e => leaseUsage(e.lease, caps)).reduce<Usage>((sum, u) => {
+    const out = { ...sum }
+    for (const [id, n] of Object.entries(u)) out[id] = (out[id] ?? 0) + n
+    return out
+  }, {})
+  return { grants, ids: scan.active.map(e => e.lease.leaseId) }
+}
+
+/** The probes a measurement answered, from what it found. */
+const answeredOf = (d: Derived): Probe[] =>
+  [...new Set([...Object.keys(d.mem), ...Object.keys(d.load)].flatMap(id => probeOf(id) ?? []))]
+
+/**
+ * Takes a sample of what `probes` cover, outside the guard, and writes it for every session: the measurements (only
+ * what was measured now), the baselines moved by them and the active grants, the raw disk counters and peaks, and the
+ * probes that answered. The resources measured are remembered by this session. Returns it.
+ */
+export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: ReadonlySet<Probe>, caps: Readonly<Record<string, Capacity>>): Promise<Samples> {
+  const prev = await readSamples($, v)
+  const m = await measure(c, $, v.base, probes, prev)
+  const now = await $.clock.now()
+  const answered = answeredOf(m.derived)
+  for (const p of answered) c.s.probesWorked.add(p)
+  for (const id of [...Object.keys(m.derived.mem), ...Object.keys(m.derived.load)]) c.s.measuredIds.add(id)
+  const active = await activeGrants(c, $, v, caps, now)
+  const released = (prev?.leaseIds ?? []).filter(id => !active.ids.includes(id))
+  const fresh: Samples = {
+    at: now, derived: m.derived, baseline: baselinesAfter(prev?.baseline ?? {}, m.derived, active.grants), probes: answered, leaseIds: active.ids, released,
+    ...(prev ? { prevAt: prev.at } : {}), ...(Object.keys(m.raw).length > 0 ? { raw: m.raw, rawAt: m.rawAt } : prev?.raw ? { raw: prev.raw, rawAt: prev.rawAt } : {}),
+    ...(m.peaks ? { peaks: m.peaks } : {}), ...(m.listed ?? prev?.listed ? { listed: m.listed ?? prev?.listed } : {}),
+  }
+  await writeSamples($, v, fresh)
+  return fresh
+}
+
+/** The live clause's inputs for a request: a fresh reading per measured resource, those waiting for one, and those judged on the ledger alone (no probe). */
+export type LiveInputs = { live: Record<string, LiveReading>; waiting: string[]; ledgerOnly: string[]; /** When the readings in `live` were taken: the decision judges their age again inside the guard. */ at?: number }
+
+/** The live clause's total and margin of a measured resource. */
+const boundOf = (c: Ctx, id: string, cap: Capacity, mem: Memory | undefined) => {
+  const kind = probeOf(id)
+  if (kind === 'ram') { const total = mem?.total ?? cap.total ?? cap.cap; return { total, margin: (total * c.cfg.th.minFreeRamPercent) / PERCENT } }
+  if (kind === 'vram') return { total: mem?.total ?? cap.total ?? cap.cap, margin: c.cfg.th.minFreeVramMiB }
+  return { total: cap.total ?? cap.cap, margin: 0 }
+}
+
+/**
+ * Whether no probe can measure `id` on this machine, so it is judged on the ledger alone: RAM on a system with neither
+ * PowerShell nor /proc/meminfo; a disk that is no detected physical disk, that a host query that answered did not list,
+ * or on a system without /proc/diskstats. A GPU with a capacity was listed by nvidia-smi, so its probe exists. A failed
+ * or slow sample never makes a probe unavailable: the job waits for a reading. Never throws.
+ */
+export async function probeUnavailable(c: Ctx, $: EngineInterface, l: Layout, id: string, s: Samples | null): Promise<boolean> {
+  const kind = probeOf(id)
+  if (kind === 'ram') return !l.isWindows && (await presence($, '/proc/meminfo')) === false
+  if (kind !== 'disk') return false
+  if (!c.s.disks.some(d => d.id === id && d.media !== 'network')) return true
+  if (s?.listed && !s.listed.includes(id)) return true
+  return !l.isWindows && (await presence($, '/proc/diskstats')) === false
+}
+
+/**
+ * The live readings for the measured resources of a request: from the samples file when it is at most READING_GATE_MS
+ * old, else from a sample taken now (outside the guard). A resource whose probe exists but has no fresh reading waits
+ * ('waiting for a reading'); one no probe can measure here is judged on the ledger alone. Never throws.
+ */
+export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly string[], caps: Readonly<Record<string, Capacity>>): Promise<LiveInputs> {
+  const measured = ids.filter(id => probeOf(id) !== undefined && !(caps[id]?.mutex ?? true))
+  if (measured.length === 0) return { live: {}, waiting: [], ledgerOnly: [] }
+  const probes = new Set(measured.flatMap(id => probeOf(id) ?? []))
+  const now = await $.clock.now()
+  const known = await readSamples($, v)
+  const none = new Set<string>()
+  for (const id of measured) if (await probeUnavailable(c, $, v.base, id, known)) none.add(id)
+  const covered = (s: Samples | null) => s !== null && isFresh(s.at, now) && measured.every(id => s.derived.mem[id] !== undefined || s.derived.load[id] !== undefined || none.has(id))
+  const s = covered(known) ? known : await takeSample(c, $, v, probes, caps).catch(() => null)
+  for (const id of measured) if (!none.has(id) && s && (await probeUnavailable(c, $, v.base, id, s))) none.add(id)
+  const out: LiveInputs = { live: {}, waiting: [], ledgerOnly: [], ...(s ? { at: s.at } : {}) }
+  const at = await $.clock.now()
+  for (const id of measured) {
+    const cap = caps[id]
+    const reading = s && cap && isFresh(s.at, at) ? liveReading(s, id, boundOf(c, id, cap, s.derived.mem[id])) : undefined
+    if (reading) out.live[id] = reading
+    else if (none.has(id)) out.ledgerOnly.push(id)
+    else out.waiting.push(id)
+  }
+  return out
+}
+
+/** Clears the outside baselines in the samples file (no guard: last writer wins); false when there is no file. Never throws. */
+export async function resetBaseline($: EngineInterface, v: V2): Promise<boolean> {
+  const s = await readSamples($, v)
+  if (!s) return false
+  await writeSamples($, v, { ...s, baseline: {} })
+  return true
+}
+
+/** How often the sampler looks, and how old the file must be before it samples. */
+const SAMPLE_EVERY_MS = 8_000
+const SAMPLE_STALE_MS = 6_000
+
+/** One sampler tick: when the file is older than SAMPLE_STALE_MS and some lease or waiter exists on the machine, samples every probe. */
+async function sampleTick(c: Ctx, $: EngineInterface, v: V2, caps: Readonly<Record<string, Capacity>>) {
+  const now = await $.clock.now()
+  const s = await readSamples($, v)
+  if (s && now - s.at < SAMPLE_STALE_MS) return
+  const leases = (await listDir($, v.leases)) ?? []
+  const waiters = (await listDir($, v.base.waiters)) ?? []
+  if (leases.length === 0 && !waiters.some(w => w.name.endsWith('.json'))) return
+  await takeSample(c, $, v, new Set<Probe>(['ram', 'vram', 'gpu', 'disk']), caps)
+}
+
+/** Starts the machine-wide sampler of this session (lease mode), unless it runs or the session ended; `caps` gives the bounds. */
+export function startSampler(c: Ctx, $: EngineInterface, v: V2, caps: Readonly<Record<string, Capacity>>) {
+  if (c.s.sampler || c.s.ended) return
+  c.s.sampler = $.clock.every(SAMPLE_EVERY_MS, () => { void sampleTick(c, $, v, caps).catch(() => undefined) })
+}
+
+/** Stops the sampler. */
+export const stopSampler = (c: Ctx) => { c.s.sampler?.cancel(); c.s.sampler = null }

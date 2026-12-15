@@ -1,10 +1,14 @@
 import type { EngineInterface } from 'claude-code'
 
+import type { Owner } from './records'
 import { holderText, queueOf } from './logic'
 import { sortIds } from './resources'
 import { PANE, PANE_TITLE, showLocks } from './pane'
-import type { LockView, PaneOwner } from '../types'
-import type { Owner } from './logic'
+import type { LockView, PaneHolder, PaneOwner } from '../types'
+import { leaseRows } from './leasestatus'
+import type { LeaseRow } from './leasestatus'
+import { ownerOfLease } from './leaseviews'
+import { BRIDGE_SESSION } from './bridge'
 import { agentNameOf } from './agents'
 import { messageOf } from './io'
 import { layout, resLayout, snapshot } from './lockfs'
@@ -21,7 +25,7 @@ const PANE_REFRESH_MS = 5_000
 /** Shows what this session holds or waits for in the status line, and redraws the pane. */
 export function setStatus(c: Ctx, $: EngineInterface) {
   try {
-    const mine = [...c.s.holds.values()].filter(h => h.pinned || h.refs > 0).map(h => h.id)
+    const mine = [...[...c.s.holds.values()].filter(h => h.pinned || h.refs > 0).map(h => h.id), ...[...c.s.leases.values()].flatMap(h => Object.keys(h.lease.amounts))]
     const waiting = [...c.s.waits.values()].flatMap(w => w.resources)
     $.ui.status(mine.length > 0 ? `🔒 Hardware lock held: ${sortIds(mine).join(', ')}` : waiting.length > 0 ? `⏳ Waiting for hardware lock: ${sortIds(waiting).join(', ')}` : undefined)
   } catch { /* no status line on this surface */ }
@@ -66,6 +70,14 @@ const holdMode = (c: Ctx, holder: Owner, id: string): { mode: string; canRelease
   }
 }
 
+/** How this session holds a lease, for the pane, and whether the pane may release it (pinned and unused). */
+const leaseMode = (c: Ctx, leaseId: string): { mode: string; canRelease: boolean } => {
+  const h = [...c.s.leases.values()].find(x => x.lease.leaseId === leaseId)
+  if (!h) return { mode: '', canRelease: false }
+  const mode = h.lease.kind === 'reservation' ? 'reserved, not used yet' : h.refs > 0 ? 'a command is running' : h.pinned ? 'taken with the tool or by a background job' : ''
+  return { mode, canRelease: h.pinned && h.refs === 0 }
+}
+
 /** Where this session's subagents stand, by id; none when the engine cannot list them. */
 async function agentStatuses($: EngineInterface): Promise<Map<string, string>> {
   try { return new Map((await $.agent.list()).map(a => [a.id, a.status])) } catch { return new Map() }
@@ -88,16 +100,23 @@ async function paneView(c: Ctx, $: EngineInterface): Promise<LockView> {
     unreadable: o.unreadable,
   })
   const rows: LockView['rows'] = []
-  for (const id of validIds(c)) {
+  const ids = validIds(c)
+  const leases = c.cfg.lockModel === 'leases' ? await leaseRows(c, $, l, ids) : new Map<string, LeaseRow>()
+  const paneHolder = async (o: Owner, how: { mode: string; canRelease: boolean }, amount?: number): Promise<PaneHolder> => ({
+    ...(await ownerOf(o)), hardware: o.hardware, reason: o.reason, shared: o.shared, mode: how.mode, canRelease: how.canRelease,
+    heldMinutes: Math.max(minutesOf(now - o.acquiredAt), 0), endsInMinutes: minutesOf(o.expectedEndAt - now), ...(amount !== undefined ? { amount } : {}),
+  })
+  for (const id of ids) {
     const snap = await snapshot($, resLayout(l, id))
-    const holder = holderOf(c, snap, now)
-    const { mode, canRelease } = holder && holder.sessionId === me ? holdMode(c, holder, id) : { mode: '', canRelease: false }
+    const old = holderOf(c, snap, now)
+    const lease = leases.get(id)
+    const holders = await Promise.all([
+      ...(old && old.sessionId !== BRIDGE_SESSION ? [paneHolder(old, old.sessionId === me ? holdMode(c, old, id) : { mode: '', canRelease: false })] : []),
+      ...(lease?.holders ?? []).map(h => paneHolder(ownerOfLease(h.lease), h.lease.sessionId === me ? leaseMode(c, h.lease.leaseId) : { mode: '', canRelease: false }, h.amount)),
+    ])
     rows.push({
-      id, label: labelOf(c, id), isStale: staleNow(c, snap, now),
-      holder: holder ? {
-        ...(await ownerOf(holder)), hardware: holder.hardware, reason: holder.reason, shared: holder.shared, mode, canRelease,
-        heldMinutes: Math.max(minutesOf(now - holder.acquiredAt), 0), endsInMinutes: minutesOf(holder.expectedEndAt - now),
-      } : null,
+      id, label: labelOf(c, id), isStale: staleNow(c, snap, now), holders,
+      ...(lease ? { used: lease.used, capacity: lease.capacity, unit: lease.unit, ...(lease.measured !== undefined ? { live: lease.measured } : {}) } : {}),
       waiters: await Promise.all(queueOf(all.filter(w => w.resources.includes(id)), now).map(async w => ({
         ...(await ownerOf(w)), reason: w.reason, resources: w.resources, waitingMinutes: Math.max(minutesOf(now - w.registeredAt), 0),
       }))),

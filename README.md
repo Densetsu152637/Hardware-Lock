@@ -1,12 +1,14 @@
 # Hardware Lock
 
-A Claude Code mod that keeps concurrent sessions from fighting over the machine. It gives each kind of hardware its own lease (cpu, ram, gpu, vram, attached devices, and each physical disk), so several jobs hammering one HDD do not throttle it, while jobs that need different hardware run in parallel. Sessions never message each other to take turns.
+A Claude Code mod that keeps concurrent sessions from fighting over the machine. Since 0.4 it admits jobs by **weighted leases**: each job is granted an amount of each resource it needs (cpu cores, MiB of RAM and of each GPU's memory, load units of each GPU's compute and of each physical disk), many small jobs or one large job run at once, and admission never knowingly overflows RAM, VRAM, a disk's I/O or a GPU's compute. Estimates start from static priors and are then learned from measurements on this machine. Sessions never message each other to take turns. The 0.3 model (one mutex per resource) stays available with `lockModel: mutex`.
 
-- **One lock per resource.** `cpu`, `ram`, `gpu`, `vram`, `device`, and one `disk-<id>` per physical disk (drive letters on one disk share its lock). A job takes only what it needs.
+- **Shares of each resource.** `cpu`, `ram`, `gpu`/`vram` (and `gpu-<i>`/`vram-<i>` for further GPUs), `device`, and one `disk-<id>` per physical disk. A job takes only what it needs, in the resource's unit; two `cargo build -j 8` on a 16-core machine both run, a third waits.
 - **Locked automatically.** A hook around Bash and PowerShell classifies each command: benchmarks, GPU and training jobs, stress and load tests, emulators, flashing, disk-heavy copies and archives, builds and full test suites. A foreground command takes the locks it needs, runs, and gives them back; a background command keeps them until released. A command whose resources another owner holds waits a few seconds in the hook (never past its 10 s budget: past it the command would run unlocked, so on doubt it is refused) and is then refused, naming the holders, and its owner is queued. Quick commands get nothing.
-- **All or nothing.** A set of resources is taken whole or not at all, in a fixed order, and what was taken is given back when one is busy, so there is no deadlock. An owner queues for a set and its own mod polls (a file read every 15 s, no model tokens); when all of it is free and the owner is first in line, the mod takes the set for it as a reservation (2 minutes, released if unused) and tells it: a running turn gets a short note, an idle session a short prompt, a subagent a message to its running loop. Only owners that queued are ever woken, and nobody else can take what is reserved.
+- **Serial admission, shared holding.** Every admission decision, in every session, runs inside one machine-wide serial section (the ledger guard, held for the decision only); committed leases then coexist up to capacity. A lease counts its full grant for its whole life.
+- **All or nothing.** A set of resources is granted whole or not at all, in one decision, so there is no deadlock. An owner queues for a set and its own mod polls (a file read every 15 s, no model tokens); when all of it is free and the owner is first in line, the mod takes the set for it as a reservation (2 minutes, released if unused) and tells it: a running turn gets a short note, an idle session a short prompt, a subagent a message to its running loop. Only owners that queued are ever woken, and nobody else can take what is reserved.
 - **Crash-safe.** The holder refreshes a heartbeat every 30 seconds; a lock with none for 2 minutes is stale and is taken over. Locks are released when the session ends.
-- **Advisory load check.** Before a locked job runs, free RAM, CPU load and free VRAM are read (about a second, cached 10 s); a loaded machine gets a note, never a refusal.
+- **Measured.** RAM, VRAM, GPU compute and disk load are sampled outside the guard (every 8 s while leases or waiters exist); RAM and VRAM admissions need a reading at most 10 s old wherever a probe works, and measured use beyond the grants counts as outside use.
+- **Advisory load check (mutex mode).** In mutex mode, free RAM, CPU load and free VRAM are read before a locked job runs; a loaded machine gets a note, never a refusal.
 
 ## Install
 
@@ -39,6 +41,35 @@ Disks are detected in the background at session start (Windows: PowerShell `Get-
 
 The disk is that of the absolute paths in the command (every one, so a copy between two disks takes both; `\\?\` and `\\.\` prefixes are read), else that of the session's working directory; a build takes the disks of its paths and the working directory's. A command that matches several rows needs the union. Listing, dry-run and help forms (`make help`, `make clean`, `make -n`, `tar -t`, `unzip -l`, `7z l`, `--help`, `--version`) need nothing. A command that leaves a job running (a trailing `&`, `start`, `Start-Process`, `nohup`, `setsid`) keeps its locks like a background command. Quoted prose, here-document bodies that are only written or printed, and the like are ignored; text that is executed (`bash -c "..."`, `| bash`, `eval`) is read. Add or exempt rules with `resourcePatterns`.
 
+## Lease mode (0.4, the default)
+
+**Capacity** of each resource, in its unit:
+
+| Resource | Unit | Capacity |
+| - | - | - |
+| `cpu` | logical core | Windows `NumberOfLogicalProcessors` (summed), Linux `nproc`, macOS `sysctl hw.logicalcpu` |
+| `ram` | MiB | total less a reserve of the larger of 2 GiB and `minFreeRamPercent` |
+| `vram`, `vram-<i>` | MiB | the GPU's `memory.total` (nvidia-smi) less `minFreeVramMiB` |
+| `gpu`, `gpu-<i>` | load unit (100 per GPU) | 100 × `gpuMaxUtil` % |
+| `disk-<id>` | load unit (100 per disk) | 100 × `diskMaxUtil` % (default 95) |
+| `device` | slot | 1 |
+
+A resource whose capacity is not detected (no `nvidia-smi`, an unknown OS) falls back to a 0.3 mutex: capacity 1, every demand 1. The `capacity` option overrides any id. A GPU job runs on GPU 0 unless the command sets `CUDA_VISIBLE_DEVICES`.
+
+**Demand.** Each built-in rule has a prior *(estimates)*: `cargo build/test` `j` cores, `1024 + 768·j` MiB, disk load 30; `make`/`cmake --build` `j`, `512 + 512·j`, 30; `dotnet`/`msbuild` `j`, `1024 + 512·j`, 30; `gradle`/`mvn` `j`, 4096, 30; `go test ./...` `j`, `1024 + 256·j`, 30; npm build/test 2 cores, 2048, 20; `pytest` 1 core (`-n N`: N), 1024, 20; benchmarks and load generators the whole cpu and 1024 MiB; `stress` cpu and ram whole; training 2 cores, 4096 MiB, GPU compute 100 and VRAM whole; `vllm serve`/`docker --gpus` the same with compute 60; `llama-bench` and `nvidia-smi` clocks the whole GPU; emulators 4 cores, 4096 MiB and the device; flashing the device; bulk copies, archives, `git clone`, `docker build` disk load 80; `fio`, `diskspd`, `dd` the whole disk. `j` is the build tool's own flag (`-j N`, `--jobs N`, `-jN`, `CARGO_BUILD_JOBS=N`, `/m:N`, `--max-workers=N`, `pytest -n N`; `make -j`, `ninja -j 0`, `/m`, `-n auto` mean every core; cargo's `-j -N` every core but N), else the tool's default (every core; `make` 1). `cargo test` takes at least as many cores as test threads. A user rule may give `demand` (`{"cpu": 4, "ram": 2048}`, numbers or `"all"`); without it each of its resources is taken whole, as in 0.3. A line with several commands takes the larger amount per resource.
+
+**The tool.** `hardware_lock acquire` with resource names only takes the **default share**: cpu 1 core, ram and vram 25 %, GPU compute 50 %, disk load 25 %, a device whole (`defaultShares` changes them). `amounts` gives exact figures (`{"cpu": 4, "ram": 8192}` or `"all"`), `exclusive: true` takes every named resource whole, as 0.3 did. Answers carry `granted`, `capacity`, and when refused the holders with their amounts and, for a build, `fitsWith` (a job count that fits now).
+
+**Admission** (one decision inside the guard, all or none): the ledger clause `Σ grants + request ≤ capacity` for every resource (an exclusive lease counts as the capacity, a live 0.3 lock as the whole resource); for measured resources also the live clause `outside + Σ grants + request + margin ≤ total`, where `outside = max(baseline, used − Σ grants)` and the baseline is outside use measured with no lease on the resource (an EWMA, raised at once when `used − Σ grants` exceeds it). For memory the total is physical RAM or the GPU's VRAM and the margin `minFreeRamPercent` or `minFreeVramMiB`; for load the total is the ceiling and the margin 0. Waiters ahead claim their demand when they could run now, or once they have waited 5 minutes (a 0.3 waiter wants its resources whole); an owner holding a pinned tool lease on a resource is exempt from aged claims there. A refusal names the holders and queues the owner with what it asked; the poll commits a reservation lease (2 minutes) when it fits, and the owner's next command or acquire converts it. On a spinning disk, two jobs that are not both read-heavy count 1.3 × their summed load *(est.)*.
+
+**Measurement.** Windows: one PowerShell call reads free RAM, CPU load and the raw `Win32_PerfRawData_PerfDisk_PhysicalDisk` counters (deltas between two readings, so it is locale-independent); Linux: `/proc/meminfo`, `/proc/loadavg`, `/proc/diskstats` (io_ticks and sectors); everywhere `nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total`. Disk load is the busy share for HDD, SATA SSD and unknown media, and for NVMe and SCM the throughput share of the disk's learned peak (decaying 1 % a day; priors NVMe 2000 MB/s, SATA SSD 450, unknown 150). Samples go to `v2/samples.json`, shared by every session. A resource measured before on this machine but without a fresh reading queues ('waiting for a reading'); one never measured here (no probe, macOS disks and GPUs) is admitted on the ledger alone, which status reports as "ledger only (no probe)".
+
+**Learning** (`learn`, on by default). Each holder attributes the last sample interval at its heartbeat: an interval where its lease was the only one on a resource gives a full sample (measured − baseline; for memory the reading at its admission), a shared interval only a raise-only sample when measured use exceeds 1.1 × the summed estimates. At release a lease with at least 2 samples updates `v2/profiles.json` under the guard (key `class|resource`, factor over the prior as an EWMA with α 0.3). After 3 runs the estimate is `prior(j) × max(f × 1.2, floor)` (floor 0.5 for ram and vram, 0.25 otherwise), capped at capacity; exclusive classes are never learned down. `/hwlock profiles` lists the entries; `/hwlock profiles reset [class]` and `reset baseline` clear them.
+
+**adjustJobs** (off by default). On, a `cargo`, `make`, `ninja` or `cmake --build` build with no job count is rewritten to the largest count that fits now (`export CARGO_BUILD_JOBS=K;` / `$env:CARGO_BUILD_JOBS='K';`, `-jK`, `--parallel K`); never with a count given, several builds, or unbalanced quotes. The permission prompt sees the rewritten command, so an allow rule such as `Bash(cargo build:*)` may no longer match. Off, a refusal suggests a `-j` that fits.
+
+**On disk**, under the lock root: `v2/guard/` (the ledger guard, stale after 10 s), `v2/leases/<owner>-<ms>-<rand>/lease.json` (built in `v2/tmp/` and committed by renaming the directory), `v2/samples.json`, `v2/profiles.json`. While a lease holds a resource, its 0.3 lock directory `locks/<id>` holds a **bridge** record (`sessionId: hardware-lock-v2`, label `shared leases (0.4)`), so 0.3 sessions see it held; a lease on GPU 0 bridges both `gpu` and `vram`. Leases heartbeat every 30 s and are reclaimed after 2 minutes without one.
+
 ## Options
 
 Set in the plugin's settings.
@@ -49,9 +80,16 @@ Set in the plugin's settings.
 | `lockBuilds` | `on` | Lock builds and full test suites (`cpu` and the project's disk). `off`: only benchmarks, GPU jobs, emulators, flashing and disk-heavy jobs are locked. |
 | `lockRoot` | empty | Folder for the locks and the waiter queue: an absolute local path (`C:/dir` on Windows, `/dir` elsewhere; relative, `~` and network paths are refused, with a toast, and the default is used). Empty: `.claude/hardware-lock` under your home folder. Every session that should share the locks needs the same value. |
 | `resourcePatterns` | empty | A JSON array checked before the built-in table: `[{"pattern": "regex", "resources": ["gpu", "disk"], "label": "my job"}]`. Resources: `cpu`, `ram`, `gpu`, `vram`, `device`, `disk`. An empty `resources` list exempts a matching command. Invalid entries are ignored, with a toast. Replaces the `heavyPatterns` option of 0.1.x. |
-| `minFreeRamPercent` | `10` | Load check: note when less RAM than this is free. |
-| `minFreeVramMiB` | `1024` | Load check: note when the fullest GPU has less memory free (read with `nvidia-smi` when present). |
-| `maxCpuPercent` | `90` | Load check: note when the CPU is busier than this. |
+| `lockModel` | `leases` | `leases`: weighted leases (0.4). `mutex`: one lock per resource, as 0.3 (a 0.3 client; the rollback). Mixed sessions exclude each other correctly. |
+| `capacity` | empty | JSON object replacing detected capacities: `{"cpu": 12, "ram": 24576, "disk-2": 100, "gpu": 100}`. |
+| `defaultShares` | empty | JSON object with `cpu` (cores) and `ram`, `vram`, `gpu`, `disk` (percent): the share of a names-only acquire. Default cpu 1, ram 25, vram 25, gpu 50, disk 25. |
+| `adjustJobs` | `off` | `on`: rewrite builds without a job count to the count that fits (see above). |
+| `diskMaxUtil` | `95` | Lease mode: the disk load ceiling, percent. |
+| `gpuMaxUtil` | `100` | Lease mode: the GPU compute ceiling, percent. |
+| `learn` | `on` | Lease mode: learn workload profiles from measurements. |
+| `minFreeRamPercent` | `10` | Lease mode: RAM kept free by admission (enforced). Mutex mode: note when less RAM than this is free. |
+| `minFreeVramMiB` | `1024` | Lease mode: VRAM kept free on each GPU (enforced). Mutex mode: note when the fullest GPU has less memory free. |
+| `maxCpuPercent` | `90` | Mutex mode load check: note when the CPU is busier than this. |
 
 ## The locks pane
 
@@ -70,12 +108,13 @@ It reads the lock folder every 5 seconds while open and right after this session
 
 `/hwlock` with:
 
-- `status` (default): every resource lock, its holder and waiters, the disks, the load, the options and the lock folder.
+- `status` (default): every resource, its holder and waiters, in lease mode its capacity, what is granted and measured and each holder's amount, the disks, the load, the options and the lock folder.
 - `pane`: opens the live [locks pane](#the-locks-pane).
 - `release [resources]`: releases this session's locks.
-- `break [resources]`: force-clears locks held by other sessions (all of them with no argument). A user-only escape hatch for a holder you know is wedged; the holder is told on its next heartbeat that it lost the lock. It is refused unless it came from the person's own prompt: the terminal (`composer`), Remote Control (`bridge`) or an SDK host such as the desktop app (`sdk`).
+- `profiles [reset [class|baseline]]`: the learned profiles (lease mode), or clears them or the outside baselines.
+- `break [resources]`: in lease mode renames the leases on those resources away (their bridges follow); force-clears locks held by other sessions (all of them with no argument). A user-only escape hatch for a holder you know is wedged; the holder is told on its next heartbeat that it lost the lock. It is refused unless it came from the person's own prompt: the terminal (`composer`), Remote Control (`bridge`) or an SDK host such as the desktop app (`sdk`).
 
-## How it works
+## How it works (mutex mode, and the 0.3 locks lease mode bridges)
 
 Each resource lock is a directory, `~/.claude/hardware-lock/locks/<id>`, created with `mkdir`, which fails if the directory exists: that makes creation exclusive across processes (`cmd /c mkdir` on Windows). The owner record (`owner.json`: `{ sessionId, agentId, hardware, reason, acquiredAt, expectedEndAt, heartbeatAt, token, shared, agentName }`) is never written inside the directory: it is written to a temporary file in the root and renamed in, so a write can never recreate a lock that was removed, and the rename fails if the directory is gone. The random `token` is read back after acquiring, and an owner holds the lock only if it reads its own. The heartbeat rewrites each record the same way, and abandons the write if the hold was released meanwhile or the record is no longer its own.
 
@@ -101,10 +140,18 @@ A 0.1.x lock (`~/.claude/hardware-lock/lock`) that is live (fresh heartbeat) cou
 - **The hook's wait is short.** A hook that overran its 10 second budget would let the command run unlocked, so the hook waits at most 6 seconds (and only while its budget has more than 2.5 seconds left), then refuses and queues. A command refused while others hold the hardware is retried by the model, or by the person, later; the reservation keeps the hardware for the queued owner meanwhile.
 - **Wake delivery.** The main loop is woken with a note (turn running) or a prompt (idle). A subagent is sent a message to its running loop (`$.session.send` to its agent id); if that is not delivered the reservation alone suffices, because the refusal told it to retry the command later and the retry uses the reservation. A subagent that has ended releases its locks and leaves the queue (when its turn completes); the main loop's `release` and `/hwlock release` free its subagents' locks too. The locks a subagent took for a background job are released when it ends, even if the job it started keeps running (a job that must outlive its subagent should be started by the main loop). Before reserving for or messaging a subagent the mod checks that it is still queued and `$.agent.list()` shows it running; if not, nothing is reserved and nothing is sent.
 - **A guessed disk can duplicate a known one.** Until the first detection is done, and for a drive letter the detection did not list, the mod locks `disk-<LETTER>`; that placeholder may duplicate a known disk's lock (two ids for one physical disk, so two jobs can overlap there) until the detection is run again, at most 5 minutes later.
-- **Races that remain.** A heartbeat checks the record just before renaming its update in, but the check and the rename are two steps: if another session takes the lock over in between, the old holder's record can replace the new one's, and the new holder finds out at its next heartbeat that it lost the lock. A tombstone put back after a takeover race can find a new lock already created; the displaced holder then learns at its next heartbeat that it lost the lock. A holder frozen for over 2 minutes (a stopped process, not a sleeping machine) can lose a lock to a takeover. In every one of these cases a displaced holder is only told it lost the lock; a job it had already started is not stopped, so the two jobs overlap for as long as that job lasts, not just until the next heartbeat.
+- **Upgrade window.** While 0.3 sessions still run, an admission that meets a bridge 90 to 120 seconds old is refused as locked for up to 30 seconds, and a holder's heartbeat no longer renews a bridge in that window, so a 0.3 session may take it over (the overlap is reported as below).
+- **A probe that keeps failing.** RAM and VRAM are granted only against a reading at most 10 seconds old wherever a probe exists, so if the probe keeps failing (for example PowerShell on Windows), RAM and VRAM requests queue until a reading succeeds rather than risk overflow. `/hwlock status` then shows no current measured use for that resource; `lockModel: mutex` is the way back to 0.3 behaviour.
+- **Races that remain.** A heartbeat checks the record just before renaming its update in, but the check and the rename are two steps: if another session takes the lock over in between, the old holder's record can replace the new one's, and the new holder finds out at its next heartbeat that it lost the lock. A tombstone put back after a takeover race can find a new lock already created; the displaced holder then learns at its next heartbeat that it lost the lock. A holder frozen for over 2 minutes (a stopped process, not a sleeping machine) can lose a lock to a takeover. In lease mode, a bridge whose heartbeats stalled long enough for a 0.3 session to take its lock leaves both jobs running: the lease stays counted, nothing of the 0.3 session's is removed, and the overlap is told to the model and shown in `/hwlock status`. In every one of these cases a displaced holder is only told it lost the lock; a job it had already started is not stopped, so the two jobs overlap for as long as that job lasts, not just until the next heartbeat.
+- **Lease mode: outside use is estimated, not bounded.** The live clause counts `outside = max(baseline, used − Σ grants)`: outside growth during a lease is booked to the leases until `used − Σ grants` exceeds the baseline, so a later grant can overcommit memory (baseline 10 GiB, A granted 8 GiB using 2 GiB, outside grows to 20 GiB: B's 6 GiB passes). Mitigations: the margin, the fresh-reading rule, re-evaluation at every admission, learned peaks, and the status warning when measured use exceeds `baseline + Σ grants`.
+- **Lease mode: a holder can grow past its share after others are admitted.** Only the granted amounts are reserved; a names-only acquire takes a share, and a job that outgrows it can run short. Measured memory beyond a tool lease's share is told in its next tool answer and in status; acquire with `amounts` or `exclusive` for more. CPU and disk overruns are absorbed by the baseline and not reported.
+- **Lease mode: estimates.** Priors, the HDD seek penalty and NVMe peaks are unmeasured estimates; NVMe random I/O is under-measured by the throughput share. Learning is slow when jobs rarely run alone (shared intervals only raise). A brief outside spike keeps the baseline high until an interval with no lease (`/hwlock profiles reset baseline` clears it). Windows sampling costs about a second of PowerShell per 8 s while leases or waiters exist. The macOS probes and the Windows perf-counter formulas were not checked on real hardware by the tests.
+- **Lease mode: a crash in an admission** blocks other admissions for at most 10 s plus one guard takeover; a holder that freezes between its commit and its check withdraws before its command runs.
 - **Clock jumps.** Staleness uses the wall clock; a session notices its own sleeps, not another process's clock being changed by hand.
 
 ## Upgrading
+
+**0.3 to 0.4.** 0.4 runs in lease mode by default. A names-only `hardware_lock acquire` now takes the default share instead of every named resource whole; pass `exclusive: true` for the 0.3 behaviour. `minFreeRamPercent` and `minFreeVramMiB` become enforced margins. 0.3 and 0.4 sessions may run side by side: 0.4 keeps a bridge in each 0.3 lock directory it holds through leases and refuses where a live 0.3 lock is, 0.3 treats bridges as live locks (stale 2 minutes after the last 0.4 heartbeat) and ignores `v2/`, and both read each other's waiter files. To roll back, set `lockModel: mutex` per session (a mutex session is a 0.3 client), or downgrade to 0.3.4; `v2/` (profiles included) may be deleted once no 0.4 session runs. A later release (0.5 or after) will drop bridges and mutex mode; after it there is no rollback.
 
 Reload every session after upgrading. A session still running 0.1.x does not see the 0.2 resource locks, and a 0.2 session sees a live 0.1.x lock only as the old single lock that holds every resource. The `heavyPatterns` option of 0.1.x is gone: `resourcePatterns` replaces it.
 
@@ -131,13 +178,52 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `holds.ts` | Holds: heartbeat, release policy, counting the commands that use them. |
 | `acquire-set.ts` | Taking a whole set, all or none, behind whoever is first in line. |
 | `waiting.ts` | Queueing, polling, reserving a freed set and waking its owner. |
-| `tool.ts` | The `hardware_lock` tool. |
+| `tool.ts` | The `hardware_lock` tool's actions. |
+| `toolviews.ts` | The tool's input, schema, description, answers and status views. |
 | `command.ts` | `/hwlock`. |
 | `guard.ts` | The shell guard on Bash and PowerShell calls. |
 | `lifecycle.ts` | Register reset and options, session start and end, turns, the pane's buttons. |
 | `pane.tsx` | Drawing the locks pane. |
 | `resources.ts` | Public boundary of `rules.ts` (command classification), `disks.ts` (paths, disks, resource names) and `readings.ts` (load readings and the load check). |
-| `logic.ts` | Owner and waiter records, paths and commands of the lock folder, staleness, queue order, the texts the model reads. |
+| `logic.ts` | Paths and commands of the lock folder, staleness, queue order, the texts the model reads. |
+| `records.ts` | Owner, waiter and lease records and their parsers. |
+| `demand.ts` | Lease mode: priors per workload class, default shares, checking a tool call's amounts. |
+| `jobs.ts` | The parallelism a build command gives in its own flags. |
+| `ledger.ts` | Lease mode: the ledger's sums, the fit of a request under the ledger and live clauses, the outside baseline. |
+| `ledgerguard.ts` | Lease mode: the machine-wide ledger guard (`v2/guard`) and the `v2/` layout. |
+| `leasefs.ts` | Lease mode: leases on disk (commit by rename, settled reads, reclaim, heartbeat record, sweep). |
+| `admitcore.ts` | Lease mode: one admission's serial step inside the guard (scan, decide, commit, recheck). |
+| `bridge.ts` | Lease mode: bridge records in the 0.3 lock directories while leases hold a resource. |
+| `machine.ts` | Lease mode: reading the machine's cores, RAM and GPUs once per session; the session's capacities. |
+| `samples.ts` | Lease mode: the machine-wide samples file, freshness, baselines and live readings (pure). |
+| `sampler.ts` | Lease mode: taking samples outside the guard (RAM, GPU memory and compute, disk load), the 8 s machine-wide sampler, and the live inputs of a request. |
+| `plan.ts` | Lease mode: a job's demand or a tool call's amounts as a ledger request (elastic, shares, exclusive). |
+| `admit.ts` | Lease mode: one admission (0.1 lock, readings, 0.3 locks, bridges, the serial step). |
+| `leasehold.ts` | Lease mode: this session's leases: cover, heartbeat (records and bridges), release and shrink. |
+| `leaseclaim.ts` | Lease mode: a command's lease or the tool lease that covers it; the tool's own lease. |
+| `leaseguard.ts` | Lease mode: the shell guard's path. |
+| `leasetool.ts` | Lease mode: the tool's acquire and release, and `/hwlock break` of leases. |
+| `leaseviews.ts` | Lease mode: refusals and holders as the texts and answers show them. |
+| `shelljob.ts` | What both shell guard paths share: the job, refusal text and queueing, advisory notes. |
+| `queueclaims.ts` | Lease mode: what waiters ahead claim (servable or aged; a 0.3 waiter wants its resources whole). |
+| `diskload.ts` | Lease mode: disk load from raw counters (Windows perf data, /proc/diskstats), deltas, NVMe peaks (pure). |
+| `profiles.ts` | Lease mode: learned profiles: attribution rules, p90 runs, EWMA factor, floor, bounded store (pure). |
+| `profilesio.ts` | Lease mode: attribution at the heartbeat and learning at release, under the guard. |
+| `seek.ts` | Lease mode: the HDD seek penalty for mixed jobs (pure). |
+| `leasestatus.ts` | Lease mode: holders, grants of capacity, measured use and notes per resource, for status, the pane and the tool. |
+| `adjust.ts` | Lease mode: the adjustJobs rewrite of a build to the job count that fits (pure). |
+| `capacity.ts` | Lease mode: the capacity of each resource and reading the machine's cores and memory. |
+
+### Manual lease-mode checklist (0.4)
+
+Not covered by the tests (they run against an in-memory file system, process runner and fixture counters):
+
+1. Two `cargo build` runs on one SSD in two sessions: both admitted when they fit, `/hwlock status` shows both leases with their amounts; a third that does not fit is refused with a `-j` that fits.
+2. Two disk-heavy copies on one HDD: the second waits while the first is measured near the ceiling; read-only copies share.
+3. Two GPU jobs: admitted while VRAM and compute both fit; an exclusive `llama-bench` waits for an idle GPU.
+4. A 0.3.4 session beside a 0.4 one: each refuses the other's resources, in both directions, including after the 0.4 session's lease outlives 2 minutes (the bridge is renewed).
+5. On Windows, the raw disk counters read with `Win32_PerfRawData_PerfDisk_PhysicalDisk` against Task Manager's active time and throughput for one HDD and one NVMe disk.
+6. The ledger critical section with 10 live leases, bridges on and two builds running: p95 under 2 s (A13).
 
 ### Manual two-session smoke check (Windows)
 

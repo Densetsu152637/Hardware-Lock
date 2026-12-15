@@ -67,3 +67,42 @@ export const readingsLine = (r: Readings): string => {
   ].filter((p): p is string => p !== undefined)
   return parts.length > 0 ? parts.join(', ') : 'no readings available'
 }
+
+// ---- lease mode: measured memory and GPUs -------------------------------------------------------------------------
+
+/** Memory in MiB: what is in use and the physical total. */
+export type Memory = { used: number; total: number }
+
+/** One GPU as the GPU query reads it: index, compute use (percent), memory used and total (MiB). */
+export type GpuReading = { index: number; util: number; usedMiB: number; totalMiB: number }
+
+/** `nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total --format=csv,noheader`: every GPU on one line. */
+export const GPU_QUERY = ['nvidia-smi', '--query-gpu=index,utilization.gpu,memory.used,memory.total', '--format=csv,noheader']
+
+/** Parses GPU_QUERY output (units such as `%` and `MiB` are ignored); lines that do not parse are left out. Never throws. */
+export const parseGpuQuery = (stdout: string): GpuReading[] => stdout.split('\n').flatMap(line => {
+  const m = /^\s*(\d+)\s*,\s*(\d+(?:\.\d+)?)\s*%?\s*,\s*(\d+)\s*(?:MiB)?\s*,\s*(\d+)\s*(?:MiB)?\s*$/.exec(line)
+  return m ? [{ index: Number(m[1]), util: Number(m[2]), usedMiB: Number(m[3]), totalMiB: Number(m[4]) }] : []
+})
+
+const KIB_PER_MIB = 1024
+
+/** RAM from READ_WINDOWS output: used and total in MiB; undefined when it is not the JSON expected. Never throws. */
+export const parseWindowsMemory = (stdout: string): Memory | undefined => {
+  try {
+    const o: unknown = JSON.parse(stdout.trim())
+    if (o === null || typeof o !== 'object') return undefined
+    const f = new Map(Object.entries(o))
+    const free = f.get('ramFreeKb'), total = f.get('ramTotalKb')
+    if (typeof free !== 'number' || typeof total !== 'number' || total <= 0) return undefined
+    return { used: Math.round((total - free) / KIB_PER_MIB), total: Math.round(total / KIB_PER_MIB) }
+  } catch { return undefined }
+}
+
+/** RAM from /proc/meminfo: used (total less available) and total in MiB; undefined when they are not there. */
+export const parseMeminfo = (meminfo: string): Memory | undefined => {
+  const total = Number(/MemTotal:\s+(\d+)/.exec(meminfo)?.[1])
+  const avail = Number(/MemAvailable:\s+(\d+)/.exec(meminfo)?.[1])
+  if (!(total > 0) || !Number.isFinite(avail)) return undefined
+  return { used: Math.round((total - avail) / KIB_PER_MIB), total: Math.round(total / KIB_PER_MIB) }
+}

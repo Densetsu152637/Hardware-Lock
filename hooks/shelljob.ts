@@ -1,0 +1,78 @@
+import type { EngineInterface, EventResult, Hook } from 'claude-code'
+
+import { TAG, denyHeld } from './logic'
+import type { HeldView, Who } from './logic'
+import type { Amount } from './records'
+import { sortIds } from './resources'
+import type { RuleDemand } from './demand'
+import { layout } from './lockfs'
+import { coveringHold } from './judge'
+import { loadCheck } from './probes'
+import type { RunKind } from './holds'
+import { queueWithin } from './waiting'
+import type { Ctx } from './state'
+
+// What the shell guard's two lock models share: the job a command is, its refusal text (and queueing), the advisory
+// notes it runs with, and adding them to its result.
+
+/** The hook waits this long at most for busy resources. */
+export const IN_HOOK_WAIT_MS = 6_000
+/** How often the hook tries again while it waits. */
+export const IN_HOOK_POLL_MS = 500
+/** The hook waits only while this much of its 10 s budget is left. */
+export const IN_HOOK_SAFE_MS = 2_500
+/** What a take or a release leaves of the hook's budget for the hook's own answer. */
+export const BUDGET_MARGIN_MS = 1_500
+/** The command text kept as a lock's reason (others read it). */
+export const REASON_MAX = 120
+
+/** The arguments of a `tool.call` hook. */
+export type ToolCallArgs = Parameters<Hook<'tool.call'>>
+/** A `tool.call` result. */
+export type CallResult = EventResult<'tool.call'>
+
+/** A command to run with its locks: its text, how it runs, its agent, the resource ids it needs, its labels, whether only build rules matched, and (lease mode) its rules' demands. */
+export type LockJob = { command: string; run: RunKind; agentId: unknown; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[] }
+
+/** Why the locks of a command were not had: who holds what, or an error ('busy': not in time; the owner may queue). */
+export type Refusal = { held: HeldView[]; error?: string; /** Lease mode: what each resource waits for, for the queue. */ amounts?: Record<string, Amount>; /** Lease mode: a build's job count that fits now. */ fitsWith?: number }
+
+/**
+ * The refusal of a command whose locks were not had; the owner is queued for them unless queueing cannot help (a
+ * subagent whose own main loop holds them). Lease mode says what the command needs a share of.
+ */
+export async function refusal(c: Ctx, $: EngineInterface, who: Who, job: LockJob, res: Refusal): Promise<string> {
+  const { ids, labels } = job
+  const leases = c.cfg.lockModel === 'leases'
+  if (res.error && res.error !== 'busy' && res.error !== 'waiting for a reading') return `${TAG} This command needs ${ids.join(', ')} but the lock could not be taken (${res.error}).`
+  // A subagent whose own main loop holds it cannot be helped by queueing: the main loop has to share or release.
+  const ownMain = who.agentId !== '' && res.held.some(h => h.holder && h.holder.sessionId === who.sessionId && h.holder.agentId === '')
+  const agent = who.agentId !== ''
+  const missing = leases ? [...ids] : sortIds(ids.filter(id => !coveringHold(c, who, id)))
+  if (!ownMain) {
+    try {
+      const look = { l: await layout(c, $), now: await $.clock.now() }
+      await queueWithin(c, $, look, { who, ids: missing.length > 0 ? missing : [...ids], hardware: labels, reason: job.command.slice(0, REASON_MAX), ...(res.amounts ? { amounts: res.amounts } : {}) }, 0)
+    } catch { /* the refusal stands */ }
+  }
+  const queued = agent ? 'You are queued: do other ready work and retry this command later (hardware_lock status shows the queue).' : 'This session is queued for it (hardware_lock status shows the queue): do other ready work and retry the command later; do not run it another way.'
+  if (res.error === 'waiting for a reading') return `${TAG} This command needs ${ids.join(', ')}, and the memory reading the admission needs could not be had in time (waiting for a reading). ${queued}`
+  if (res.error === 'busy') return `${TAG} The hardware lock was busy and could not be checked in time for this command (it needs ${ids.join(', ')}). ${queued}`
+  const fitting = res.fitsWith !== undefined ? ` A job count of ${res.fitsWith} (for example -j ${res.fitsWith}) fits now; running with it is your choice.` : ''
+  return denyHeld(`${labels}: ${ids.join(', ')}`, res.held, await $.clock.now(), { agent, queued: !ownMain, ownMain, leases }) + fitting
+}
+
+/** The advisory notes a command runs with: a loaded machine, and for a background job the resources it keeps (`kept`, its own). */
+export async function notesFor(c: Ctx, $: EngineInterface, job: LockJob, kept: readonly string[], extra: readonly string[] = []): Promise<string[]> {
+  const { ids } = job
+  const found = job.buildOnly ? [] : await loadCheck(c, $, ids)
+  const loadNote = found.length > 0 ? [`${TAG} Load check before running (${ids.join(', ')}): ${found.join('; ')}. The run goes ahead; its timing or success may suffer.`] : []
+  const keptNote = job.run === 'background' && kept.length > 0
+    ? [`${TAG} This background command holds the hardware lock for ${kept.join(', ')} until you call hardware_lock with action "release" (or the session ends): release it when the job finishes.`]
+    : []
+  return [...loadNote, ...keptNote, ...extra]
+}
+
+/** A command's result with the notes added for the model, unless it was refused or failed, or there are none. */
+export const withNotes = (ran: CallResult, notes: readonly string[]): CallResult =>
+  ran.deny !== undefined || ran.isError === true || notes.length === 0 ? ran : { ...ran, context: [...(ran.context ?? []), ...notes] }

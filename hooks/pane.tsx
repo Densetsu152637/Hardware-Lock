@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, On } from 'claude-code'
 
-import { UNREADABLE_SESSION } from './logic'
+import { UNREADABLE_SESSION } from './records'
 import type { LockView, PaneHolder, PaneMode, PaneOwner, PaneRow, PaneWaiter } from '../types'
 
 // The locks pane: every resource lock on the machine, who holds it (session and subagent) and who waits for it.
@@ -54,7 +54,7 @@ const timeShare = (lk: PaneHolder): number => {
   return total <= 0 ? 1 : Math.min(lk.heldMinutes / total, 1)
 }
 const statusColor = (s: string): string => (s === 'running' ? 'green' : s === 'idle' ? 'yellow' : 'red')
-const what = (lk: PaneHolder): string => lk.reason || lk.hardware || 'hardware'
+const what = (lk: PaneHolder, unit = ''): string => `${lk.amount !== undefined ? `${lk.amount} ${unit} · ` : ''}${lk.reason || lk.hardware || 'hardware'}`
 const tags = (lk: PaneHolder): string => [lk.mode, lk.shared ? 'shared with subagents' : ''].filter(Boolean).join(' · ')
 
 // ---- drawing --------------------------------------------------------------------------------------------------------
@@ -96,12 +96,17 @@ const ownerLine = ({ k }: Draw, o: PaneOwner) => {
   )
 }
 
+/** A lease-mode row's use for people: granted of capacity, and the measured use. */
+const useOf = (r: PaneRow): string =>
+  r.capacity === undefined ? '' : `  ${r.used ?? 0}/${r.capacity} ${r.unit ?? ''}${r.live !== undefined ? ` · measured ${Math.round(r.live)}` : ''}`
+
 const resourceLine = ({ k }: Draw, r: PaneRow) => {
   const { Text } = k
   return (
     <Text wrap="truncate-end">
       <Text bold>{`🔒 ${r.id}`}</Text>
       {r.label !== r.id ? <Text dimColor>{`  ${r.label}`}</Text> : null}
+      {useOf(r) ? <Text color="cyan">{useOf(r)}</Text> : null}
     </Text>
   )
 }
@@ -134,7 +139,7 @@ const releaseButton = ({ k }: Draw, lk: PaneHolder, resource: string) => {
 const lockDetail = (d: Draw, r: PaneRow, lk: PaneHolder) => {
   const { Text } = d.k
   return [
-    <Text key="what" wrap="truncate-end">{what(lk)}</Text>,
+    <Text key="what" wrap="truncate-end">{what(lk, r.unit)}</Text>,
     timeBar(d, lk, 'time'),
     tags(lk) ? <Text key="tags" dimColor wrap="truncate-end">{tags(lk)}</Text> : null,
     ...waitersOf(d, r.waiters),
@@ -157,7 +162,7 @@ const byHolder = (d: Draw, held: HeldRow[]) => {
     <Box key={ownerKey(g.owner)} flexDirection="column" borderStyle="round" borderColor={g.owner.isThisSession ? 'cyan' : 'yellow'} paddingX={1}>
       {ownerLine(d, g.owner)}
       {g.rows.map(hr => (
-        <Box key={hr.row.id} flexDirection="column" marginTop={1}>
+        <Box key={`${hr.row.id}|${ownerKey(hr.holder)}`} flexDirection="column" marginTop={1}>
           {resourceLine(d, hr.row)}
           {lockDetail(d, hr.row, hr.holder)}
         </Box>
@@ -171,7 +176,7 @@ const byResource = (d: Draw, held: HeldRow[]) => {
   const { Box } = d.k
   return held.map(({ row: r, holder: lk }) => {
     return (
-      <Box key={r.id} flexDirection="column" borderStyle="round" borderColor={isOverdue(lk) ? 'red' : lk.isThisSession ? 'cyan' : 'yellow'} paddingX={1}>
+      <Box key={`${r.id}|${ownerKey(lk)}`} flexDirection="column" borderStyle="round" borderColor={isOverdue(lk) ? 'red' : lk.isThisSession ? 'cyan' : 'yellow'} paddingX={1}>
         {resourceLine(d, r)}
         {ownerLine(d, lk)}
         {lockDetail(d, r, lk)}
@@ -215,8 +220,8 @@ export function registerPane(on: On): void {
     const v = await read($, view)
     const grouping = await read($, mode)
     const d: Draw = { k, isNarrow: e.props.bodyColumns < NARROW_COLUMNS }
-    const held = v.rows.flatMap((row): HeldRow[] => (row.holder ? [{ row, holder: row.holder }] : []))
-    const free = v.rows.filter(r => !r.holder)
+    const held = v.rows.flatMap((row): HeldRow[] => row.holders.map(holder => ({ row, holder })))
+    const free = v.rows.filter(r => r.holders.length === 0)
     const summary = summaryLine(d, held, free, v.rows)
 
     // A minimized pane on the desktop app: one glance, no controls.
@@ -224,7 +229,7 @@ export function registerPane(on: On): void {
       return (
         <Box flexDirection="column">
           {summary}
-          {held.slice(0, WIDGET_ROWS).map(hr => <Text key={hr.row.id} dimColor wrap="truncate-end">{`${hr.row.id} · ${agentText(hr.holder)}`}</Text>)}
+          {held.slice(0, WIDGET_ROWS).map(hr => <Text key={`${hr.row.id}|${ownerKey(hr.holder)}`} dimColor wrap="truncate-end">{`${hr.row.id} · ${agentText(hr.holder)}`}</Text>)}
         </Box>
       )
     }

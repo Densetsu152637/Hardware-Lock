@@ -1,7 +1,8 @@
 import type { EngineInterface } from 'claude-code'
 
+import type { Owner } from './records'
 import { HEARTBEAT_MS, RENAME_RETRY_MS, TAG } from './logic'
-import type { Layout, Owner, Who } from './logic'
+import type { Layout, Who } from './logic'
 import { sortIds } from './resources'
 import { TOAST_WARN_MS, note, pause, toast } from './io'
 import { freeOwnLock, layout, placeOwner, readOwner, readOwnerSettled, resLayout } from './lockfs'

@@ -1,9 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 
-import {
-  UNREADABLE_SESSION, holderText, isLiveWaiter, isStale, layoutOf, queueOf, stripProse, unknownOwner,
-} from './logic'
-import type { Owner, Waiter } from './logic'
+import { UNREADABLE_SESSION, unknownOwner } from './records'
+import type { Owner, Waiter } from './records'
+import { holderText, isLiveWaiter, isStale, layoutOf, queueOf, stripProse } from './logic'
 import {
   BASE_RESOURCES, DETECT_WINDOWS, READ_WINDOWS, UNMAPPED_DISK_ID, classify, compileRules, diskOfPath, extractPaths, legacyResources, parseLsblk,
   parseUserRules, parseWindowsDisks, parseWindowsReadings, resolveDisks, resolveResources,

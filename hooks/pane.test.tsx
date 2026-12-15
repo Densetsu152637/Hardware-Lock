@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { addWaiter, holdAs, lock, lockDir, rig, runCommand, shell, start } from './harness'
+import { addWaiter, holdAs, lock, lockDir, rig, runCommand, shell, start, MUTEX } from './harness'
 
 const PANE = {
   plugin: 'hardware-lock',
@@ -12,7 +12,7 @@ const PANE = {
 type Mounted = { findAll: (q: { type: string }) => Promise<readonly { text?: string; label?: string }[]> }
 const texts = async (ui: Mounted): Promise<string> => (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '').join('\n')
 
-test('pane: names the holder of each lock by session and subagent, and the waiters', async ($, on) => {
+test('pane: names the holder of each lock by session and subagent, and the waiters', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await start($)
@@ -45,7 +45,7 @@ test('pane: names the holder of each lock by session and subagent, and the waite
   expect(JSON.parse(w.files.get(`${w.locks}/gpu/owner.json`) ?? '{}').agentName).toBe('Run the benchmarks (Explore)')
 })
 
-test('pane: Release frees the lock and the pane follows', async ($, on) => {
+test('pane: Release frees the lock and the pane follows', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await start($)
@@ -62,7 +62,7 @@ test('pane: Release frees the lock and the pane follows', async ($, on) => {
   await ui.unmount()
 })
 
-test('pane: groups by resource on request, and draws a glance as a widget', async ($, on) => {
+test('pane: groups by resource on request, and draws a glance as a widget', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await start($)
@@ -84,7 +84,7 @@ test('pane: groups by resource on request, and draws a glance as a widget', asyn
   await widget.unmount()
 })
 
-test('pane: says so when nothing is held', async ($, on) => {
+test('pane: says so when nothing is held', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await start($)
@@ -97,7 +97,7 @@ test('pane: says so when nothing is held', async ($, on) => {
   await ui.unmount()
 })
 
-test('pane: a lock whose owner record cannot be read is held by an unknown session, not a session named "(unreadab"', async ($, on) => {
+test('pane: a lock whose owner record cannot be read is held by an unknown session, not a session named "(unreadab"', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await start($)

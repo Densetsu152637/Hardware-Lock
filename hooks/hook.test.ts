@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 
-import { MIN, NOW, SID, bash, bashLater, freeLock, heldDirs, holdAs, lock, ownerOf, rig, shell, waiterFile } from './harness'
+import { MIN, NOW, SID, bash, bashLater, freeLock, heldDirs, holdAs, lock, ownerOf, rig, shell, waiterFile, MUTEX } from './harness'
 import type { World } from './harness'
 
 // The hook around Bash and PowerShell: it takes what a command needs, runs it, and gives it back.
@@ -29,7 +29,7 @@ const setup = async ($: Engine, on: On, work = 0) => {
   return { w: world, seen }
 }
 
-test('foreground: the locks a command needs are taken for the run and released when it ends', async ($, on) => {
+test('foreground: the locks a command needs are taken for the run and released when it ends', MUTEX, async ($, on) => {
   const { w, seen } = await setup($, on)
   const done = await bash($, 'cargo bench')
   expect(done.deny).toBeUndefined()
@@ -41,14 +41,14 @@ test('foreground: the locks a command needs are taken for the run and released w
   expect(heldDirs(w)).toEqual([])
 })
 
-test('foreground: PowerShell is treated as Bash is', async ($, on) => {
+test('foreground: PowerShell is treated as Bash is', MUTEX, async ($, on) => {
   const { w, seen } = await setup($, on)
   await bash($, 'robocopy C:/data D:/backup /E', 'PowerShell')
   expect(seen.during).toEqual([['disk-0', 'disk-1']])
   expect(heldDirs(w)).toEqual([])
 })
 
-test('foreground: a quick command takes nothing and spawns nothing', async ($, on) => {
+test('foreground: a quick command takes nothing and spawns nothing', MUTEX, async ($, on) => {
   const { w, seen } = await setup($, on)
   w.ran.length = 0
   for (const command of ['git status', 'ls -la', 'echo "run cargo bench"', 'cat > f <<EOF\ncargo bench\nEOF']) {
@@ -58,7 +58,7 @@ test('foreground: a quick command takes nothing and spawns nothing', async ($, o
   expect(seen.during.every(d => d.length === 0)).toBe(true)
 })
 
-test('foreground: the lock is released even when the command fails to run', async ($, on) => {
+test('foreground: the lock is released even when the command fails to run', MUTEX, async ($, on) => {
   let world: World | undefined
   on('tool.call', { tool: 'Bash' }, () => { throw new Error('boom') })
   world = await rig($, on)
@@ -66,7 +66,7 @@ test('foreground: the lock is released even when the command fails to run', asyn
   expect(heldDirs(world)).toEqual([])
 })
 
-test('foreground: a refused command takes nothing and queues the owner', async ($, on) => {
+test('foreground: a refused command takes nothing and queues the owner', MUTEX, async ($, on) => {
   const { w, seen } = await setup($, on)
   holdAs(w, 'other', 1_000, { reason: 'training run' }, 'gpu')
   const denied = await bashLater($, w, 'torchrun --nproc_per_node=2 main.py')
@@ -80,7 +80,7 @@ test('foreground: a refused command takes nothing and queues the owner', async (
   expect(waiterFile(w, SID)).toMatchObject({ resources: ['gpu', 'ram', 'vram'] })
 })
 
-test('foreground: jobs that need different hardware run side by side', async ($, on) => {
+test('foreground: jobs that need different hardware run side by side', MUTEX, async ($, on) => {
   const { w, seen } = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'gpu')
   expect((await bash($, 'cargo bench')).deny).toBeUndefined()
@@ -90,7 +90,7 @@ test('foreground: jobs that need different hardware run side by side', async ($,
   expect(seen.during).toEqual([['cpu', 'gpu'], ['cpu', 'device', 'gpu', 'ram']])
 })
 
-test('foreground: a command needing a set takes all of it or none of it', async ($, on) => {
+test('foreground: a command needing a set takes all of it or none of it', MUTEX, async ($, on) => {
   const { w } = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'vram')
   const denied = await bashLater($, w, 'python train.py')
@@ -98,7 +98,7 @@ test('foreground: a command needing a set takes all of it or none of it', async 
   expect(heldDirs(w)).toEqual(['vram'])
 })
 
-test('foreground: two commands at once share a lock and the last one to finish releases it', async ($, on) => {
+test('foreground: two commands at once share a lock and the last one to finish releases it', MUTEX, async ($, on) => {
   const { w } = await setup($, on, 1000)
   const first = bash($, 'cargo bench')
   const second = bash($, 'hyperfine x')
@@ -110,7 +110,7 @@ test('foreground: two commands at once share a lock and the last one to finish r
   expect(heldDirs(w)).toEqual([])
 })
 
-test('foreground: a lock taken with the tool stays after a command that used it', async ($, on) => {
+test('foreground: a lock taken with the tool stays after a command that used it', MUTEX, async ($, on) => {
   const { w } = await setup($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'long run' })
   expect((await bash($, 'cargo bench')).deny).toBeUndefined()
@@ -120,7 +120,7 @@ test('foreground: a lock taken with the tool stays after a command that used it'
 
 // ---- disks ---------------------------------------------------------------------------------------------------------
 
-test('disks: a build locks the cpu and the disk of the session directory', async ($, on) => {
+test('disks: a build locks the cpu and the disk of the session directory', MUTEX, async ($, on) => {
   const { w, seen } = await setup($, on)
   await bash($, 'cargo build --release')
   expect(seen.during).toEqual([['cpu', 'disk-0']])
@@ -132,7 +132,7 @@ test('disks: a build locks the cpu and the disk of the session directory', async
   expect(seen.during[2]).toEqual(['cpu', 'disk-1'])
 })
 
-test('disks: absolute paths in the command decide the disks, not the directory', async ($, on) => {
+test('disks: absolute paths in the command decide the disks, not the directory', MUTEX, async ($, on) => {
   const { w, seen } = await setup($, on)
   w.cwd = 'C:/work'
   await bash($, 'rsync -a D:/data/ D:/backup/')
@@ -141,7 +141,7 @@ test('disks: absolute paths in the command decide the disks, not the directory',
   expect(seen.during).toEqual([['disk-1'], ['disk-0', 'disk-1'], ['disk-0']])
 })
 
-test('disks: two jobs on one disk wait for each other; jobs on different disks do not', async ($, on) => {
+test('disks: two jobs on one disk wait for each other; jobs on different disks do not', MUTEX, async ($, on) => {
   const { w, seen } = await setup($, on)
   w.cwd = 'D:/work'
   holdAs(w, 'other', 1_000, {}, 'disk-1')
@@ -151,7 +151,7 @@ test('disks: two jobs on one disk wait for each other; jobs on different disks d
   expect(seen.during).toEqual([['disk-0', 'disk-1']])
 })
 
-test('disks: a build that needs a busy disk is refused whole, and the cpu is not kept', async ($, on) => {
+test('disks: a build that needs a busy disk is refused whole, and the cpu is not kept', MUTEX, async ($, on) => {
   const { w } = await setup($, on)
   w.cwd = 'D:/work'
   holdAs(w, 'other', 1_000, {}, 'disk-1')
@@ -160,7 +160,7 @@ test('disks: a build that needs a busy disk is refused whole, and the cpu is not
   expect(heldDirs(w)).toEqual(['disk-1'])
 })
 
-test('disks: with a failed detection every disk job shares the one disk lock', async ($, on) => {
+test('disks: with a failed detection every disk job shares the one disk lock', MUTEX, async ($, on) => {
   let world: World | undefined
   const seen = probe(on, () => world)
   world = await rig($, on, { start: false })
@@ -171,7 +171,7 @@ test('disks: with a failed detection every disk job shares the one disk lock', a
   expect(seen.during).toEqual([['disk']])
 })
 
-test('lockBuilds off: builds and test suites are not locked, benchmarks and disk jobs still are', { options: { lockBuilds: 'off' } }, async ($, on) => {
+test('lockBuilds off: builds and test suites are not locked, benchmarks and disk jobs still are', { options: { lockModel: 'mutex', lockBuilds: 'off' } }, async ($, on) => {
   const { w, seen } = await setup($, on)
   await bash($, 'cargo build')
   await bash($, 'npm test')
@@ -183,7 +183,7 @@ test('lockBuilds off: builds and test suites are not locked, benchmarks and disk
 
 // ---- background commands ---------------------------------------------------------------------------------------------
 
-test('background: the locks are kept after the command starts, with a note to release them', async ($, on) => {
+test('background: the locks are kept after the command starts, with a note to release them', MUTEX, async ($, on) => {
   const { w, seen } = await setup($, on)
   const done = await bash($, 'cargo bench', 'Bash', { run_in_background: true })
   expect(done.deny).toBeUndefined()
@@ -200,7 +200,7 @@ test('background: the locks are kept after the command starts, with a note to re
   expect(heldDirs(w)).toEqual([])
 })
 
-test('background: a lock kept by a background command is released by the end of the session', async ($, on) => {
+test('background: a lock kept by a background command is released by the end of the session', MUTEX, async ($, on) => {
   const { w } = await setup($, on)
   await bash($, 'python train.py', 'Bash', { run_in_background: true })
   expect(heldDirs(w)).toEqual(['gpu', 'ram', 'vram'])
@@ -210,7 +210,7 @@ test('background: a lock kept by a background command is released by the end of 
 
 // ---- enforcement levels ------------------------------------------------------------------------------------------------
 
-test('enforce warn: the command runs without locks, with a note', { options: { enforce: 'warn' } }, async ($, on) => {
+test('enforce warn: the command runs without locks, with a note', { options: { lockModel: 'mutex', enforce: 'warn' } }, async ($, on) => {
   const { w, seen } = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
   const done = await bash($, 'cargo bench')
@@ -220,7 +220,7 @@ test('enforce warn: the command runs without locks, with a note', { options: { e
   expect(heldDirs(w)).toEqual(['cpu'])
 })
 
-test('enforce off: nothing is checked and nothing is taken, the tool still works', { options: { enforce: 'off' } }, async ($, on) => {
+test('enforce off: nothing is checked and nothing is taken, the tool still works', { options: { lockModel: 'mutex', enforce: 'off' } }, async ($, on) => {
   const { w, seen } = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
   w.ran.length = 0
@@ -231,7 +231,7 @@ test('enforce off: nothing is checked and nothing is taken, the tool still works
 })
 
 test('user rules: extra rules add resources, and an empty list exempts a command', {
-  options: { resourcePatterns: '[{"pattern":"\\\\bmyjob\\\\b","resources":["gpu","disk"]},{"pattern":"^cargo bench --quick$","resources":[]}]' },
+  options: { lockModel: 'mutex', resourcePatterns: '[{"pattern":"\\\\bmyjob\\\\b","resources":["gpu","disk"]},{"pattern":"^cargo bench --quick$","resources":[]}]' },
 }, async ($, on) => {
   const { w, seen } = await setup($, on)
   await bash($, 'myjob --go')
@@ -241,7 +241,7 @@ test('user rules: extra rules add resources, and an empty list exempts a command
   expect((await bashLater($, w, 'cargo bench')).deny).toContain('cpu is held')
 })
 
-test('user rules: an invalid rule list is reported at start and the built-in table still applies', { options: { resourcePatterns: 'nonsense' } }, async ($, on) => {
+test('user rules: an invalid rule list is reported at start and the built-in table still applies', { options: { lockModel: 'mutex', resourcePatterns: 'nonsense' } }, async ($, on) => {
   const { w, seen } = await setup($, on)
   expect(w.toasts.some(t => t.includes('invalid resourcePatterns'))).toBe(true)
   await bash($, 'cargo bench')
@@ -250,7 +250,7 @@ test('user rules: an invalid rule list is reported at start and the built-in tab
 
 // ---- the advisory load check ---------------------------------------------------------------------------------------------
 
-test('load check: a loaded machine adds a note and the job still runs', async ($, on) => {
+test('load check: a loaded machine adds a note and the job still runs', MUTEX, async ($, on) => {
   const { w, seen } = await setup($, on)
   w.answers.readings = JSON.stringify({ ramFreeKb: 800_000, ramTotalKb: 16_000_000, cpu: 97 })
   const done = await bash($, 'stress-ng --cpu 4')
@@ -261,7 +261,7 @@ test('load check: a loaded machine adds a note and the job still runs', async ($
   expect(text).toContain('CPU is 97% busy (above 90%)')
 })
 
-test('load check: a healthy machine adds no note, and only the resources a job needs are read', async ($, on) => {
+test('load check: a healthy machine adds no note, and only the resources a job needs are read', MUTEX, async ($, on) => {
   const { w } = await setup($, on)
   const done = await bash($, 'cargo bench')
   expect(done.context).toBeUndefined()
@@ -272,7 +272,7 @@ test('load check: a healthy machine adds no note, and only the resources a job n
   expect((await bash($, 'esptool.py flash_id')).context).toBeUndefined()
 })
 
-test('load check: GPU memory is read with nvidia-smi when present, and a job needing the GPU is warned', async ($, on) => {
+test('load check: GPU memory is read with nvidia-smi when present, and a job needing the GPU is warned', MUTEX, async ($, on) => {
   const { w } = await setup($, on)
   w.answers.nvidia = '512 MiB, 40 %\n'
   const done = await bash($, 'python train.py')
@@ -283,7 +283,7 @@ test('load check: GPU memory is read with nvidia-smi when present, and a job nee
   expect((await bash($, 'python train.py')).context).toBeUndefined()
 })
 
-test('load check: readings are cached for a minute', async ($, on) => {
+test('load check: readings are cached for a minute', MUTEX, async ($, on) => {
   const { w } = await setup($, on)
   const reads = () => w.ran.filter(c => c.includes('Win32_OperatingSystem')).length
   await bash($, 'cargo bench')
@@ -294,7 +294,7 @@ test('load check: readings are cached for a minute', async ($, on) => {
   expect(reads()).toBe(2)
 })
 
-test('load check: thresholds are options', { options: { minFreeRamPercent: '70', maxCpuPercent: '5' } }, async ($, on) => {
+test('load check: thresholds are options', { options: { lockModel: 'mutex', minFreeRamPercent: '70', maxCpuPercent: '5' } }, async ($, on) => {
   const { w } = await setup($, on)
   w.answers.readings = JSON.stringify({ ramFreeKb: 8_000_000, ramTotalKb: 16_000_000, cpu: 10 })
   const text = JSON.stringify((await bash($, 'stress-ng --cpu 4')).context)
@@ -302,7 +302,7 @@ test('load check: thresholds are options', { options: { minFreeRamPercent: '70',
   expect(text).toContain('CPU is 10% busy (above 5%)')
 })
 
-test('load check: the acquire answer carries the warnings, and a failing reading is just left out', async ($, on) => {
+test('load check: the acquire answer carries the warnings, and a failing reading is just left out', MUTEX, async ($, on) => {
   const { w } = await setup($, on)
   w.answers.readings = null
   const got = await lock($, { action: 'acquire', resources: ['cpu', 'ram'], reason: 'x' })
