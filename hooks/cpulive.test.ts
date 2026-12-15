@@ -60,7 +60,7 @@ test('cpu live: a job that demands no cpu never waits on CPU readings', LEASES, 
   expect((await lock($, { action: 'acquire', amounts: { device: 1 }, reason: 'flash' })).acquired).toBe(true)
 })
 
-test('cpu live: a machine with no CPU probe (no /proc/loadavg) admits on the ledger alone and reports it', { options: { lockModel: 'leases', capacity: '{"cpu": 8}' } }, async ($, on) => {
+test('cpu live: a machine with no CPU probe (no /proc/stat) admits on the ledger alone and reports it', { options: { lockModel: 'leases', capacity: '{"cpu": 8}' } }, async ($, on) => {
   shell(on)
   await rig($, on, { home: HOME_POSIX })
   const got = await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'x' })
@@ -69,12 +69,62 @@ test('cpu live: a machine with no CPU probe (no /proc/loadavg) admits on the led
   expect((st.resources as Array<{ resource: string; ledgerOnly?: boolean }>).find(r => r.resource === 'cpu')?.ledgerOnly).toBe(true)
 })
 
-test('cpu live: a Windows host query that answers with no CPU load means no CPU probe: ledger only, reported', LEASES, async ($, on) => {
+test('C1: a null CPU load under load is a failed sample: the request queues, and the next good sample admits', LEASES, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   machineIs(w, 16, 32_768, 2_048)
   w.answers.readings = JSON.stringify({ ramFreeKb: 30 * 1024 * 1024, ramTotalKb: 32 * 1024 * 1024, cpu: null })
-  expect(await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'x' })).toMatchObject({ acquired: true, ledgerOnly: ['cpu'] })
+  expect(await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'x' })).toMatchObject({ acquired: false, error: 'waiting for a reading' })
+  machineIs(w, 16, 32_768, 2_048)
+  await w.clock.advance(11_000)
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'x' })).acquired).toBe(true)
+})
+
+test('C1: an unparsable host answer is a failed sample: cpu and disk requests queue, and the next good sample admits', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  w.answers.readings = '{ "ramFreeKb": 1, broken'
+  expect(await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'x' })).toMatchObject({ acquired: false, error: 'waiting for a reading' })
+  machineIs(w, 16, 32_768, 2_048)
+  await w.clock.advance(11_000)
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'x' })).acquired).toBe(true)
+})
+
+test('C2: on Linux busy cores come from /proc/stat deltas: a lease ending while another runs does not raise the baseline', { options: { lockModel: 'leases', capacity: '{"ram": 16384}' }, timeoutMs: 20_000 }, async ($, on) => {
+  shell(on)
+  const w = await rig($, on, { home: HOME_POSIX })
+  w.answers.nproc = '16'
+  w.files.set('/proc/stat', '')
+  // The machine is busy exactly with what the leases run: 8 cores per lease held.
+  const jobs = { busy: 0, jiffies: 0, at: w.clock.now() }
+  w.readAt = (path, now) => {
+    if (path !== '/proc/stat') return undefined
+    const dt = (now - jobs.at) / 10
+    jobs.jiffies += dt * jobs.busy
+    jobs.at = now
+    const total = Math.round((now / 10) * 16)
+    const busy = Math.round(jobs.jiffies)
+    return `cpu  ${busy} 0 0 ${total - busy} 0 0 0 0 0 0
+cpu0 0 0 0 0
+`
+  }
+  await w.clock.advance(10_000)
+  // The first sample has no delta yet: no fresh reading; the next one has.
+  await lock($, { action: 'acquire', amounts: { cpu: 8 }, reason: 'A', agentId: 'a' })
+  await w.clock.advance(9_000)
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 8 }, reason: 'A', agentId: 'a' })).acquired).toBe(true)
+  jobs.busy = 8
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 8 }, reason: 'B', agentId: 'b' })).acquired).toBe(true)
+  jobs.busy = 16
+  await w.clock.advance(60_000)
+  // A ends while B runs; the next sample sees 8 busy cores, all of them B's.
+  await lock($, { action: 'release', agentId: 'a' })
+  jobs.busy = 8
+  await w.clock.advance(30_000)
+  const s = JSON.parse(w.files.get(`${v2Dir(w)}/samples.json`) ?? '{}')
+  expect(s.baseline.cpu).toBeLessThan(1)
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 8 }, reason: 'A again', agentId: 'c' })).acquired).toBe(true)
 })
 
 test('cpu live: an exclusive cpu request skips the live clause, as for the other resources', LEASES, async ($, on) => {

@@ -2,8 +2,8 @@ import type { EngineInterface } from 'claude-code'
 
 import { moveArgv, removeFileArgv } from './logic'
 import type { Layout } from './logic'
-import { GPU_QUERY, parseGpuQuery, parseMeminfo } from './resources'
-import type { Memory } from './resources'
+import { GPU_QUERY, busyCoresOf, parseGpuQuery, parseMeminfo, parseProcStat } from './resources'
+import type { Jiffies, Memory } from './resources'
 import { listDir, pause, presence, rand, readText, run, runOut } from './io'
 import { gpuId, vramId } from './capacity'
 import type { Capacity } from './capacity'
@@ -22,8 +22,6 @@ import type { Ctx } from './state'
 // no guard, last writer wins) for every session.
 
 const READ_TIMEOUT_MS = 5_000
-/** In `listed`: the Windows host query answered with no CPU load, so this machine has no CPU probe. */
-const NO_CPU = '!cpu'
 const JSON_INDENT = 2
 const PERCENT = 100
 /** A raw disk reading in the file older than this gives no delta: a two-shot sample is taken instead. */
@@ -38,25 +36,28 @@ export async function readSamples($: EngineInterface, v: V2): Promise<Samples | 
 }
 
 /** What the host measured: RAM, busy cores, and the raw disk counters. */
-type Host = { mem?: Memory; busyCores?: number; disks: RawDisks; /** The disks the host query listed, when it answered at all. */ listed?: string[] }
+type Host = { mem?: Memory; busyCores?: number; disks: RawDisks; /** The disks the host query listed, when it answered and parsed. */ listed?: string[]; /** Linux: /proc/stat now. */ jiffies?: Jiffies }
 
-/** RAM, busy cores and the raw disk counters: one PowerShell call on Windows (CPU load × cores), /proc elsewhere (loadavg). */
+/**
+ * RAM, busy cores and the raw disk counters: one PowerShell call on Windows (CPU load × cores), /proc elsewhere
+ * (/proc/stat jiffies, made busy cores by the caller from the delta to the last sample). A failed or unparsable answer,
+ * or a null CPU load, leaves the value out: a failed sample, never a missing probe.
+ */
 async function readHost(c: Ctx, $: EngineInterface, l: Layout, wantDisks: boolean): Promise<Host> {
   const cores = c.s.machine?.info.cores
   if (l.isWindows) {
     const text = await runOut($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', READ_SAMPLE_WINDOWS], READ_TIMEOUT_MS)
     if (text === null) return { disks: {} }
     const got = parseWindowsSample(text)
-    return { ...(got.mem ? { mem: got.mem } : {}), disks: got.disks, listed: [...Object.keys(got.disks), ...(got.cpuPercent === undefined ? [NO_CPU] : [])], ...(got.cpuPercent !== undefined && cores ? { busyCores: (got.cpuPercent * cores) / PERCENT } : {}) }
+    return { ...(got.mem ? { mem: got.mem } : {}), disks: got.disks, ...(got.parsed ? { listed: Object.keys(got.disks) } : {}), ...(got.cpuPercent !== undefined && cores ? { busyCores: (got.cpuPercent * cores) / PERCENT } : {}) }
   }
   const meminfo = await readText($, '/proc/meminfo')
   const mem = meminfo === null ? undefined : parseMeminfo(meminfo)
-  const loadavg = await readText($, '/proc/loadavg')
-  const load = Number((loadavg ?? '').trim().split(/\s+/)[0])
-  const busy = loadavg !== null && Number.isFinite(load) && load >= 0 ? { busyCores: load } : {}
+  const stat = await readText($, '/proc/stat')
+  const jiffies = stat === null ? undefined : parseProcStat(stat)
   const stats = wantDisks ? await readText($, '/proc/diskstats') : null
   const disks = stats === null ? {} : parseDiskstats(stats, await $.clock.now(), c.s.disks.map(d => d.id))
-  return { ...(mem ? { mem } : {}), disks, ...(stats !== null ? { listed: Object.keys(disks) } : {}), ...busy }
+  return { ...(mem ? { mem } : {}), disks, ...(stats !== null ? { listed: Object.keys(disks) } : {}), ...(jiffies ? { jiffies } : {}) }
 }
 
 /** The GPUs' memory and compute now. */
@@ -69,8 +70,12 @@ async function readGpus($: EngineInterface): Promise<Pick<Derived, 'mem' | 'load
   }
 }
 
+/** Linux busy cores: the /proc/stat delta to the last sample's jiffies (at most RAW_MAX_AGE_MS old); none for a first sample. */
+const linuxBusy = (prev: Samples | null, now: Jiffies | undefined, at: number, cores: number | undefined): number | undefined =>
+  now && cores && prev?.cpuRaw && at - prev.at <= RAW_MAX_AGE_MS ? busyCoresOf(prev.cpuRaw, now, cores) : undefined
+
 /** What a measurement found: the derived values, the raw disk counters read last, and when. */
-type Measured = { derived: Derived; raw: RawDisks; rawAt: number; peaks: Samples['peaks']; listed?: string[] }
+type Measured = { derived: Derived; raw: RawDisks; rawAt: number; peaks: Samples['peaks']; listed?: string[]; cpuRaw?: Jiffies }
 
 /**
  * Measures what `probes` cover now. Disk load comes from the delta of a raw reading against the file's (at most
@@ -92,8 +97,12 @@ async function measure(c: Ctx, $: EngineInterface, l: Layout, probes: ReadonlySe
   const loads = wantDisks && base ? diskLoads(base, raw, c.s.disks, prev?.peaks ?? {}, now) : { load: {}, readShare: {}, peaks: prev?.peaks ?? {} }
   const gpus = probes.has('vram') || probes.has('gpu') ? await readGpus($) : { mem: {}, load: {} }
   const mem: Record<string, Memory> = { ...(first.mem ? { ram: first.mem } : {}), ...gpus.mem }
-  const cpu: Record<string, number> = first.busyCores !== undefined ? { cpu: first.busyCores } : {}
-  return { derived: { mem, load: { ...loads.load, ...gpus.load, ...cpu }, readShare: loads.readShare }, raw, rawAt: now, peaks: loads.peaks, ...(first.listed ? { listed: first.listed } : {}) }
+  const busy = first.busyCores ?? linuxBusy(prev, first.jiffies, firstAt, c.s.machine?.info.cores)
+  const cpu: Record<string, number> = busy !== undefined ? { cpu: busy } : {}
+  return {
+    derived: { mem, load: { ...loads.load, ...gpus.load, ...cpu }, readShare: loads.readShare }, raw, rawAt: now, peaks: loads.peaks,
+    ...(first.listed ? { listed: first.listed } : {}), ...(first.jiffies ? { cpuRaw: first.jiffies } : {}),
+  }
 }
 
 /** Writes the samples file whole: a temp file in `v2/tmp` renamed over it. Never throws. */
@@ -136,7 +145,7 @@ export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: Read
   const fresh: Samples = {
     at: now, derived: m.derived, baseline: baselinesAfter(prev?.baseline ?? {}, m.derived, active.grants), probes: answered, leaseIds: active.ids, released,
     ...(prev ? { prevAt: prev.at } : {}), ...(Object.keys(m.raw).length > 0 ? { raw: m.raw, rawAt: m.rawAt } : prev?.raw ? { raw: prev.raw, rawAt: prev.rawAt } : {}),
-    ...(m.peaks ? { peaks: m.peaks } : {}), ...(m.listed ?? prev?.listed ? { listed: m.listed ?? prev?.listed } : {}),
+    ...(m.peaks ? { peaks: m.peaks } : {}), ...(m.listed ?? prev?.listed ? { listed: m.listed ?? prev?.listed } : {}), ...(m.cpuRaw ? { cpuRaw: m.cpuRaw } : {}),
   }
   await writeSamples($, v, fresh)
   return fresh
@@ -163,7 +172,7 @@ const boundOf = (c: Ctx, id: string, cap: Capacity, mem: Memory | undefined) => 
 export async function probeUnavailable(c: Ctx, $: EngineInterface, l: Layout, id: string, s: Samples | null): Promise<boolean> {
   const kind = probeOf(id)
   if (kind === 'ram') return !l.isWindows && (await presence($, '/proc/meminfo')) === false
-  if (kind === 'cpu') return (l.isWindows && (s?.listed ?? []).includes(NO_CPU)) || (!l.isWindows && (await presence($, '/proc/loadavg')) === false)
+  if (kind === 'cpu') return !l.isWindows && (await presence($, '/proc/stat')) === false
   if (kind !== 'disk') return false
   if (!c.s.disks.some(d => d.id === id && d.media !== 'network')) return true
   if (s?.listed && !s.listed.includes(id)) return true

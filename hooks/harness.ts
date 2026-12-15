@@ -49,6 +49,8 @@ export type World = {
   onWrite?: { match: string; run: () => void }
   /** Lease mode: the raw disk sample answer at a moment (mock ms); set, it is used instead of `answers.perf`. */
   perfAt?: (nowMs: number) => string
+  /** A file whose text depends on the moment (mock ms), such as /proc/stat; undefined: the stored files answer. */
+  readAt?: (path: string, nowMs: number) => string | undefined
   /** The next `count` reads of a file whose path contains `match` fail, as during a replace on Windows. */
   failReads?: { match: string; count: number }
   root: string
@@ -81,7 +83,7 @@ export const LSBLK_JSON = JSON.stringify({ blockdevices: [
 export const lockDir = (w: { locks: string }, id: string): string => `${w.locks}/${id}`
 
 // A POSIX path reaches a Windows test host with the working drive in front of it; drop it.
-const norm = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/(?:home|srv)\/)/, '').replace(/\/+$/, '')
+const norm = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/(?:home|srv|proc)\/)/, '').replace(/\/+$/, '')
 const parentsOf = (p: string): string[] => {
   const out: string[] = []
   let at = p.lastIndexOf('/')
@@ -130,6 +132,8 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   on('fs.read', (_$, e) => {
     const fr = w.failReads
     if (fr && fr.count > 0 && norm(e.path).includes(fr.match)) { fr.count--; throw new Error(`EBUSY ${e.path}`) }
+    const live = w.readAt?.(norm(e.path), clock.now())
+    if (live !== undefined) return { value: live } as never
     const t = w.files.get(norm(e.path))
     if (t === undefined) throw new Error(`ENOENT ${e.path}`)
     return { value: t } as never

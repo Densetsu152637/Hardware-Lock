@@ -46,8 +46,8 @@ const windowsDiskId = (name: string): string | undefined => {
   return n === undefined ? undefined : `disk-${n}`
 }
 
-/** Parses READ_SAMPLE_WINDOWS output: memory, CPU load (percent) and the raw counters of each disk. Never throws. */
-export const parseWindowsSample = (stdout: string): { mem?: Memory; disks: RawDisks; cpuPercent?: number } => {
+/** Parses READ_SAMPLE_WINDOWS output: memory, CPU load (percent; absent when null) and the raw counters of each disk. Never throws. */
+export const parseWindowsSample = (stdout: string): { mem?: Memory; disks: RawDisks; cpuPercent?: number; /** The JSON parsed: a failed parse is a failed sample, never 'no disks'. */ parsed: boolean } => {
   const mem = parseWindowsMemory(stdout)
   try {
     const o: unknown = JSON.parse(stdout.trim())
@@ -64,8 +64,8 @@ export const parseWindowsSample = (stdout: string): { mem?: Memory; disks: RawDi
       if (!id || idle === undefined || read === undefined || write === undefined || sys === undefined || perf === undefined || !freq) return []
       return [[id, { ti: sys / HUNDRED_NS_PER_S, idle: idle / HUNDRED_NS_PER_S, tb: perf / freq, read, write }]]
     }))
-    return { ...(mem ? { mem } : {}), disks, ...cpuPercent }
-  } catch { return { ...(mem ? { mem } : {}), disks: {} } }
+    return { ...(mem ? { mem } : {}), disks, ...cpuPercent, parsed: true }
+  } catch { return { ...(mem ? { mem } : {}), disks: {}, parsed: false } }
 }
 
 /** Parses /proc/diskstats at `nowMs`: each whole disk's busy time (field 13, io_ticks) and bytes read and written (sectors × 512). */

@@ -2,7 +2,7 @@
 
 ## 0.4.1
 
-- CPU is a measured resource in lease mode: busy cores of other programs (Windows CPU % × cores, Linux load average) count as outside use in the live clause, so a machine whose cores another program keeps busy no longer admits cpu leases on the ledger alone. Fresh readings (at most 10 s, re-checked inside the guard) are required where the probe works; ledger-only where no CPU probe can exist, reported in status; a failed sample queues. Jobs that demand no cpu never wait on CPU readings.
+- CPU is a measured resource in lease mode: busy cores of other programs (Windows CPU % × cores, Linux `/proc/stat` deltas between samples, never the lagging load average) count as outside use in the live clause, so a machine whose cores another program keeps busy no longer admits cpu leases on the ledger alone. Fresh readings (at most 10 s, re-checked inside the guard) are required where the probe works; ledger-only where no CPU probe can exist, reported in status; a failed sample queues. Jobs that demand no cpu never wait on CPU readings.
 - New options `cpuMaxUtil` (100 %) and `cpuMarginCores` (0.5: outside busy cores counted as noise, since CPU readings are noisy).
 
 ## 0.4.0

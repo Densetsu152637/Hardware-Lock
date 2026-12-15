@@ -131,7 +131,7 @@ Amounts are integers in base units.
 
 | Resource id | Unit | Capacity | Live gate |
 | - | - | - | - |
-| `cpu` | logical core | Windows `NumberOfLogicalProcessors` (summed), Linux `nproc`, macOS `sysctl -n hw.logicalcpu`, cut to `cpuMaxUtil` (default 100 %) | busy cores (0.4.1): Windows CPU % × cores, Linux 1-minute load average; outside use up to `cpuMarginCores` (0.5) counts as noise |
+| `cpu` | logical core | Windows `NumberOfLogicalProcessors` (summed), Linux `nproc`, macOS `sysctl -n hw.logicalcpu`, cut to `cpuMaxUtil` (default 100 %) | busy cores (0.4.1): Windows CPU % × cores, Linux `/proc/stat` deltas between samples; outside use up to `cpuMarginCores` (0.5) counts as noise |
 | `ram` | MiB | total − reserve; reserve = `max(2048, total × minFreeRamPercent/100)` | free RAM − margin |
 | `vram`, `vram-<i>` | MiB | `nvidia-smi memory.total` of GPU i, minus `minFreeVramMiB` | that GPU's free VRAM − margin |
 | `gpu`, `gpu-<i>` | load unit, 100 per GPU | 100 × `gpuMaxUtil`/100 (default 100) | `utilization.gpu` of GPU i |
@@ -520,11 +520,15 @@ Readings the implementation chose where the design left room:
 ### 0.4.1: CPU in the live clause
 
 CPU is a measured resource like the others. Busy cores come from the Windows CPU load (percent × logical cores) or
-the Linux 1-minute load average; both are noisy (an instantaneous percentage, a lagging average). The clause for cpu is
+Linux `/proc/stat`: busy cores = Δ(non-idle jiffies, idle and iowait excluded) / Δ(total jiffies) × cores between
+consecutive samples. The load average is never used: it lags by a minute, so a lease ending while another runs would
+leave its load in `busy − Σ grants`, ratchet the baseline up and serialize overlapping builds. A first sample, before a
+delta exists, is no fresh reading. The clause for cpu is
 `max(0, outside − cpuMarginCores) + Σ grants + request ≤ cores × cpuMaxUtil / 100`, with `outside` estimated as for
 memory (`max(baseline, busy − Σ grants)`). The margin is applied as a noise allowance on measured outside use rather
 than as headroom added to the sum: added to the sum, it would refuse two `cargo build -j 8` on 16 idle cores (A1). The
-fresh-reading rule applies, re-checked inside the guard. Ledger-only only where no CPU probe can exist: a POSIX system
-without `/proc/loadavg`, or a Windows host query that answers without a CPU load (marked in `samples.json`); a failed
-sample queues. A job that demands no cpu never waits on CPU readings; an exclusive request skips the live clause.
+fresh-reading rule applies, re-checked inside the guard. Ledger-only only where no CPU probe can exist: an OS without
+one, or a POSIX system without `/proc/stat`. A failed sample (no answer, unparsable JSON, a null CPU load under load)
+is never a missing probe and never marks one: cpu requests (and, on an unparsable answer, disk requests) queue until a
+fresh reading. A job that demands no cpu never waits on CPU readings; an exclusive request skips the live clause.
 Learned cpu profiles use the same busy-core readings.

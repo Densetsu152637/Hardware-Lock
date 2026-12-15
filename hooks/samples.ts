@@ -1,4 +1,4 @@
-import type { Memory } from './resources'
+import type { Jiffies, Memory } from './resources'
 import type { Peak, RawDisks } from './diskload'
 import { nextBaseline } from './ledger'
 import type { LiveReading, Usage } from './ledger'
@@ -26,6 +26,8 @@ export type Samples = {
   raw?: RawDisks
   /** When `raw` was read. */
   rawAt?: number
+  /** Linux: /proc/stat jiffies at `at`, for the next sample's busy cores. */
+  cpuRaw?: Jiffies
   /** Each disk's peak throughput, for the NVMe throughput share. */
   peaks?: Record<string, Peak>
   /** The previous sample's time, for the attribution interval. */
@@ -67,6 +69,12 @@ const rawOf = (v: unknown): RawDisks | undefined => {
   return Object.keys(out).length > 0 ? out : undefined
 }
 
+/** Jiffies of an object, or undefined. */
+const jiffiesOf = (v: unknown): Jiffies | undefined => {
+  const n = numbers(v)
+  return n.busy !== undefined && n.total !== undefined ? { busy: n.busy, total: n.total } : undefined
+}
+
 /** The disk peaks of an object. */
 const peaksOf = (v: unknown): Record<string, Peak> => {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return {}
@@ -89,6 +97,7 @@ export const parseSamples = (text: string): Samples | null => {
       probes: Array.isArray(probes) ? probes.filter((p): p is Probe => typeof p === 'string' && PROBES.includes(p)) : [],
       ...(rawOf(f.get('raw')) ? { raw: rawOf(f.get('raw')) } : {}),
       ...(typeof rawAt === 'number' ? { rawAt } : {}),
+      ...(jiffiesOf(f.get('cpuRaw')) ? { cpuRaw: jiffiesOf(f.get('cpuRaw')) } : {}),
       peaks: peaksOf(f.get('peaks')),
       ...(typeof prevAt === 'number' ? { prevAt } : {}),
       ...(Array.isArray(released) ? { released: released.filter((x): x is string => typeof x === 'string') } : {}),

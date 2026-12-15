@@ -68,6 +68,26 @@ export const readingsLine = (r: Readings): string => {
   return parts.length > 0 ? parts.join(', ') : 'no readings available'
 }
 
+// ---- lease mode: CPU jiffies ----------------------------------------------------------------------------------------
+
+/** The cumulative CPU time of /proc/stat's first line: busy (everything but idle and iowait) and total jiffies. */
+export type Jiffies = { busy: number; total: number }
+
+/** Parses /proc/stat's `cpu` line; undefined when it is not there. Busy cores come from deltas of two of these. */
+export const parseProcStat = (text: string): Jiffies | undefined => {
+  const f = /^cpu\s+(.+)$/m.exec(text)?.[1]?.trim().split(/\s+/).map(Number)
+  if (!f || f.length < 4 || f.some(n => !Number.isFinite(n))) return undefined
+  const total = f.reduce((a, b) => a + b, 0)
+  const idle = (f[3] ?? 0) + (f[4] ?? 0)
+  return { busy: total - idle, total }
+}
+
+/** Busy cores between two /proc/stat readings on `cores` cores; undefined when no time passed between them. */
+export const busyCoresOf = (prev: Jiffies, cur: Jiffies, cores: number): number | undefined => {
+  const dt = cur.total - prev.total
+  return dt > 0 ? (Math.min(Math.max((cur.busy - prev.busy) / dt, 0), 1) * cores) : undefined
+}
+
 // ---- lease mode: measured memory and GPUs -------------------------------------------------------------------------
 
 /** Memory in MiB: what is in use and the physical total. */
