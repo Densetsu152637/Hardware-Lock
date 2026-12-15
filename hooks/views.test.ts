@@ -69,3 +69,10 @@ test('the pane shows each lease holder with its amount and the use of the capaci
   expect(all).toContain('4 core · ')
   expect(all).toContain('2 core · mine')
 })
+
+test('S11: lease mode is the default: a names-only acquire with no options takes the default share', async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  expect(await lock($, { action: 'acquire', resources: ['cpu'], reason: 'x' })).toMatchObject({ acquired: true, granted: { cpu: 1 } })
+})

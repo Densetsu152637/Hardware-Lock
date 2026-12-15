@@ -11,6 +11,8 @@ export const TOOL = 'mcp__hardware-lock__hardware_lock'
 export const SID = 'sess-me'
 export const NOW = Date.parse('2026-10-26T12:00:00Z')
 export const MIN = 60_000
+/** The tests' options for a mutex-mode session (0.3 behaviour, the rollback): the suite of 0.3 runs under it. */
+export const MUTEX = { options: { lockModel: 'mutex' } }
 
 export const HOME_WIN = 'C:\\Users\\me'
 export const HOME_POSIX = '/home/me'

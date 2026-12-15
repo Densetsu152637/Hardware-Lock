@@ -151,7 +151,7 @@ export type Config = {
 export type LockModel = 'mutex' | 'leases'
 
 /** The lease-mode options when the options do not set them (the user's decisions). */
-export const LEASE_DEFAULTS = { lockModel: 'mutex' as LockModel, diskMaxUtil: 95, gpuMaxUtil: 100, adjustJobs: false, learn: true }
+export const LEASE_DEFAULTS = { lockModel: 'leases' as LockModel, diskMaxUtil: 95, gpuMaxUtil: 100, adjustJobs: false, learn: true }
 
 /** The live locks pane: its refresh timer, and whether a refresh runs now or is asked for again. */
 export type PaneState = { timer: Timer | null; busy: boolean; again: boolean }

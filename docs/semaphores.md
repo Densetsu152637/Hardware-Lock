@@ -1,6 +1,6 @@
 # Weighted, measured leases for Hardware Lock: decision record and implementation handoff
 
-Status: proposed, revision 3 (design only; nothing here is implemented). It folds in the user's decisions, critic round 1
+Status: implemented in 0.4.0 (revision 3 of the design); the implementation notes at the end record where the code reads the design. It folds in the user's decisions, critic round 1
 (F1-F9) and critic round 2 (N1-N5). Base: `main` 0adeb96, version 0.3.4. Target: 0.4.0.
 Figures marked *(est.)* are estimates that nobody has measured yet.
 
@@ -498,3 +498,16 @@ S4-S10 sit behind `lockModel` (default `mutex`) until S11.
     and a status warning when measured used memory exceeds the ledger's expectation (`baseline + Σ grants`).
 - **Critique wanted**: the `realized`/`baseline` estimate, the 60 s young-bridge bound against 0.3 heartbeat timing, and
   the guard sleep rule.
+
+## 11. Implementation notes (0.4.0)
+
+Readings the implementation chose where the design left room:
+
+- The lock-model dispatch sits in the shell guard and the tool (`guard.ts`, `tool.ts`), not in `acquire-set.ts`, which stays the mutex path.
+- An exclusive request is judged by the ledger clause alone (nothing else may hold the resource); the live clause applies to shared grants.
+- The outside baseline's EWMA uses α = 0.3, as the profiles do. A sample keeps only the values measured at its time; a resource never measured on this machine is ledger-only, one measured before waits for a fresh reading.
+- In a heartbeat an absent bridge is re-made under the guard (as an aging one is renewed); a bridge at or past `STALE_MS`, or one a 0.3 session took, reports the leases on it lost and releases them; the next command admits again.
+- `fio` and `diskspd` share a built-in rule with bulk copies; their class is refined to `disk benchmark` (the whole disk) by the command. A command matching several rules takes the larger amount per resource, and its class is the classes joined with `+`.
+- Overrun notes are reliable for memory (measured from the admission-time reading); for cpu and disk the baseline absorbs use beyond the grants.
+- The HDD seek penalty uses the learned read share of the classes involved; a class with none learned counts as not read-heavy.
+- Tests drive the protocol through the hooks with other sessions as files: the engine rewrites `$` inside the mod's functions, so tests cannot call them directly with several contexts.

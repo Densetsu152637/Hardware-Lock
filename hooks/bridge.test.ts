@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { heldDirs, lock, lockDir, rig, shell } from './harness'
+import { heldDirs, lock, lockDir, rig, shell, MUTEX } from './harness'
 import { BRIDGE_SESSION, bridgeIdsFor, bridgeRecord, isBridge } from './bridge'
 import { parseOwner } from './records'
 import { isStale } from './logic'
@@ -17,7 +17,7 @@ test('bridge: contract 4: the bridge record passes 0.3 parseOwner and is live wh
   expect(isStale(parsed, undefined, now + 121_000)).toBe(true)
 })
 
-test('bridge: contract 4: a 0.3 take (mutex mode) is refused by a live bridge and names it', async ($, on) => {
+test('bridge: contract 4: a 0.3 take (mutex mode) is refused by a live bridge and names it', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   w.dirs.set(w.locks, w.clock.now())

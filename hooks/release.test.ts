@@ -1,8 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 
-import { SID, holdAs, lock, rig, runCommand, shell, waiterFile } from './harness'
+import { SID, holdAs, lock, rig, runCommand, shell, waiterFile, MUTEX } from './harness'
 
-test('release: a queued owner that releases leaves the queue, so it is not woken for hardware it gave up', async ($, on) => {
+test('release: a queued owner that releases leaves the queue, so it is not woken for hardware it gave up', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 10_000)
@@ -14,7 +14,7 @@ test('release: a queued owner that releases leaves the queue, so it is not woken
   expect(waiterFile(w, SID)).toBeFalsy()
 })
 
-test('release: naming only part of what an owner waits for keeps it in line for the rest', async ($, on) => {
+test('release: naming only part of what an owner waits for keeps it in line for the rest', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 10_000)
@@ -24,7 +24,7 @@ test('release: naming only part of what an owner waits for keeps it in line for 
   expect(waiterFile(w, SID)).toBeTruthy()
 })
 
-test('release: naming everything an owner waits for takes it out of line', async ($, on) => {
+test('release: naming everything an owner waits for takes it out of line', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 10_000)
@@ -34,7 +34,7 @@ test('release: naming everything an owner waits for takes it out of line', async
   expect(waiterFile(w, SID)).toBeFalsy()
 })
 
-test('/hwlock release: a queued session leaves the queue and is told so', async ($, on) => {
+test('/hwlock release: a queued session leaves the queue and is told so', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 10_000)

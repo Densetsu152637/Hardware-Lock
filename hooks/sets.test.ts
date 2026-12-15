@@ -1,10 +1,10 @@
 import { expect, test } from 'claude-code/testing'
 
-import { DISKS_JSON, LSBLK_JSON, bashLater, MIN, NOW, SID, TOOL, addWaiter, bash, freeLock, heldDirs, holdAs, legacyLock, lock, ownerOf, rig, rowOf, runCommand, shell, start, waiterFile } from './harness'
+import { DISKS_JSON, LSBLK_JSON, bashLater, MIN, NOW, SID, TOOL, addWaiter, bash, freeLock, heldDirs, holdAs, legacyLock, lock, ownerOf, rig, rowOf, runCommand, shell, start, waiterFile, MUTEX } from './harness'
 
 // Several resources: concurrent owners, all-or-nothing sets, queues of sets, owners per agent, detected disks, 0.1.x compat.
 
-test('resources: two owners hold different resources at the same time', async ($, on) => {
+test('resources: two owners hold different resources at the same time', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 1_000, {}, 'gpu')
@@ -17,7 +17,7 @@ test('resources: two owners hold different resources at the same time', async ($
   expect(ownerOf(w, 'gpu')?.sessionId).toBe('other')
 })
 
-test('resources: the same resource has one holder; the loser is told who', async ($, on) => {
+test('resources: the same resource has one holder; the loser is told who', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
@@ -28,7 +28,7 @@ test('resources: the same resource has one holder; the loser is told who', async
   expect(ownerOf(w, 'cpu')?.sessionId).toBe('other')
 })
 
-test('set: all or nothing: what was taken is released when one of the set is held, and every holder is named', async ($, on) => {
+test('set: all or nothing: what was taken is released when one of the set is held, and every holder is named', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 1_000, {}, 'gpu')
@@ -43,7 +43,7 @@ test('set: all or nothing: what was taken is released when one of the set is hel
   expect(waiterFile(w, SID)).toMatchObject({ resources: ['cpu', 'gpu', 'ram', 'vram'] })
 })
 
-test('set: a set is taken in the canonical order whatever order it was asked in', async ($, on) => {
+test('set: a set is taken in the canonical order whatever order it was asked in', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['vram', 'cpu', 'gpu'], reason: 'x' })
@@ -51,7 +51,7 @@ test('set: a set is taken in the canonical order whatever order it was asked in'
   expect(mkdirs).toEqual(['cpu', 'gpu', 'vram'])
 })
 
-test('set: a resource the caller already holds counts as held by it', async ($, on) => {
+test('set: a resource the caller already holds counts as held by it', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'a' })
@@ -64,7 +64,7 @@ test('set: a resource the caller already holds counts as held by it', async ($, 
   expect(heldDirs(w)).toEqual(['cpu', 'ram'])
 })
 
-test('set: unknown resource names are refused with the valid ones listed', async ($, on) => {
+test('set: unknown resource names are refused with the valid ones listed', MUTEX, async ($, on) => {
   shell(on)
   await rig($, on)
   const got = await lock($, { action: 'acquire', resources: ['tape', 'cpu'], reason: 'x' })
@@ -73,7 +73,7 @@ test('set: unknown resource names are refused with the valid ones listed', async
   expect(got.resources).toContain('disk-1')
 })
 
-test('set: the old hardware label alone still works and maps to resources', async ($, on) => {
+test('set: the old hardware label alone still works and maps to resources', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   const got = await lock($, { action: 'acquire', hardware: 'GPU', reason: 'x' })
@@ -82,7 +82,7 @@ test('set: the old hardware label alone still works and maps to resources', asyn
   expect(heldDirs(w)).toEqual(['gpu', 'vram'])
 })
 
-test('set: release without resources frees what was taken with the tool; named resources free just those', async ($, on) => {
+test('set: release without resources frees what was taken with the tool; named resources free just those', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu', 'ram', 'gpu'], reason: 'x' })
@@ -92,7 +92,7 @@ test('set: release without resources frees what was taken with the tool; named r
   expect(heldDirs(w)).toEqual([])
 })
 
-test('set: one heartbeat keeps every lock of the session live', async ($, on) => {
+test('set: one heartbeat keeps every lock of the session live', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu', 'ram', 'disk-1'], reason: 'x' })
@@ -100,7 +100,7 @@ test('set: one heartbeat keeps every lock of the session live', async ($, on) =>
   for (const id of ['cpu', 'ram', 'disk-1']) expect(ownerOf(w, id)?.heartbeatAt, id).toBeGreaterThan(NOW + 4 * MIN)
 })
 
-test('set: ending the session renames each lock it holds once and nothing else', async ($, on) => {
+test('set: ending the session renames each lock it holds once and nothing else', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu', 'ram'], reason: 'x' })
@@ -113,7 +113,7 @@ test('set: ending the session renames each lock it holds once and nothing else',
 
 // ---- queues of sets ------------------------------------------------------------------------------------------------
 
-test('wake: a waiter for a set is woken only when the whole set is free', async ($, on) => {
+test('wake: a waiter for a set is woken only when the whole set is free', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
@@ -132,7 +132,7 @@ test('wake: a waiter for a set is woken only when the whole set is free', async 
   expect(w.submitted.length).toBe(1)
 })
 
-test('wake: a waiter ahead on any resource of the set goes first; one on other resources does not hold it back', async ($, on) => {
+test('wake: a waiter ahead on any resource of the set goes first; one on other resources does not hold it back', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
@@ -149,7 +149,7 @@ test('wake: a waiter ahead on any resource of the set goes first; one on other r
   expect(w.submitted.length).toBe(1)
 })
 
-test('wake: a waiter whose set is partly its own already needs only the rest', async ($, on) => {
+test('wake: a waiter whose set is partly its own already needs only the rest', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'a' })
@@ -162,7 +162,7 @@ test('wake: a waiter whose set is partly its own already needs only the rest', a
 
 // ---- owners per agent -----------------------------------------------------------------------------------------------
 
-test('agents: each agent owns its own locks, so parallel agents cannot run conflicting jobs', async ($, on) => {
+test('agents: each agent owns its own locks, so parallel agents cannot run conflicting jobs', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   expect((await lock($, { action: 'acquire', resources: ['cpu'], reason: 'a1', agentId: 'a1' })).acquired).toBe(true)
@@ -179,7 +179,7 @@ test('agents: each agent owns its own locks, so parallel agents cannot run confl
   expect((await lock($, { action: 'release', agentId: 'a1' })).released).toEqual(['cpu'])
 })
 
-test('agents: a main-loop lock taken with shareWithSubagents covers its subagents, others do not', async ($, on) => {
+test('agents: a main-loop lock taken with shareWithSubagents covers its subagents, others do not', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'x', shareWithSubagents: true })
@@ -196,7 +196,7 @@ test('agents: a main-loop lock taken with shareWithSubagents covers its subagent
   expect((await lock($, { action: 'release', resources: ['cpu'], agentId: 'a1' })).problems[0]).toContain('not held by this owner')
 })
 
-test('agents: a subagent is refused what the main loop holds unshared', async ($, on) => {
+test('agents: a subagent is refused what the main loop holds unshared', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await lock($, { action: 'acquire', resources: ['cpu'], reason: 'x' })
@@ -207,7 +207,7 @@ test('agents: a subagent is refused what the main loop holds unshared', async ($
 
 // ---- disks ----------------------------------------------------------------------------------------------------------
 
-test('disks: detected at start (once, then cached) and offered as one lock each; drive letters on one disk share it', async ($, on) => {
+test('disks: detected at start (once, then cached) and offered as one lock each; drive letters on one disk share it', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   const detects = () => w.ran.filter(c => c.includes('Get-PhysicalDisk')).length
@@ -230,7 +230,7 @@ test('disks: detected at start (once, then cached) and offered as one lock each;
   expect(detects()).toBe(2)
 })
 
-test('disks: a failed detection leaves one lock for all disks and says so', async ($, on) => {
+test('disks: a failed detection leaves one lock for all disks and says so', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on, { start: false })
   w.answers.disks = null
@@ -243,7 +243,7 @@ test('disks: a failed detection leaves one lock for all disks and says so', asyn
   expect((await lock($, { action: 'acquire', resources: ['disk:D:'], reason: 'x' })).resources).toEqual(['disk'])
 })
 
-test('disks: POSIX detection reads lsblk, and a disk resolves from the mount point', async ($, on) => {
+test('disks: POSIX detection reads lsblk, and a disk resolves from the mount point', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on, { home: '/home/me', start: false })
   w.answers.lsblk = LSBLK_JSON
@@ -257,7 +257,7 @@ test('disks: POSIX detection reads lsblk, and a disk resolves from the mount poi
 
 // ---- 0.1.x compatibility ----------------------------------------------------------------------------------------------
 
-test('compat: a live 0.1.x lock stands for every resource and is never written', async ($, on) => {
+test('compat: a live 0.1.x lock stands for every resource and is never written', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   legacyLock(w, 'old', 5_000)
@@ -272,7 +272,7 @@ test('compat: a live 0.1.x lock stands for every resource and is never written',
   expect(st.legacyLock).toMatchObject({ sessionId: 'old' })
 })
 
-test('compat: a waiter is woken when the 0.1.x lock ends, and a stale one blocks nobody', async ($, on) => {
+test('compat: a waiter is woken when the 0.1.x lock ends, and a stale one blocks nobody', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   legacyLock(w, 'old', 5_000)
@@ -288,7 +288,7 @@ test('compat: a waiter is woken when the 0.1.x lock ends, and a stale one blocks
   expect(w.ran.some(c => c.includes('stale-') && c.includes('hardware-lock\\lock '))).toBe(false)
 })
 
-test('status: every resource has a row with its holder and waiters, and the tool name is the registered one', async ($, on) => {
+test('status: every resource has a row with its holder and waiters, and the tool name is the registered one', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   holdAs(w, 'other', 5_000, {}, 'vram')

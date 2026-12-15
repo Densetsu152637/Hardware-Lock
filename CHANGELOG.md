@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0
+
+Weighted, measured leases (docs/semaphores.md). Lease mode is the default; `lockModel: mutex` keeps the 0.3 behaviour.
+
+- **Breaking behaviour:** a names-only `hardware_lock acquire` takes the default share (cpu 1 core, ram and vram 25 %, GPU compute 50 %, disk 25 %, a device whole) instead of every named resource whole. `exclusive: true` restores the 0.3 behaviour; `amounts` gives exact figures.
+- Jobs share each resource while their amounts fit: cpu cores, MiB of RAM and of each GPU's memory, load units of each GPU's compute and of each disk. Commands are sized from per-class priors and the build tool's own job count; capacities are detected (or set with `capacity`), and undetected ones fall back to a mutex.
+- Admission is serial machine-wide (a short ledger guard in `v2/guard`); leases (`v2/leases`) count their full grant for life. RAM, VRAM, GPU compute and disk load also pass a live clause against measured use, with fresh readings (at most 10 s) required where a probe works; `minFreeRamPercent` and `minFreeVramMiB` become enforced margins. Disk load is measured from raw counters (busy share; throughput share for NVMe and SCM), GPUs with `nvidia-smi`.
+- Learned profiles: estimates follow measurements after 3 runs of a class (bounded, floors 0.5 for memory and 0.25 otherwise), shared by every session (`v2/profiles.json`); `learn` turns it off; `/hwlock profiles [reset [class|baseline]]`.
+- The weighted queue: waiters record amounts; waiters ahead claim their demand when servable or after 5 minutes; reservations are leases converted by the owner's next command or acquire; a 0.3 waiter counts as wanting its resources whole.
+- 0.3 and 0.4 sessions exclude each other: 0.4 keeps bridge records in the 0.3 lock directories it holds through leases and refuses where a live 0.3 or 0.1 lock is.
+- `adjustJobs` (off by default) rewrites a cargo, make, ninja or cmake build with no job count to the count that fits; off, refusals suggest one.
+- Status, `/hwlock status`, the pane and the tool's answers show capacity, granted and measured use, every holder with its amount (status keeps the deprecated `holder`), `granted`, `fitsWith`, and measured memory beyond a share (`overrun`). Tool input gains `amounts` and `exclusive`.
+- New options: `lockModel` (`leases`), `capacity`, `defaultShares`, `adjustJobs` (`off`), `diskMaxUtil` (95), `gpuMaxUtil` (100), `learn` (`on`). User rules accept an optional `demand`.
+- Internal: `logic.ts` split into `records.ts`, `tool.ts` into `toolviews.ts`; new lease-mode modules (see the README's module list).
+
 ## 0.3.4
 
 - Releasing (the tool's `release` or `/hwlock release`) also takes the owner out of the queue, so a session that gave up waiting is no longer woken and reserved hardware later. With resources named, it leaves only when they cover everything it waits for. The answer reports `leftQueue`.

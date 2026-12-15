@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 
-import { MIN, NOW, SID, addWaiter, bash, bashLater, freeLock, heldDirs, holdAs, lock, ownerOf, rig, shell, waiterFile } from './harness'
+import { MIN, NOW, SID, addWaiter, bash, bashLater, freeLock, heldDirs, holdAs, lock, ownerOf, rig, shell, waiterFile, MUTEX } from './harness'
 import type { World } from './harness'
 
 const setup = async ($: Engine, on: On) => {
@@ -12,7 +12,7 @@ const setup = async ($: Engine, on: On) => {
 
 // ---- B1: a waiter's place counts only while it could be served ---------------------------------------------------------------
 
-test('queue: a cpu job runs while a waiter for cpu and a busy disk waits, because that waiter cannot run yet', async ($, on) => {
+test('queue: a cpu job runs while a waiter for cpu and a busy disk waits, because that waiter cannot run yet', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'disk-1')
   addWaiter(w, 'big', NOW - MIN, NOW, ['cpu', 'disk-1'])
@@ -22,7 +22,7 @@ test('queue: a cpu job runs while a waiter for cpu and a busy disk waits, becaus
   expect((await lock($, { action: 'acquire', resources: ['disk-1'], reason: 'x' })).holders[0]).toMatchObject({ resource: 'disk-1', sessionId: 'other' })
 })
 
-test('queue: an owner that already holds the disk a waiter needs is not held back from the cpu (no deadlock)', async ($, on) => {
+test('queue: an owner that already holds the disk a waiter needs is not held back from the cpu (no deadlock)', MUTEX, async ($, on) => {
   const w = await setup($, on)
   expect((await lock($, { action: 'acquire', resources: ['disk-1'], reason: 'copy' })).acquired).toBe(true)
   addWaiter(w, 'big', NOW - MIN, NOW, ['cpu', 'disk-1'])
@@ -31,7 +31,7 @@ test('queue: an owner that already holds the disk a waiter needs is not held bac
   expect(heldDirs(w)).toEqual(['cpu', 'disk-1'])
 })
 
-test('queue: a waiter whose whole set is free keeps its place against a newcomer, and the poll reserves the set for it', async ($, on) => {
+test('queue: a waiter whose whole set is free keeps its place against a newcomer, and the poll reserves the set for it', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'disk-1')
   expect((await lock($, { action: 'acquire', resources: ['cpu', 'disk-1'], reason: 'x' })).acquired).toBe(false)
@@ -45,7 +45,7 @@ test('queue: a waiter whose whole set is free keeps its place against a newcomer
   expect(w.submitted).toHaveLength(1)
 })
 
-test('queue: the poll serves a waiter behind one that cannot run yet', async ($, on) => {
+test('queue: the poll serves a waiter behind one that cannot run yet', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'disk-1')
   holdAs(w, 'third', 1_000, {}, 'cpu')
@@ -56,7 +56,7 @@ test('queue: the poll serves a waiter behind one that cannot run yet', async ($,
   expect(ownerOf(w, 'cpu')?.sessionId).toBe(SID)
 })
 
-test('queue: a waiter that could run now goes before a later one on the same resource', async ($, on) => {
+test('queue: a waiter that could run now goes before a later one on the same resource', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'cpu')
   expect((await lock($, { action: 'acquire', resources: ['cpu'], reason: 'x' })).acquired).toBe(false)
@@ -69,7 +69,7 @@ test('queue: a waiter that could run now goes before a later one on the same res
 
 // ---- B2: the hook stays inside its budget -------------------------------------------------------------------------------------
 
-test('budget: a slow chain of lock work is not waited for past the budget; the command is refused, the owner queued, nothing leaks', async ($, on) => {
+test('budget: a slow chain of lock work is not waited for past the budget; the command is refused, the owner queued, nothing leaks', MUTEX, async ($, on) => {
   const w = await setup($, on)
   w.slowProcess = 6_000
   const pending = bash($, 'cargo bench')
@@ -96,7 +96,7 @@ test('budget: a slow chain of lock work is not waited for past the budget; the c
   expect(heldDirs(w)).toEqual([])
 })
 
-test('budget: the tool\'s own acquire answers busy rather than overrun, and queues the owner', async ($, on) => {
+test('budget: the tool\'s own acquire answers busy rather than overrun, and queues the owner', MUTEX, async ($, on) => {
   const w = await setup($, on)
   w.slowProcess = 6_000
   const pending = lock($, { action: 'acquire', resources: ['cpu'], reason: 'x' })
@@ -117,7 +117,7 @@ test('budget: the tool\'s own acquire answers busy rather than overrun, and queu
   expect(w.submitted).toHaveLength(1)
 })
 
-test('budget: a subagent\'s end is not held up by the release of its locks', async ($, on) => {
+test('budget: a subagent\'s end is not held up by the release of its locks', MUTEX, async ($, on) => {
   const w = await setup($, on)
   await bash($, 'cargo bench', 'Bash', { agentId: 'a1', run_in_background: true })
   expect(heldDirs(w)).toEqual(['cpu'])
@@ -129,7 +129,7 @@ test('budget: a subagent\'s end is not held up by the release of its locks', asy
   expect(heldDirs(w)).toEqual([])
 })
 
-test('budget: a slow release after a command does not hold the hook past its budget, and finishes behind it', async ($, on) => {
+test('budget: a slow release after a command does not hold the hook past its budget, and finishes behind it', MUTEX, async ($, on) => {
   let world: World | undefined
   on('tool.call', { tool: 'Bash' }, (() => { if (world) world.slowProcess = 20_000; return { result: 'ok' } }) as never)
   world = await rig($, on)
@@ -146,7 +146,7 @@ test('budget: a slow release after a command does not hold the hook past its bud
 
 // ---- N1: no reservation for a subagent that is gone --------------------------------------------------------------------------
 
-test('queue: a queued subagent that is no longer running gets nothing reserved and no message', async ($, on) => {
+test('queue: a queued subagent that is no longer running gets nothing reserved and no message', MUTEX, async ($, on) => {
   const w = await setup($, on)
   w.agents = [{ id: 'a1', status: 'running' }]
   holdAs(w, 'other', 1_000, {}, 'cpu')
@@ -162,7 +162,7 @@ test('queue: a queued subagent that is no longer running gets nothing reserved a
 
 // ---- aging, unknown agents, the scan cap ------------------------------------------------------------------------------------
 
-test('aging: a waiter for two resources is not starved by jobs that overlap its set one at a time', async ($, on) => {
+test('aging: a waiter for two resources is not starved by jobs that overlap its set one at a time', MUTEX, async ($, on) => {
   const w = await setup($, on)
   w.agents = [{ id: 'a1', status: 'running' }, { id: 'a2', status: 'running' }]
   // a1 keeps the cpu busy; the waiter needs cpu and gpu.
@@ -181,7 +181,7 @@ test('aging: a waiter for two resources is not starved by jobs that overlap its 
   expect(ownerOf(w, 'gpu')).toMatchObject({ sessionId: SID, agentId: '' })
 })
 
-test('aging: an aged waiter holds back a newcomer on all its resources', async ($, on) => {
+test('aging: an aged waiter holds back a newcomer on all its resources', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'disk-1')
   addWaiter(w, 'big', NOW - 10 * MIN, NOW, ['cpu', 'disk-1'])
@@ -189,7 +189,7 @@ test('aging: an aged waiter holds back a newcomer on all its resources', async (
   expect(denied.deny).toContain('cpu is next in line for session big')
 })
 
-test('aging: the owner holding disk-1 takes the cpu even when the waiter that needs both has aged', async ($, on) => {
+test('aging: the owner holding disk-1 takes the cpu even when the waiter that needs both has aged', MUTEX, async ($, on) => {
   const w = await setup($, on)
   expect((await lock($, { action: 'acquire', resources: ['disk-1'], reason: 'copy' })).acquired).toBe(true)
   addWaiter(w, 'big', NOW - 10 * MIN, NOW, ['cpu', 'disk-1'])
@@ -197,7 +197,7 @@ test('aging: the owner holding disk-1 takes the cpu even when the waiter that ne
   expect(heldDirs(w)).toEqual(['cpu', 'disk-1'])
 })
 
-test('queue: a subagent the engine does not list is treated as unknown, not ended, and the set is reserved for it', async ($, on) => {
+test('queue: a subagent the engine does not list is treated as unknown, not ended, and the set is reserved for it', MUTEX, async ($, on) => {
   const w = await setup($, on)
   w.agents = []
   holdAs(w, 'other', 1_000, {}, 'cpu')
@@ -208,7 +208,7 @@ test('queue: a subagent the engine does not list is treated as unknown, not ende
   expect(w.sent).toHaveLength(1)
 })
 
-test('queue: only the first eight waiters of a resource are looked at when deciding who is next in line', async ($, on) => {
+test('queue: only the first eight waiters of a resource are looked at when deciding who is next in line', MUTEX, async ($, on) => {
   const w = await setup($, on)
   holdAs(w, 'other', 1_000, {}, 'gpu')
   for (let i = 0; i < 8; i++) addWaiter(w, `e${i}`, NOW - 4 * MIN + i, NOW, ['ram', 'gpu'])
@@ -217,7 +217,7 @@ test('queue: only the first eight waiters of a resource are looked at when decid
   expect((await bash($, 'stress-ng --cpu 1')).deny).toBeUndefined()
 })
 
-test('aging: three parties do not deadlock: the holder of the gpu gets the cpu ahead of an aged waiter, and everyone progresses', async ($, on) => {
+test('aging: three parties do not deadlock: the holder of the gpu gets the cpu ahead of an aged waiter, and everyone progresses', MUTEX, async ($, on) => {
   const w = await setup($, on)
   // H (a subagent) holds the gpu on purpose; J holds disk-1 and waits for the gpu; W has waited long for cpu and disk-1.
   expect((await lock($, { action: 'acquire', resources: ['gpu'], reason: 'h', agentId: 'h' })).acquired).toBe(true)
