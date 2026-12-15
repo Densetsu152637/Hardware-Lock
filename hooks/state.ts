@@ -87,6 +87,8 @@ export const freshState = () => ({
   gpu: null as { at: number; data: Readings } | null,
   /** The disk detection running now, if any. */
   detection: null as Promise<void> | null,
+  /** Lease mode: the ledger guard record this process last saw held by another, and when it first saw it unchanged. */
+  guardSeen: null as { key: string; firstSeen: number } | null,
 })
 
 /** The state of this session's locks, waits, timers and machine readings. */

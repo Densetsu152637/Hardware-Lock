@@ -142,6 +142,10 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `records.ts` | Owner, waiter and lease records and their parsers. |
 | `demand.ts` | Lease mode: priors per workload class, default shares, checking a tool call's amounts. |
 | `jobs.ts` | The parallelism a build command gives in its own flags. |
+| `ledger.ts` | Lease mode: the ledger's sums, the fit of a request under the ledger and live clauses, the outside baseline. |
+| `ledgerguard.ts` | Lease mode: the machine-wide ledger guard (`v2/guard`) and the `v2/` layout. |
+| `leasefs.ts` | Lease mode: leases on disk (commit by rename, settled reads, reclaim, heartbeat record, sweep). |
+| `admitcore.ts` | Lease mode: one admission's serial step inside the guard (scan, decide, commit, recheck). |
 | `capacity.ts` | Lease mode: the capacity of each resource and reading the machine's cores and memory. |
 
 ### Manual two-session smoke check (Windows)

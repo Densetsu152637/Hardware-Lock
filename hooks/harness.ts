@@ -45,6 +45,8 @@ export type World = {
   stall: boolean
   /** Runs after the mod writes a file whose path contains the text (a heartbeat already in flight). */
   onWrite?: { match: string; run: () => void }
+  /** The next `count` reads of a file whose path contains `match` fail, as during a replace on Windows. */
+  failReads?: { match: string; count: number }
   root: string
   locks: string
   /** The cpu lock: the default resource of the helpers below. */
@@ -120,6 +122,8 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
 
   on('fs.exists', async (_$, e) => { if (w.stall) await clock.sleep(10 * MIN); const p = norm(e.path); return { value: w.files.has(p) || w.dirs.has(p) } as never })
   on('fs.read', (_$, e) => {
+    const fr = w.failReads
+    if (fr && fr.count > 0 && norm(e.path).includes(fr.match)) { fr.count--; throw new Error(`EBUSY ${e.path}`) }
     const t = w.files.get(norm(e.path))
     if (t === undefined) throw new Error(`ENOENT ${e.path}`)
     return { value: t } as never
@@ -312,3 +316,4 @@ export const bashLater = async ($: Engine, w: World, command: string, tool = 'Ba
   await w.clock.advance(7_000)
   return done
 }
+

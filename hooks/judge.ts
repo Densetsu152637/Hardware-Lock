@@ -23,8 +23,8 @@ export const tick = (c: Ctx, now: number) => {
   c.s.lastTick = now
 }
 
-/** Whether a lock may be judged stale now: not for STALE_MS after a gap in this session's own ticks. Every entry point ticks first. */
-const canJudge = (c: Ctx, now: number): boolean => now >= c.s.suspectUntil
+/** Whether a lock or lease may be judged stale now: not for STALE_MS after a gap in this session's own ticks. Every entry point ticks first. */
+export const canJudge = (c: Ctx, now: number): boolean => now >= c.s.suspectUntil
 
 /** Whether the lock in `snap` is stale and may be judged so now (not right after this session's timers stopped). */
 export const staleNow = (c: Ctx, snap: Snapshot, now: number) => snap.exists && canJudge(c, now) && isStale(snap.owner, snap.mtime, now)
