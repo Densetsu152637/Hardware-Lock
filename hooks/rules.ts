@@ -87,23 +87,34 @@ const TOKENS = new Set<string>([...BASE_RESOURCES, 'disk'])
  * User rules from the `resourcePatterns` option: a JSON array of `{ pattern, resources, label? }`; `resources: []` exempts a
  * command. Never throws: entries that are not valid (or a text that is not a JSON array) are returned in `invalid`.
  */
+/** Whether `pattern` compiles and matches something: one that matches the empty string would match every command (and with `resources: []` exempt them all). */
+const usefulPattern = (pattern: string): boolean => {
+  try { return !new RegExp(pattern, 'i').test('') } catch { return false }
+}
+
+/** One entry of `resourcePatterns` as a rule, or null when it is not a valid one. */
+const userRule = (item: unknown): Rule | null => {
+  const o = item as { pattern?: unknown; resources?: unknown; label?: unknown } | null
+  if (!o || typeof o.pattern !== 'string' || !Array.isArray(o.resources) || !o.resources.every(r => typeof r === 'string' && TOKENS.has(r))) return null
+  if (!usefulPattern(o.pattern)) return null
+  return { pattern: o.pattern, resources: o.resources as string[], label: typeof o.label === 'string' ? o.label : o.pattern }
+}
+
+/** The JSON value of `text`, or undefined when it is not JSON. */
+const jsonOf = (text: string): { value: unknown } | undefined => {
+  try { return { value: JSON.parse(text) } } catch { return undefined }
+}
+
 export const parseUserRules = (text: string): { rules: Rule[]; invalid: string[] } => {
-  const rules: Rule[] = []
-  const invalid: string[] = []
-  if (!text.trim()) return { rules, invalid }
-  let list: unknown
-  try { list = JSON.parse(text) } catch { return { rules, invalid: ['resourcePatterns is not valid JSON'] } }
-  if (!Array.isArray(list)) return { rules, invalid: ['resourcePatterns must be a JSON array'] }
-  for (const item of list) {
-    const o = item as { pattern?: unknown; resources?: unknown; label?: unknown } | null
-    const ok = o && typeof o.pattern === 'string' && Array.isArray(o.resources) && o.resources.every(r => typeof r === 'string' && TOKENS.has(r))
-    let valid = Boolean(ok)
-    // A pattern that matches the empty string would match every command (and with `resources: []` exempt them all).
-    if (ok) { try { valid = !new RegExp(o.pattern as string, 'i').test('') } catch { valid = false } }
-    if (!valid || !o) { invalid.push(JSON.stringify(item)); continue }
-    rules.push({ pattern: o.pattern as string, resources: o.resources as string[], label: typeof o.label === 'string' ? o.label : (o.pattern as string) })
+  if (!text.trim()) return { rules: [], invalid: [] }
+  const parsed = jsonOf(text)
+  if (!parsed) return { rules: [], invalid: ['resourcePatterns is not valid JSON'] }
+  if (!Array.isArray(parsed.value)) return { rules: [], invalid: ['resourcePatterns must be a JSON array'] }
+  const checked = parsed.value.map((item: unknown) => ({ item, rule: userRule(item) }))
+  return {
+    rules: checked.flatMap(x => (x.rule ? [x.rule] : [])),
+    invalid: checked.flatMap(x => (x.rule ? [] : [JSON.stringify(x.item)])),
   }
-  return { rules, invalid }
 }
 
 /** The rules compiled, user rules first. */
@@ -135,31 +146,30 @@ const segmentAt = (text: string, index: number, matched: string): string => {
   return text.slice(from).split(/[;&|\n]/)[0] ?? ''
 }
 
+/** Whether rule `r` matches a real command in `text`: each command it matches, up to the next separator, counts unless it is a listing, dry-run or help form. */
+const matchesReally = (text: string, r: Compiled): boolean => {
+  for (const m of text.matchAll(r.re)) {
+    const segment = segmentAt(text, m.index, m[0])
+    if (!NOOP.test(segment) && !(r.unless && r.unless.test(segment))) return true
+  }
+  return false
+}
+
 /** What a command needs, from its text with prose removed (quoted words, heredoc bodies and the like never count). `options.builds` false skips build rules. */
 export const classify = (command: string, rules: Rules, options: { builds: boolean }): Classified => {
   const text = stripProse(command)
-  const found = new Set<string>()
-  const labels: string[] = []
-  let wantsDisk = false
-  let wantsCwdDisk = false
-  let isExempt = false
-  let others = 0
-  for (const r of rules.compiled) {
-    if (r.kind === 'build' && !options.builds) continue
-    // Each command the rule matches, up to the next separator: a listing or dry-run form of it needs nothing.
-    let real = false
-    for (const m of text.matchAll(r.re)) {
-      const segment = segmentAt(text, m.index, m[0])
-      if (!NOOP.test(segment) && !(r.unless && r.unless.test(segment))) { real = true; break }
-    }
-    if (!real) continue
-    if (r.resources.length === 0) isExempt = true
-    for (const x of r.resources) { if (x === 'disk') wantsDisk = true; else found.add(x) }
-    if (r.kind === 'build') wantsCwdDisk = true; else others++
-    if (!labels.includes(r.label)) labels.push(r.label)
+  const matched = rules.compiled.filter(r => (r.kind !== 'build' || options.builds) && matchesReally(text, r))
+  if (matched.some(r => r.resources.length === 0)) return { resources: [], wantsDisk: false, wantsCwdDisk: false, buildOnly: false, labels: [], isExempt: true }
+  const wantsCwdDisk = matched.some(r => r.kind === 'build')
+  const labels = [...new Set(matched.map(r => r.label))]
+  return {
+    resources: sortIds(matched.flatMap(r => r.resources.filter(x => x !== 'disk'))),
+    wantsDisk: matched.some(r => r.resources.includes('disk')) || wantsCwdDisk,
+    wantsCwdDisk,
+    buildOnly: labels.length > 0 && matched.every(r => r.kind === 'build'),
+    labels,
+    isExempt: false,
   }
-  if (isExempt) return { resources: [], wantsDisk: false, wantsCwdDisk: false, buildOnly: false, labels: [], isExempt: true }
-  return { resources: sortIds([...found]), wantsDisk: wantsDisk || wantsCwdDisk, wantsCwdDisk, buildOnly: labels.length > 0 && others === 0, labels, isExempt: false }
 }
 
 /** Whether a command leaves a job running after it returns: a trailing &, start, Start-Process, nohup, setsid. */

@@ -2,6 +2,9 @@ import { BASE_RESOURCES, sortIds } from './rules'
 
 // Disks: the paths a command names, the physical disk each lives on, parsing disk detection output, and resource names. Pure.
 
+/** The prefix of a resource name that names a disk by a drive or path: `disk:D:`, `disk:/mnt/x`. */
+const DISK_PREFIX = 'disk:'
+
 /** One physical disk as detected: its lock id, a label for people, and its drive letters or mount points. */
 export type Disk = {
   /** The lock id: `disk-1`, `disk-sda`, or `disk` for the fallback. */
@@ -25,16 +28,16 @@ const isSwitchRun = (token: string): boolean => /^\/[A-Za-z](?:\/[A-Za-z]{1,2})+
 
 /** Absolute paths named in a command (raw text: a path in quotes counts). */
 export const extractPaths = (command: string, isWindows: boolean): string[] => {
-  const out = new Set<string>()
-  for (const m of command.matchAll(/(?:^|[\s"'=(])((?:\\\\[?.]\\)?[A-Za-z]:[\\/][^\s"'|;&<>]*)/g)) out.add(m[1] as string)
-  if (isWindows) {
-    for (const m of command.matchAll(/(?:^|[\s"'=(])(\/[A-Za-z]\/[^\s"'|;&<>]*)/g)) if (!isSwitchRun(m[1] as string)) out.add(m[1] as string)
-    for (const m of command.matchAll(/(?:^|[\s"'=(])(\\\\[^\s"'|;&<>?.\\][^\s"'|;&<>]*)/g)) out.add(m[1] as string)
-    for (const m of command.matchAll(/(?:^|[\s"'=(])(\\\\[?.]\\UNC\\[^\s"'|;&<>]*)/gi)) out.add(m[1] as string)
-  } else {
-    for (const m of command.matchAll(/(?:^|[\s"'=(])((?:\/[^\s"'|;&<>/]+)+)/g)) out.add(m[1] as string)
-  }
-  return [...out]
+  const found = (re: RegExp): string[] => [...command.matchAll(re)].map(m => m[1] as string)
+  const drives = found(/(?:^|[\s"'=(])((?:\\\\[?.]\\)?[A-Za-z]:[\\/][^\s"'|;&<>]*)/g)
+  const others = isWindows
+    ? [
+        ...found(/(?:^|[\s"'=(])(\/[A-Za-z]\/[^\s"'|;&<>]*)/g).filter(p => !isSwitchRun(p)),
+        ...found(/(?:^|[\s"'=(])(\\\\[^\s"'|;&<>?.\\][^\s"'|;&<>]*)/g),
+        ...found(/(?:^|[\s"'=(])(\\\\[?.]\\UNC\\[^\s"'|;&<>]*)/gi),
+      ]
+    : found(/(?:^|[\s"'=(])((?:\/[^\s"'|;&<>/]+)+)/g)
+  return [...new Set([...drives, ...others])]
 }
 
 /** The lock id of the physical disk a path lives on: a drive letter no disk lists locks `disk-<LETTER>`, a network path or drive `disk-net`. */
@@ -50,14 +53,11 @@ export const diskOfPath = (path: string, disks: readonly Disk[], isWindows: bool
     return disks.find(d => d.letters.includes(letter))?.id ?? `disk-${letter}`
   }
   const p = /^\/+$/.test(path) ? '/' : path.replace(/\/+$/, '') // '' is no path, not the root
-  let best: { id: string; len: number } | undefined
-  for (const d of disks) {
-    for (const mount of d.mounts) {
-      const mp = mount.replace(/\/+$/, '') || '/'
-      const hit = mp === '/' ? p.startsWith('/') : p === mp || p.startsWith(`${mp}/`)
-      if (hit && (!best || mp.length > best.len)) best = { id: d.id, len: mp.length }
-    }
-  }
+  // The longest mount point the path is under; the first listed wins a tie.
+  const best = disks
+    .flatMap(d => d.mounts.map(mount => ({ id: d.id, mp: mount.replace(/\/+$/, '') || '/' })))
+    .filter(({ mp }) => (mp === '/' ? p.startsWith('/') : p === mp || p.startsWith(`${mp}/`)))
+    .reduce<{ id: string; len: number } | undefined>((b, x) => (!b || x.mp.length > b.len ? { id: x.id, len: x.mp.length } : b), undefined)
   // An absolute path under no listed mount (an overlay, ZFS or NFS root: lsblk lists block devices only) still needs a lock.
   return best?.id ?? (p.startsWith('/') && disks.length > 0 ? UNMAPPED_DISK_ID : undefined)
 }
@@ -69,16 +69,13 @@ export const UNMAPPED_DISK_ID = 'disk-unmapped'
 
 /** The disks a command touches: those of the absolute paths in it, else the one of the session's directory; `withCwd` adds that one in any case (builds). */
 export const resolveDisks = (command: string, cwd: string, disks: readonly Disk[], isWindows: boolean, withCwd = false): string[] => {
-  const ids = new Set<string>()
-  for (const p of extractPaths(command, isWindows)) {
+  const ofPaths = extractPaths(command, isWindows).flatMap(p => {
     const id = diskOfPath(p, disks, isWindows)
-    if (id) ids.add(id)
-  }
-  if ((ids.size === 0 || withCwd) && cwd) {
-    const id = diskOfPath(cwd, disks, isWindows)
-    if (id) ids.add(id)
-  }
-  return sortIds([...ids])
+    return id ? [id] : []
+  })
+  const cwdDisk = (ofPaths.length === 0 || withCwd) && cwd ? diskOfPath(cwd, disks, isWindows) : undefined
+  const ofCwd = cwdDisk ? [cwdDisk] : []
+  return sortIds([...ofPaths, ...ofCwd])
 }
 
 // ---- disk detection output --------------------------------------------------------------------------------------
@@ -104,34 +101,41 @@ const lettersOf = (v: unknown): string[] =>
   (Array.isArray(v) ? v : typeof v === 'string' && v ? [v] : []).map(x => String(x).replace(/:.*/, '').toUpperCase()).filter(x => /^[A-Z]$/.test(x))
 
 /** Parses DETECT_WINDOWS output; null when it is not what was asked for or a query failed part way (`complete` false: the caller falls back to one lock for every disk). Disks with no drive letter are left out. */
+/** The JSON value of `text`, or undefined when it is not JSON. */
+const jsonOf = (text: string): { value: unknown } | undefined => {
+  try { return { value: JSON.parse(text) } } catch { return undefined }
+}
+
+/** One disk of DETECT_WINDOWS output (its number is checked by the caller), or null when it has no drive letter. */
+const windowsDisk = (o: { number: number; name?: unknown; media?: unknown; letters?: unknown }): Disk | null => {
+  const letters = lettersOf(o.letters)
+  if (letters.length === 0) return null
+  const media = mediaName(o.media)
+  return {
+    id: `disk-${o.number}`, letters, mounts: [], media,
+    label: `${letters.map(l => `${l}:`).join(' ')} (${media}${typeof o.name === 'string' && o.name ? `, ${o.name.trim()}` : ''})`,
+  }
+}
+
 export const parseWindowsDisks = (stdout: string): Disk[] | null => {
-  let data: unknown
-  try { data = JSON.parse(stdout.trim()) } catch { return null }
-  let network: string[] = []
-  const wrapped = data as { disks?: unknown; network?: unknown } | null
-  if (wrapped && !Array.isArray(wrapped) && typeof wrapped === 'object' && 'disks' in wrapped) {
-    if ((wrapped as { complete?: unknown }).complete === false) return null
-    network = lettersOf(wrapped.network)
-    data = wrapped.disks
-  }
-  const list = Array.isArray(data) ? data : data && typeof data === 'object' ? [data] : null
+  const parsed = jsonOf(stdout.trim())
+  if (!parsed) return null
+  const wrapped = parsed.value as { disks?: unknown; network?: unknown; complete?: unknown } | null
+  const isWrapped = Boolean(wrapped && !Array.isArray(wrapped) && typeof wrapped === 'object' && 'disks' in wrapped)
+  if (isWrapped && wrapped?.complete === false) return null
+  const network = isWrapped ? lettersOf(wrapped?.network) : []
+  const data = isWrapped ? wrapped?.disks : parsed.value
+  const list: unknown[] | null = Array.isArray(data) ? data : data && typeof data === 'object' ? [data] : null
   if (!list) return null
-  const disks: Disk[] = []
-  for (const item of list) {
-    const o = item as { number?: unknown; name?: unknown; media?: unknown; bus?: unknown } & { letters?: unknown }
-    if (typeof o?.number !== 'number') return null
-    const letters = lettersOf(o.letters)
-    if (letters.length === 0) continue
-    const media = mediaName(o.media)
-    disks.push({
-      id: `disk-${o.number}`, letters, mounts: [], media,
-      label: `${letters.map(l => `${l}:`).join(' ')} (${media}${typeof o.name === 'string' && o.name ? `, ${o.name.trim()}` : ''})`,
-    })
-  }
+  const items = list as ({ number?: unknown; name?: unknown; media?: unknown; letters?: unknown } | null | undefined)[]
+  if (items.some(o => typeof o?.number !== 'number')) return null
+  const disks = items
+    .flatMap(o => (o && typeof o.number === 'number' ? windowsDisk({ ...o, number: o.number }) ?? [] : []))
+    .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }))
   if (disks.length === 0) return null
-  disks.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }))
-  if (network.length > 0) disks.push({ id: NET_DISK_ID, letters: network, mounts: [], media: 'network', label: `${network.map(l => `${l}:`).join(' ')} (network drives, one shared lock)` })
-  return disks
+  return network.length > 0
+    ? [...disks, { id: NET_DISK_ID, letters: network, mounts: [], media: 'network', label: `${network.map(l => `${l}:`).join(' ')} (network drives, one shared lock)` }]
+    : disks
 }
 
 /** POSIX: `lsblk -J -o NAME,TYPE,ROTA,MOUNTPOINTS`. */
@@ -152,18 +156,20 @@ const mediaOfRota = (rota: Block['rota']): string => {
 }
 
 /** Parses lsblk JSON: each whole disk with the mount points of its partitions (and of volumes stacked on them). */
+/** One whole disk of lsblk output with its mount points, or null when it is no disk or mounts nothing. */
+const lsblkDisk = (b: Block | null): Disk | null => {
+  if (b === null || typeof b !== 'object' || b.type !== 'disk' || !b.name) return null
+  const mounts = [...new Set(mountsOf(b))]
+  if (mounts.length === 0) return null
+  const media = mediaOfRota(b.rota)
+  return { id: `disk-${b.name}`, letters: [], mounts, media, label: `${mounts.join(' ')} (${media}, ${b.name})` }
+}
+
 export const parseLsblk = (stdout: string): Disk[] | null => {
-  let data: { blockdevices?: Block[] }
-  try { data = JSON.parse(stdout) as { blockdevices?: Block[] } } catch { return null }
-  if (!Array.isArray(data?.blockdevices)) return null
-  const disks: Disk[] = []
-  for (const b of data.blockdevices) {
-    if (b === null || typeof b !== 'object' || b.type !== 'disk' || !b.name) continue
-    const mounts = [...new Set(mountsOf(b))]
-    if (mounts.length === 0) continue
-    const media = mediaOfRota(b.rota)
-    disks.push({ id: `disk-${b.name}`, letters: [], mounts, media, label: `${mounts.join(' ')} (${media}, ${b.name})` })
-  }
+  const parsed = jsonOf(stdout)
+  const data = parsed?.value as { blockdevices?: Block[] } | null | undefined
+  if (!parsed || !Array.isArray(data?.blockdevices)) return null
+  const disks = data.blockdevices.flatMap(b => lsblkDisk(b) ?? [])
   return disks.length > 0 ? disks : null
 }
 
@@ -180,45 +186,52 @@ export type ResolveResult = { ids: string[]; unknown: string[] }
  * disk of that drive), `disk:/mnt/x` (the disk of a path), `disk` (the disk of the session's directory), `disks` (every
  * disk) and `all`.
  */
-export const resolveResources = (tokens: readonly string[], disks: readonly Disk[], cwd: string, isWindows: boolean): ResolveResult => {
-  const ids = new Set<string>()
-  const unknown: string[] = []
-  for (const raw of tokens) {
-    const t = raw.trim()
-    const lower = t.toLowerCase()
-    if ((BASE_RESOURCES as readonly string[]).includes(lower)) { ids.add(lower); continue }
-    if (lower === 'all') { for (const x of BASE_RESOURCES) ids.add(x); for (const d of disks) ids.add(d.id); continue }
-    if (lower === 'disks') { for (const d of disks) ids.add(d.id); continue }
-    if (lower === 'disk') {
-      const id = diskOfPath(cwd, disks, isWindows) ?? (disks.length === 1 ? disks[0]?.id : undefined)
-      if (id) ids.add(id); else unknown.push(t)
-      continue
-    }
-    const exact = disks.find(d => d.id.toLowerCase() === lower)
-    if (exact) { ids.add(exact.id); continue }
-    if (lower.startsWith('disk:')) {
-      const where = t.slice(5)
-      const path = /^[A-Za-z]:?$/.test(where) ? `${where[0]}:\\` : where
-      const id = diskOfPath(path, disks, isWindows)
-      if (id) { ids.add(id); continue }
-    }
-    unknown.push(t)
+/** The lock ids one name stands for, or the name itself when it stands for none (see resolveResources). */
+const resolveName = (raw: string, disks: readonly Disk[], cwd: string, isWindows: boolean): { ids: string[] } | { unknown: string } => {
+  const t = raw.trim()
+  const lower = t.toLowerCase()
+  if ((BASE_RESOURCES as readonly string[]).includes(lower)) return { ids: [lower] }
+  if (lower === 'all') return { ids: [...BASE_RESOURCES, ...disks.map(d => d.id)] }
+  if (lower === 'disks') return { ids: disks.map(d => d.id) }
+  if (lower === 'disk') {
+    const id = diskOfPath(cwd, disks, isWindows) ?? (disks.length === 1 ? disks[0]?.id : undefined)
+    return id ? { ids: [id] } : { unknown: t }
   }
-  return { ids: sortIds([...ids]), unknown }
+  const exact = disks.find(d => d.id.toLowerCase() === lower)
+  if (exact) return { ids: [exact.id] }
+  if (lower.startsWith(DISK_PREFIX)) {
+    const where = t.slice(DISK_PREFIX.length)
+    const path = /^[A-Za-z]:?$/.test(where) ? `${where[0]}:\\` : where
+    const id = diskOfPath(path, disks, isWindows)
+    if (id) return { ids: [id] }
+  }
+  return { unknown: t }
+}
+
+export const resolveResources = (tokens: readonly string[], disks: readonly Disk[], cwd: string, isWindows: boolean): ResolveResult => {
+  const names = tokens.map(raw => resolveName(raw, disks, cwd, isWindows))
+  return {
+    ids: sortIds(names.flatMap(n => ('ids' in n ? n.ids : []))),
+    unknown: names.flatMap(n => ('unknown' in n ? [n.unknown] : [])),
+  }
 }
 
 /** Whether a whole word (or one of its plurals) of `words` is in `text`: "download" has no "load" in it, "respond" no "esp". Digits and letters bound a word; - and _ do not. */
 const hasWord = (text: string, words: string): boolean => new RegExp(`(?<![a-z0-9])(?:${words})s?(?![a-z0-9])`).test(text)
 
 /** The `hardware` label of 0.1.x as resources: what that old lock stood for, spelled in the new ones. */
+/** The words of a 0.1.x label, and the resources a label with one of them stood for, in this order. */
+const LEGACY_WORDS: readonly (readonly [string, readonly string[]])[] = [
+  ['gpu|cuda|nvidia|train(?:ing)?|inference|llm', ['gpu', 'vram']],
+  ['emulator|avd|simulator', ['cpu', 'ram', 'device']],
+  ['flash(?:ing)?|device|board|usb|phone|adb|esp\\d*|serial', ['device']],
+  ['bench(?:mark(?:ing)?)?|cpu|timing|perf|stress|soak|load(?:ing)?', ['cpu']],
+  ['ram|memory', ['ram']],
+  ['disk|drive|ssd|hdd|storage', ['disk']],
+]
+
 export const legacyResources = (label: string): string[] => {
   const l = label.toLowerCase()
-  const out = new Set<string>()
-  if (hasWord(l, 'gpu|cuda|nvidia|train(?:ing)?|inference|llm')) { out.add('gpu'); out.add('vram') }
-  if (hasWord(l, 'emulator|avd|simulator')) { out.add('cpu'); out.add('ram'); out.add('device') }
-  if (hasWord(l, 'flash(?:ing)?|device|board|usb|phone|adb|esp\\d*|serial')) out.add('device')
-  if (hasWord(l, 'bench(?:mark(?:ing)?)?|cpu|timing|perf|stress|soak|load(?:ing)?')) out.add('cpu')
-  if (hasWord(l, 'ram|memory')) out.add('ram')
-  if (hasWord(l, 'disk|drive|ssd|hdd|storage')) out.add('disk')
+  const out = new Set(LEGACY_WORDS.flatMap(([words, ids]) => (hasWord(l, words) ? ids : [])))
   return out.size > 0 ? [...out] : [...BASE_RESOURCES]
 }
