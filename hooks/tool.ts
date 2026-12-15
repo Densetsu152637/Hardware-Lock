@@ -150,7 +150,6 @@ async function acquire(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, m
   return heldAnswer($, look, who, want.ids, res.held)
 }
 
-/** What a release did: the ids freed, the ones it could not free and why, or why nothing was looked at. */
 /** What a release did: the ids freed, why others were not, whether the owner left the queue, or an error for an unknown name. */
 export type ReleaseReport = { released: string[]; problems: string[]; leftQueue: boolean; error?: string }
 
@@ -190,12 +189,13 @@ export async function releaseFor(c: Ctx, $: EngineInterface, who: Who, named: st
   const mine = [...c.s.holds.values()].filter(h => (who.agentId ? ownerKeyOf(h.who) === ownerKeyOf(who) : h.who.sessionId === who.sessionId))
   const picked = named.length > 0 ? await pickNamed(c, $, mine, named) : { targets: mine.filter(h => h.pinned), problems: [], ids: [] }
   if ('error' in picked) return { released: [], problems: [], leftQueue: false, error: picked.error }
-  // One release at a time, in order, on the lock chain.
-  const outcomes: { id: string; outcome: ReleaseOutcome }[] = []
-  for (const h of picked.targets) outcomes.push({ id: h.id, outcome: await releaseHold(c, $, h, { kind: 'on-purpose' }) })
+  // Out of the queue before anything is freed, so a poll between the two cannot reserve for an owner giving up.
   const look = { l: await layout(c, $), now: await $.clock.now() }
   const left = await leaveQueueOnRelease(c, $, look, who, named.length > 0 ? picked.ids : null)
     .then(isLeft => ({ isLeft, problem: [] as string[] }), (err: unknown) => ({ isLeft: false, problem: [`the queue entry could not be removed (${messageOf(err)})`] }))
+  // One release at a time, in order, on the lock chain.
+  const outcomes: { id: string; outcome: ReleaseOutcome }[] = []
+  for (const h of picked.targets) outcomes.push({ id: h.id, outcome: await releaseHold(c, $, h, { kind: 'on-purpose' }) })
   setStatus(c, $)
   return {
     released: outcomes.filter(o => o.outcome === 'released').map(o => o.id),
