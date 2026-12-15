@@ -1,308 +1,457 @@
-# Weighted leases (semaphores) for Hardware Lock: decision record and implementation handoff
+# Weighted, measured leases for Hardware Lock: decision record and implementation handoff
 
-Status: proposed (design only; nothing here is implemented). Base: `main` 0adeb96, version 0.3.4. Target: 0.4.0.
+Status: proposed, revision 2 (design only; nothing here is implemented). It folds in the user's decisions on revision 1's
+open questions and the critic findings F1-F9 (task sem/gate-plan-r1). Base: `main` 0adeb96, version 0.3.4. Target: 0.4.0.
 Figures marked *(est.)* are estimates that nobody has measured yet.
 
 ## 1. Problem, requirements, non-goals
 
 Today every resource is a machine-wide **mutex**: a directory `locks/<id>` created with `mkdir`, an `owner.json` renamed in,
-heartbeat 30 s, stale takeover after 2 min (`hooks/lockfs.ts`, `hooks/take.ts`, `logic.ts` `STALE_MS`). Two `cargo build`s
-both need `cpu` + `disk-N` (`rules.ts` build rows), so they always take turns, even on a 16-core, 32 GiB SSD machine where both
-fit. The load readings (`readings.ts`, `probes.ts`) are advisory and never refuse, so nothing prevents RAM or VRAM overflow
-from jobs that are not locked against each other (a GPU job's `ram` and a build share no lock).
+heartbeat 30 s, stale takeover after 2 min (`lockfs.ts`, `take.ts`, `logic.ts` `STALE_MS`). Two `cargo build`s both need
+`cpu` + `disk-N`, so they always take turns, even where both fit. Load readings are advisory and cached 60 s
+(`probes.ts` `READING_CACHE_MS`), so nothing prevents RAM or VRAM overflow between jobs that hold different locks.
 
-Goal: counting, hardware-aware admission. Many small jobs or one large job run, and admission never knowingly overflows RAM,
-VRAM or a disk.
+Goal: counting admission that knows the hardware. Many small jobs or one large job run. Admission never knowingly
+overflows RAM, VRAM, a disk's I/O or a GPU's compute. Estimates start from static priors and are then learned from
+measurements on this machine.
 
-Non-goals: hard enforcement on processes the mod did not start (it stays cooperative); measuring per-process memory; a
-daemon or any IPC other than the shared lock folder; scheduling across user accounts; NUMA or per-GPU placement.
+Non-goals: enforcement on processes the mod did not start (it stays cooperative); per-process accounting; a daemon or IPC
+other than the shared lock folder; scheduling across user accounts; NUMA placement.
 
-Compatibility obligations: the `hardware_lock` tool with resource names only, `/hwlock` (status, pane, release, break) and the
-pane keep working; 0.3.x and 0.4 sessions running side by side during an upgrade exclude each other correctly.
+Compatibility: the `hardware_lock` tool, `/hwlock` (status, pane, release, break) and the pane keep working. 0.3.x and 0.4
+sessions running side by side exclude each other correctly. User decisions: `adjustJobs` off by default; GPUs shared by VRAM
+and by a separate compute capacity; disk capacity measured, not fixed slots; names-only tool acquire takes a default share.
 
-### Acceptance criteria (each backed by a test in section 8 unless marked manual)
+### Acceptance criteria (each backed by a test in section 9 unless marked manual)
 
 | # | Criterion |
 | - | - |
-| A1 | Two `cargo build -j 8` commands on a 16-core / 32 GiB / SSD machine are both admitted; a third, which would exceed cpu or ram, is refused and queued. |
-| A2 | An exclusive job (`cargo bench`, `hyperfine`, `fio`, or a tool acquire with names only) is admitted only when the resource is unused, and while it holds the resource every other demand on that resource is refused. |
-| A3 | Admission never sets `used + grant > capacity` for any resource, also with two sessions racing on one ledger (harness interleavings). |
-| A4 | RAM and VRAM: a demand is refused when `liveFree − margin < grant`, even if the budget fits; when no reading is available the budget alone decides and the answer says so. |
-| A5 | Disk: per physical disk, defaults of 1 slot (HDD, network, unmapped, fallback `disk`), 4 slots (SSD) and 2 slots (unknown media) *(est.)*. On an HDD two builds take turns; on an SSD four builds share the disk. |
-| A6 | A holder that stops heartbeating has its leases reclaimed after `STALE_MS` (2 min), and the capacity becomes admissible again. |
-| A7 | `hardware_lock acquire` with `resources` only behaves as in 0.3.4 (exclusive, all or none, queues); `/hwlock status`, `release`, `break` and the pane work; the status answer still carries `holder`. |
-| A8 | Cross-session correctness through the shared folder only (`mkdir`, file rename with `move /y` / `mv`, unique directory renames), on Windows and POSIX. No daemon. |
-| A9 | A 0.3.x session and a 0.4 session never hold conflicting capacity at once, in either direction (tests plus manual check). |
-| A10 | A large waiter is not starved by a stream of small jobs: after `AGING_MS` (5 min) its full demand is claimed and is served once current holders finish. |
-| A11 | The ledger critical section takes under 1.5 s at p95 on Windows with 10 live leases (manual measurement in slice S2; a gate for S4). |
+| A1 | Two `cargo build -j 8` on a 16-core / 32 GiB / SSD machine are both admitted when the estimates fit; a third that exceeds cpu, ram or disk is refused and queued. |
+| A2 | An exclusive job (an `'all'` rule such as `cargo bench`, `fio`; a tool acquire with `exclusive: true`) is admitted only on an unused resource, and while it holds it every other demand there is refused. |
+| A3 | Admission never sets `ledgerUsed + grant > capacity` for any resource, also with sessions racing (harness interleavings, guard takeover included). |
+| A4 | Measured resources (ram, vram, disk, gpu compute) are also gated live: `grant + pending ≤ liveFree − margin` (for utilizations, `live + pending + grant ≤ ceiling`), where `pending` is the sum of grants committed after the reading's timestamp minus a ramp window (section 3). Two back-to-back admissions against one reading cannot both pass on the same free figure. Without a reading the ledger alone decides, and the answer says so. |
+| A5 | Disk: per physical disk, capacity is 100 load units with a `diskMaxUtil` ceiling. A job's load comes from its learned profile, or a conservative prior. Several jobs share a disk while their loads fit; a disk measured near its ceiling queues new disk-heavy jobs; one job measured at the ceiling holds the others out. |
+| A6 | GPU: per GPU, VRAM (MiB) and compute (100 load units) are separate capacities; several GPU jobs run when both fit; an exclusive job takes both whole. |
+| A7 | Learning: after 3 completed runs of a workload class with attributable samples, its estimate follows the measurement (bounded), on every session sharing the lock folder; with learning off, or before then, the priors apply. |
+| A8 | A holder that stops heartbeating has its leases reclaimed after `STALE_MS` (2 min). A crash in the middle of an admission blocks nobody for longer than `GUARD_STALE_MS` (10 s). |
+| A9 | `hardware_lock acquire` with resource names only takes the default share (section 3) and is all or none, and queues. `/hwlock status`, `release`, `break` and the pane work; the status answer still carries `holder`. |
+| A10 | Cross-session correctness through the shared folder only (`mkdir`, file rename `move /y` / `mv`, renames to fresh unique directories), on Windows and POSIX. |
+| A11 | A 0.3.x and a 0.4 session never hold conflicting capacity at once, in either direction, including the 0.1 legacy lock (tests plus manual check). |
+| A12 | A large waiter is not starved by a stream of small jobs, including one session streaming background builds: after `AGING_MS` (5 min) its full demand is claimed. |
+| A13 | Ledger critical section: p95 under 2 s on Windows with 10 live leases, bridges on, and two builds running (manual measurement in S2/S3; a gate for S4). |
 
 ## 2. Current architecture (from source)
 
-- **Lock**: `locks/<safeId>` directory (`mkdirArgv`, `cmd /c mkdir` on Windows). Owner record written to `<root>/owner-*.tmp`
-  and renamed in with `moveArgv(..., overwrite=true)` (`move /y`); this rename fails when the directory is gone, so a write
-  can never recreate a removed lock (`lockfs.placeOwner`). Stale locks are renamed to a unique `stale-*` tombstone, checked
-  there, then deleted or put back (`take.takeOverStale`).
-- **Sets**: `acquire-set.acquireSetNow` takes ids in sorted order, gives back on any refusal, and respects `nextInLine`
-  (servable waiters first, plus `claimsByAge` after 5 min, with an exception for owners holding pinned holds).
-- **Holds** (`state.Hold`): per owner and resource, `refs` counted per command, `pinned` (tool, background job, or
-  reservation), `shared` (main loop covers subagents), `reservedUntil`.
-- **Queue**: waiter files (`waiterfs.ts`, `logic.parseWaiter`, which tolerates extra fields), polled every 15 s
-  (`waiting.ts`); the set is reserved for 2 min when it is free and the waiter is first.
-- **Hook**: `guard.guardShell` classifies (`rules.classify`) and resolves disks (`probes.disksFor`), then takes the set
-  around `next(e)` within a 10 s budget (it waits at most 6 s).
+- **Lock**: `locks/<safeId>` via `mkdirArgv` (`cmd /c mkdir`). The owner record is written to `<root>/owner-*.tmp` and
+  renamed in with `move /y` (`lockfs.placeOwner`), which fails when the directory is gone. Stale locks are renamed to a
+  unique `stale-*` tombstone, then deleted or **put back** if they turn out live (`take.takeOverStale`, lines 82-85).
+  Staleness uses the fixed `STALE_MS`, and the sleep guard `judge.canJudge` suspends all judging for `STALE_MS` after a gap
+  in this session's ticks.
+- **Sets**: `acquire-set.acquireSetNow` first checks `legacyHolder` (the 0.1 `<root>/lock`), then takes ids in sorted order
+  and gives back on refusal. It respects `nextInLine` (servable waiters first) and `claimsByAge` (5 min). Owners holding
+  any pinned hold are exempt from aged claims (lines 37-40).
+- **Holds** (`state.Hold`): `refs` per command, `pinned` (tool, background, reservation), `shared`, `reservedUntil`.
+- **Queue**: waiter files (`waiterfs.ts`; `logic.parseWaiter` ignores extra fields), a 15 s poll, and a 2 min reservation.
+- **Hook**: `guard.guardShell` takes the set around `next(e)` within a 10 s budget (waiting at most 6 s).
 - **Readings**: Windows CIM (`ramFreeKb`, `ramTotalKb`, cpu load), Linux `/proc/meminfo` + `nproc`, `nvidia-smi`
-  `memory.free` (minimum over GPUs). Cached 10 s, advisory only.
-- **Disks**: `disks.ts` already records `media` (`HDD`, `SSD`, `SCM`, `network`, `unknown media`) per `disk-<id>`.
-- **Engine** (vendor types `claude-code.d.ts`, `EngineEventOf['tool.call']` and `ToolCallInput`, read from the copy
-  shipped with the-crew 2.1.14; this repo's types are laid in by the engine and not committed): a `tool.call` hook may
-  return `next({ ...e, command })`. The rewrite is checked against Bash's schema, and `next(e)` "runs the hooks beneath,
-  then core (the permission prompt, the tool itself)". **So the permission prompt sees the rewritten command.**
+  `memory.free,utilization.gpu` (worst GPU). Cached **60 s** per session. Advisory only.
+- **Disks**: `disks.ts` records `media` (HDD, SSD, SCM, network, unknown) and, on Windows, `bus` (for example NVMe).
+- **Engine** (vendor types `claude-code.d.ts`, `EngineEventOf['tool.call']`, `ToolCallInput`; read from the-crew 2.1.14's
+  copy, because this repo's types are laid in by the engine and not committed): a hook may return
+  `next({ ...e, command })`, and `next(e)` "runs the hooks beneath, then core (the permission prompt, the tool itself)".
+  The permission prompt therefore sees a rewritten command.
+- **Size pressure (G8)**: `tool.ts` has 317 lines and `logic.ts` 348; slice S1 splits them first (section 9).
 
-## 3. Capacity model
+## 2a. Principle and invariant
 
-Amounts are stored as integers in base units. Displayed values are rounded.
+The user's principle: "the allocation should be serial, but the share of the resource should be a semaphore". It means:
 
-| Resource | Unit | Detected capacity | Fallback when not detected |
+1. **Serial allocation.** Every admission decision, in every session, runs inside one machine-wide serial section: the
+   ledger guard (section 7). Inside it the admitter reads the ledger, validates the freshness of the timestamped
+   readings it brought in, checks the request against both, and commits the lease. No two admissions ever interleave.
+   Reservation commits and conversions to a larger demand also go through it.
+2. **Semaphore holding.** Committed leases coexist up to capacity. The guard is held for the decision only (≤ 5 s,
+   typically under 1 s *est.*), never while jobs run.
+3. **Unsettled grants.** The live bound subtracts every grant committed after the reading's timestamp, and every grant
+   still inside its settle window (`RAMP_MS` after its commit), so memory or load granted but not yet visible is never
+   granted twice.
+4. **Short and crash-safe.**
+   - Leases are built in a temp directory and committed by a unique rename.
+   - The guard token is re-checked after commit.
+   - Stale takeover is bounded at 10 s, with no put-back.
+   - Slow probes (PowerShell, `nvidia-smi`, disk counters) never run inside the section. The background sampler or the
+     admitter samples them first, and the section only checks the readings' age (≤ `READING_GATE_MS`).
+
+**Invariant**, evaluated in one serial step per admission, for every resource `r` in the request:
+
+- `Σ committed amounts[r] + grant[r] ≤ capacity[r]` (an exclusive lease counts as capacity).
+- For measured `r`: `liveFree[r] − Σ unsettled grants[r] ≥ grant[r] + margin[r]`, or, for utilizations,
+  `live[r] + Σ unsettled[r] + grant[r] ≤ ceiling[r]`, with a reading no older than `READING_GATE_MS`.
+
+If any check fails, nothing is committed. If the post-commit token check fails, the lease is withdrawn before the command
+runs, so the step either happened whole inside one guard tenure or not at all.
+
+**How tests prove it** (S2, S4):
+
+1. A harness property test runs N sessions with random demands, crashes, guard takeovers and interleavings. After every
+   step it asserts the first clause over the lease directory.
+2. A back-to-back test runs two sessions against one fixed reading and a settle window. The second admission is refused
+   where the reading alone would pass it (F1).
+3. A test puts a guard holder past `GUARD_STALE_MS` and lets a successor commit. The late holder must withdraw, and the
+   ledger stays within capacity (F4).
+4. A test proves that no probe is spawned while the guard is held: the harness records process runs in guard tenure,
+   and only `mkdir`/`move`/`rmdir` may appear.
+
+## 3. Capacity, demand and live gates
+
+Amounts are integers in base units.
+
+| Resource id | Unit | Capacity | Live gate |
 | - | - | - | - |
-| `cpu` | logical core | Windows `Win32_Processor.NumberOfLogicalProcessors` (summed; added to `READ_WINDOWS`), Linux `nproc`, macOS `sysctl -n hw.logicalcpu` | 1 (mutex) |
-| `ram` | MiB | total physical minus reserve. Reserve = `max(2048, total × minFreeRamPercent/100)` | 1 unit, every demand 1 (mutex) |
-| `vram` | MiB | `nvidia-smi --query-gpu=memory.total` of the smallest GPU, minus `minFreeVramMiB` | 1 unit (mutex) |
-| `gpu` | GPU slot | number of GPUs `nvidia-smi` lists | 1 |
-| `device` | slot | 1 | 1 |
-| `disk-<id>` | I/O slot | by media: HDD 1, SSD/SCM 4, unknown media 2, `network`/`disk-net` 1, `disk-unmapped` 1, fallback `disk` 1 *(est.)* | 1 |
+| `cpu` | logical core | Windows `NumberOfLogicalProcessors` (summed), Linux `nproc`, macOS `sysctl -n hw.logicalcpu` | none (CPU load stays an advisory note) |
+| `ram` | MiB | total − reserve; reserve = `max(2048, total × minFreeRamPercent/100)` | free RAM − margin |
+| `vram`, `vram-<i>` | MiB | `nvidia-smi memory.total` of GPU i, minus `minFreeVramMiB` | that GPU's free VRAM − margin |
+| `gpu`, `gpu-<i>` | load unit, 100 per GPU | 100 × `gpuMaxUtil`/100 (default 95) | `utilization.gpu` of GPU i |
+| `disk-<id>` | load unit, 100 per disk | 100 × `diskMaxUtil`/100 (default 90) | the disk's measured load (section 4) |
+| `device` | slot | 1 | none |
 
-**Configuration**: a new `capacity` userConfig option takes a JSON object that overrides detection per id or media class,
-for example `{"cpu": 12, "ram": 24576, "gpu": 1, "disk-2": 2, "media": {"hdd": 1, "ssd": 6}}`. Invalid entries are ignored,
-with a toast, as `resourcePatterns` does today. An unknown capacity degrades that resource to the 0.3 mutex behaviour, so a
-missing probe can never overcommit.
+- `gpu` and `vram` are GPU 0, which keeps the 0.3 ids. Further GPUs are `gpu-1`, `vram-1`, and so on. A GPU job is
+  placed on GPU 0 unless the command names `CUDA_VISIBLE_DEVICES`. Other placement is out of scope.
+- An undetected capacity degrades that resource to the 0.3 mutex: capacity 1, every demand 1.
+- The `capacity` userConfig option (JSON) overrides any id, for example
+  `{"cpu": 12, "ram": 24576, "disk-2": 100, "gpu": 100}`.
 
-**Demand**: each rule in `rules.ts` gains an optional `demand` per resource:
+**Demand** per rule in `rules.ts`, per resource:
 
 - `n`: a fixed amount.
-- `'all'`: exclusive. The grant equals capacity, the lease is flagged `exclusive`, and the resource counts as full even if
-  capacity is later raised.
-- `{ jobs: true }`: elastic. The amounts are a function of a parallelism `j` (see below).
+- `'all'`: exclusive. The lease is flagged, and counts as full whatever the capacity.
+- `{ jobs: true }`: elastic in a parallelism `j`.
 
-Built-in defaults *(est.; tune once peak memory has been measured)*:
+The static table below gives the **priors**; learned profiles scale them (section 5). *(All values est.)*
 
-| Rule class | cpu | ram MiB | disk slots | other |
+| Rule class | cpu | ram MiB | disk load | gpu load / vram |
 | - | - | - | - | - |
-| cargo build/test | `j` | `1024 + 768·j` | 1 | |
-| make, cmake --build, ninja | `j` (make without `-j`: 1) | `512 + 512·j` | 1 | |
-| dotnet, msbuild | `j` | `1024 + 512·j` | 1 | |
-| gradle, maven | `j` | 4096 | 1 | |
-| go test ./... | `j` | `1024 + 256·j` | 1 | |
-| npm/pnpm/yarn build or test | 2 | 2048 | 1 | |
-| pytest (full suite) | 1 (`-n N`: N) | 1024 | 1 | |
-| benchmarks, load generators | all | 1024 | | |
-| stress, stress-ng | all | all | | |
-| GPU jobs (train, torchrun, vllm, ...) | 2 | 4096 | | gpu 1, vram all |
-| emulators, simulators | 4 | 4096 | | device 1 |
-| flashing | | | | device 1 |
-| bulk copy, archive, git clone, docker build | | | 2 (so HDD is exclusive) | |
+| cargo build/test | `j` | `1024 + 768·j` | 30 | |
+| make, cmake --build, ninja | `j` | `512 + 512·j` | 30 | |
+| dotnet, msbuild; gradle, maven | `j` | `1024 + 512·j`; 4096 | 30 | |
+| go test ./... | `j` | `1024 + 256·j` | 30 | |
+| npm/pnpm/yarn build or test; pytest suite | 2; 1 (`-n N`: N) | 2048; 1024 | 20 | |
+| benchmarks, load generators, stress | all | 1024 (stress: all) | | |
+| training, torchrun, deepspeed, accelerate | 2 | 4096 | | 100 / all |
+| vllm serve; docker `--gpus` | 2 | 4096 | | 60 / all |
+| llama-bench, nvidia-smi clocks | 2 | 4096 | | all / all |
+| emulators; flashing | 4; | 4096; | | device 1 |
+| bulk copy, archive, git clone, docker build | | | 80 | |
 | fio, diskspd, dd | | | all | |
 
-**Parallelism `j`** comes from, in order: an explicit `-j N` / `--jobs N` / `-jN` / `CARGO_BUILD_JOBS=N` / `/m:N` /
-`--max-workers=N` in the command; else, when `adjustJobs` is on and the tool supports a rewrite (section 6), the largest `j`
-in `[minJobs, cores]` that fits, with `minJobs = max(2, cores/4)`; else the tool's real default (cargo, ninja, dotnet, msbuild
-and gradle: all cores; make: 1). Elastic demand is only granted below the tool's default when the parallelism is
-actually bounded, because an unbounded cargo run uses every core and RAM to match, and the RAM estimate would then be wrong.
+Unseen I/O-heavy classes start high on purpose (80), so an unmeasured copy on an HDD runs alone until its real load has
+been learned.
 
-`resourcePatterns` entries gain an optional `demand` (the same shape). A user rule with `resources` and no `demand` means
-exclusive on those resources, which is the 0.3 meaning.
+**Parallelism `j`** comes from the matched build tool's own flag in the command (`-j N`, `--jobs N`, `-jN`,
+`CARGO_BUILD_JOBS=N`, `/m:N`, `--max-workers=N`, `pytest -n N`). Unbounded forms (`make -j`, `ninja -j 0`, `/m` with no
+number, `-n auto`) mean all cores; cargo's `-j -N` means `cores − N`. Otherwise, with `adjustJobs` on, `j` is the largest
+value in `[max(2, cores/4), cores]` that fits. Otherwise it is the tool's default (cargo, ninja, dotnet, msbuild, gradle:
+all cores; make: 1). `cargo test` also runs test threads equal to cores, so its cpu demand is
+`max(j, --test-threads or cores)`.
 
-**Estimates and live readings**: the ledger (the sum of granted amounts) is primary. It counts jobs that have not yet
-allocated their memory, which a live reading cannot see. The live reading is a second gate for `ram` and `vram` only: a grant
-must satisfy `grant ≤ liveFree − margin`, which catches memory used by processes outside the ledger (browser, IDE, unlocked
-jobs). `margin` is `minFreeRamPercent` of total RAM, or `minFreeVramMiB`. Both options become enforcing in lease mode; in
-mutex mode they stay advisory. The reading is taken (cached 10 s) **before** the guard, so the critical section never waits
-on PowerShell. The CPU load reading stays advisory: CPU oversubscription slows jobs but does not crash them.
+**Names-only tool acquire takes a default share**:
 
-## 4. Alternatives considered
+| Resource | Default share |
+| - | - |
+| cpu | `max(1, cores/4)` |
+| ram, vram | 25 % of capacity |
+| gpu compute, disk load | 50 |
+| device | whole (capacity 1) |
 
-| | A. Mutexes + N-slot counting | B. Weighted leases in a guarded ledger (**chosen**) | C. Admission by live load only (token bucket) |
+`exclusive: true` takes all named resources whole. `amounts` gives exact figures. Under-reservation is guarded three ways:
+
+1. The live gates of later admissions see what the holder really uses, so others are not admitted into memory it has
+   taken.
+2. The sampler compares attributable use against the share. On an overrun, the holder's next tool answer and the status
+   note "measured X exceeds your share Y; acquire again with amounts or exclusive".
+3. Tool leases are learned by their `hardware` label like any class.
+
+The residual risk is a holder that grows after others were admitted. It is stated in the tool description and in the
+README limits.
+
+**Live gates (F1, F2)**: for each measured resource, the gate reads a sample at most 10 s old for the hook and the tool
+(`READING_GATE_MS`; the 60 s cache stays for the advisory note). It computes, inside the guard,
+`pending = Σ grants of leases with acquiredAt > reading.at − RAMP_MS` (`RAMP_MS` = 60 s, *est.*). These are jobs that may
+not yet show in the reading. Memory passes when `grant + pending ≤ liveFree − margin`; a utilization passes when
+`live + pending + grant ≤ ceiling`. The ledger gate (`Σ estimates + grant ≤ capacity`) applies as well. Readings are
+taken outside the guard.
+
+## 4. Measuring disks and GPUs
+
+**Disk load metric** (0-100 per physical disk):
+
+- HDD, SATA SSD, unknown media: busy % (time with I/O in flight).
+- NVMe/SCM, where busy % saturates long before the device does: throughput as a share of the disk's learned peak, where
+  `peakBps` is the highest 15 s sample seen, decaying 1 % a day. Priors *(est.)*: NVMe 2000 MB/s, SATA SSD 450 MB/s,
+  unknown 150 MB/s.
+- Read and write bytes are kept apart. A profile records its read share, and on an HDD two jobs that are not both
+  ≥ 90 % reads get a 1.3× seek penalty on their summed load *(est.)*. That lets read-only jobs share an HDD while their
+  loads fit.
+- Known gap: random small I/O on NVMe is under-measured by throughput share.
+
+**Probes**:
+
+- Windows: one PowerShell call (combined with the existing RAM/CPU query to share start-up) reads
+  `Win32_PerfRawData_PerfDisk_PhysicalDisk` (`Name` such as `1 D: E:` mapped to `disk-1`, `PercentIdleTime`,
+  `DiskReadBytesPersec`, `DiskWriteBytesPersec`, `Timestamp_Sys100NS`, `Timestamp_PerfTime`, `Frequency_PerfTime`).
+  Load comes from deltas between two raw readings, so it is locale-independent, unlike `Get-Counter` or `typeperf`
+  counter paths. The exact counter formulas are confirmed by hand on Windows in S6, as the disk detection was.
+- Linux: `/proc/diskstats` deltas: field 13 (`io_ticks`, ms busy) over the interval, and sectors read/written × 512.
+- GPUs, everywhere: `nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total --format=csv,noheader`.
+- macOS: no disk or GPU probe; priors and the ledger only.
+
+**Cost and cadence** *(est.)*:
+
+- Windows: about 0.5-1.0 s wall and about 0.3 CPU-seconds per PowerShell sample, plus 0.1-0.3 s for `nvidia-smi`.
+- Linux: file reads, under 10 ms.
+- A sample is taken every 15 s (the existing poll tick) while any v2 lease or waiter exists on the machine, by whichever
+  session finds `v2/samples.json` older than 12 s. Collisions are harmless.
+- `v2/samples.json` holds `{ at, raw, prev, derived: { disk, gpu, ram, cpuBusyCores }, baseline }`, written with tmp +
+  `move /y` and no guard, last writer wins. The raw counters are machine-global, so any two readings with Δt ≥ 2 s give a
+  valid delta.
+- An admission whose sample is too old takes one raw reading and deltas it against the file's (≤ 120 s old). Failing
+  that, the hook falls back to the ledger alone and says so; the tool and the poll may take a 1 s two-shot sample.
+- `baseline` is an EWMA of each resource's load over intervals with no v2 lease on it: outside activity.
+
+## 5. Learning profiles (all resources)
+
+**Attribution** happens per sample interval `[prev.at, at]` and per resource (each disk, each GPU's compute and VRAM, ram,
+cpu). The lease holder's own session does it at its 30 s heartbeat; it reads `samples.json` and the lease list, with no
+spawns.
+
+- **Solo interval**: exactly one live lease had demand on the resource for the whole interval, and no live 0.3 lock is on
+  it. The lease records `measured − baseline` as a full sample. For memory, the baseline is the reading taken at its
+  admission.
+- **Shared interval**: if `measured − baseline > 1.1 × Σ estimates`, each participant records a **raise-only** sample
+  `estimate × (measured − baseline) / Σ estimates`. Otherwise it records nothing. Shared intervals can raise estimates
+  but never lower them.
+
+**Update**: at release, a lease with at least 2 samples computes its run value, the p90 of its samples. It then updates
+its profile entry **under the guard** (release takes the guard for bridges anyway; when the guard is unavailable the
+update is dropped, not queued).
+
+- Key: `class|resourceId`. `class` is the rule label, the user rule label, or the normalized tool `hardware` label.
+- Stored value: a factor `f = run value / prior(j_run)` as an EWMA (α = 0.3) with count `n`, so elastic classes learn
+  one factor across `j`.
+- Estimate: `prior(j) × max(f × 1.2, floor)` once `n ≥ 3`, else the prior. The floor is 0.25 for cpu, disk and gpu
+  compute, and 0.5 for ram and vram (an under-estimate there risks OOM). Capped at capacity.
+- Exclusive classes are never learned down.
+
+**Store**: `v2/profiles.json`, `{ v: 1, entries: { key: { f, n, at } } }`, at most 256 entries (the least recently
+updated are dropped), written by read-modify-write under the guard with tmp + `move /y`, so updates are atomic and
+shared by every session. `learn` (on/off) turns it off; `/hwlock profiles` shows the entries and
+`/hwlock profiles reset [class]` clears them. A corrupt file is read as empty and rewritten.
+
+## 6. Alternatives considered
+
+| | A. Mutexes + N-slot counting | B. Weighted leases in a guarded ledger (**chosen**) | C. Admission by live load only |
 | - | - | - | - |
-| Mechanism | Each resource has `capacity` slot directories `locks/cpu/slot-k`; a demand of `n` takes `n` slots with the existing `tryAcquire`, all or none | One lease directory per job holds `lease.json` with amounts for its whole set; admission is read-sum-check-write inside a short machine-wide `mkdir` guard | Admit when live free RAM, VRAM and CPU leave room; no ledger |
-| Correctness under races | Good (each slot is a mutex) | Good (single critical section; residual race only if a guard holder freezes for more than 10 s; see section 5) | **Fails A3**: two builds starting together both see free RAM before either allocates |
-| Cost per admission on Windows | `n` × (mkdir + move) spawns: cpu 8 + ram 13 (1 GiB slots) + disk 1 ≈ 22 slots ≈ 2–4 s *(est.)*, near the 6 s hook wait; heartbeat rewrites 22 records per job | Guard mkdir + list + N reads + lease mkdir + move + guard remove ≈ 6 spawns ≈ 0.3–0.8 s *(est.)*; heartbeat 1 record per job | Low |
-| Granularity | Coarse (RAM in GiB slots); a capacity change orphans or misses slots | Exact (MiB), and a capacity change is just a number | n/a |
-| Large job / fairness | Taking all slots competes slot by slot (livelock-prone) | Exclusive = whole capacity in one decision; weighted aging claims | Nothing can be reserved; a large job starves |
-| Disk | Works | Works | Disk activity is not measured: fails A5 |
-| Migration | Close to the current code | New tree plus a bridge (section 5) | Trivial |
+| Mechanism | `capacity` slot directories per resource; a demand takes `n` slots with `tryAcquire` | One lease directory per job with amounts for its set; read-sum-check-commit inside a short `mkdir` guard; measured gates on top | Admit when live readings leave room |
+| Races | Good | Good once the token is rechecked after commit (F4) | Fails A3/A4: simultaneous starts see the same free figure |
+| Cost on Windows | 20+ slot spawns per admission, the same per heartbeat | 7-8 spawns, 13-15 with three new bridges (section 7) | Low |
+| Units | Coarse slots; fixed disk slots (rejected by the user) | MiB and load units, learned | n/a |
+| Large job | Slot-by-slot livelock | One decision; aging claims | Starves |
 
-**Decision: B.** It is the only option that meets A3, A5 and A11 together. A is rejected for its per-admission and heartbeat
-cost and its slot-by-slot livelock. C is rejected as the primary mechanism, but its idea is kept as the live RAM/VRAM
-gate. A `size` shortcut in the tool (small/medium/large) was also rejected: its meaning differs per resource, and `amounts`
-plus `'all'` covers it.
+Disk metric alternatives: fixed slots (rejected by the user); MB/s alone (misses HDD seek saturation); busy % alone
+(saturates early on NVMe). Chosen: busy % for HDD and SATA, throughput share for NVMe.
 
-**Tradeoffs accepted**: one global guard serializes admissions machine-wide (they are short); demand estimates are
-heuristic; the bridge doubles some writes during the upgrade window.
+Profile storage alternatives: per-session memory (not shared, lost at exit); an append log (unbounded, needs
+compaction). Chosen: a bounded shared file under the guard.
 
-**Revisit if**: A11 fails (then consider A for cpu/disk only, or batching reads); more than about 50 live leases is common;
-measured peak memory differs from the defaults by more than 2× (then add learned per-label estimates); the engine gains a
-shared-memory or lock primitive.
+Rejected: a tool `size` shortcut (ambiguous across resources).
 
-## 5. On-disk format and protocol
+**Decision: B with measured gates and learned priors.** It alone meets A3-A5 within the hook budget.
 
-Paths are relative to the lock root (`layoutOf`, unchanged). Everything new lives under `v2/`, so a future format takes `v3/`.
+**Revisit if**: A13 fails (batch bridge work, or keep 0.3 mutexes for cpu only); about 50 live leases is common; NVMe
+random-I/O jobs overrun their admitted load; the engine gains a lock or shared-memory primitive.
+
+## 7. On-disk format and protocol
+
+Under the lock root (`layoutOf`, unchanged). Everything new lives in `v2/`, so a later format takes `v3/`.
 
 ```
-v2/guard/                      mkdir guard; owner.json renamed in (token, sessionId, at)
+v2/guard/owner.json           ledger guard (own module, not take.ts)
+v2/tmp/<unique>/lease.json    lease being built (swept after 60 s)
 v2/leases/<ownerKey>-<ms>-<rand>/lease.json
-v2/stale-*                     tombstones (swept as today)
-locks/<id>/owner.json          0.3 locks, and bridge locks written by 0.4 (below)
-waiters/*.json                 as today, plus optional "amounts"
+v2/samples.json  v2/profiles.json  v2/stale-*  v2/*.tmp (swept as today, extended to v2/)
+locks/<id>/owner.json         0.3 locks and 0.4 bridges;  lock  (0.1 legacy, read only)
+waiters/*.json                as today, plus optional amounts
 ```
 
-`lease.json`: `{ v: 2, leaseId, sessionId, agentId, agentName, hardware, reason, amounts: { "cpu": 8, "ram": 7168, "disk-1": 1 },
-exclusive: ["cpu"]?, jobs?: 8, kind: "command"|"tool"|"background"|"reservation", reservedUntil, shared, acquiredAt,
-expectedEndAt, heartbeatAt, token }`.
+`lease.json`: `{ v: 2, leaseId, sessionId, agentId, agentName, hardware, reason, class, amounts, exclusive?, jobs?,
+kind: command|background|tool|reservation, reservedUntil, shared, acquiredAt, expectedEndAt, heartbeatAt, token }`.
 
-**Admission** (`admit(owner, demand)`, which replaces the body of `acquireSetNow` in lease mode):
+**Guard (F5)**: a new `ledgerguard.ts`, not `take.tryAcquire`.
 
-1. Outside the guard, read the readings (cache ≤ 10 s), the waiters, and the 0.3 `locks/<id>` snapshots.
-2. Take the guard with the existing `tryAcquire` protocol on `v2/guard`, with its own stale bound `GUARD_STALE_MS = 10 s`. A
-   guard holder must finish within `GUARD_MAX_MS = 5 s`: it checks the elapsed time before its final rename and aborts
-   with 'busy' past that. If the guard is not obtained within the hook budget, the result is refused 'busy' and the owner
-   queues, as today.
-3. List `v2/leases`, read each `lease.json`, and retry an unreadable one up to 3 times. A lease directory older than
-   `STALE_MS` with no readable record, or a lease with `heartbeatAt` older than `STALE_MS` (sleep guard `tick` applies),
-   is reclaimed: renamed to a unique tombstone and deleted. Because this happens under the guard, the put-back case of
-   0.3 cannot race an admission. An unreadable young lease makes admission fail closed ('busy'), as `WAITERS_UNREADABLE` does.
-4. `used[r]` = sum of amounts, or capacity if any lease is exclusive on `r`, or if a live **non-bridge** 0.3 lock holds
-   `locks/<r>` (a 0.3 holder counts as exclusive).
-5. `claimed[r]` = the demands of waiters ahead of this owner that are servable now, plus those of aged waiters
-   (`claimsByAge`, keeping the pinned-owner exception). Free = `capacity − used − claimed`.
-6. Grant: fixed `n ≤ free`; `'all'` needs `used = claimed = 0`; elastic takes the largest `j ≥ minJobs` that fits every
-   resource. `ram` and `vram` must also satisfy the live gate. Any miss refuses the whole set (all or none), naming
-   holders and, for elastic rules, "fits now with `-j K`" when some K ≥ 1 fits.
-7. Bridges (migration): for each `r` that had no v2 lease, `mkdir locks/<r>` and rename in a bridge owner record. If the
-   `mkdir` fails because a 0.3 holder just took it, refuse.
-8. `mkdir` the lease directory, write the record to a tmp file in `v2/`, check elapsed `< GUARD_MAX_MS`, rename it in, read
-   the token back.
-9. Remove the guard (rename to a tombstone, then delete).
+- Take: `mkdir v2/guard`, then `placeOwner` with a fresh token and `at`, then read the token back.
+- Stale when `at` (or the directory's mtime, if there is no record) is older than `GUARD_STALE_MS` = 10 s. After a
+  suspend, the sleep guard is replaced for the guard by this rule: stale also once this process has seen the same token
+  unchanged for 10 s of its own ticks.
+- Takeover renames to a unique tombstone and deletes it, with **no put-back**. A live holder that loses its guard this way
+  finds out at its post-commit check and withdraws (F4).
+- Release uses `freeOwnLock` with the token check.
 
-**Atomicity**: only one writer is inside the guard, and admission and reclaim happen only there. Heartbeats and releases need
-no guard. A heartbeat renames a new `lease.json` into an existing lease directory; that rename fails when the directory was
-reclaimed, so a heartbeat can never resurrect a lease (the same property as `placeOwner`). Release renames the lease
-directory away, which only frees capacity. It then takes the guard if it can (best effort, within budget) to remove bridges
-whose resource has no remaining v2 lease; otherwise those bridges go stale.
+**Admission** (`admit(owner, demand)`, the lease-mode body of `acquireSetNow`):
 
-**Windows rename semantics**: `move /y` replaces an existing *file* (MoveFileEx REPLACE_EXISTING), and fails with a retry
-while a scanner has it open (existing `retry`). A *directory* moved onto an existing directory is nested inside it, on
-Windows and with POSIX `mv` alike. So directories are only ever renamed to fresh unique names (tombstones) and never onto
-an existing path. A lease tombstone that turns out live (its heartbeat raced the reclaim) is put back to its own unique
-path, which nothing else can recreate. A guard tombstone is never put back: a guard is judged stale only after 10 s, twice
-`GUARD_MAX_MS`, so its holder has already aborted or is frozen.
+1. Outside the guard: `legacyHolder` (a live 0.1 lock refuses everything, as today), the readings (≤ 10 s), the waiters,
+   and the `locks/<r>` snapshots. Pre-create missing bridges (step 7) here, to shorten the critical section.
+2. Take the guard, within the hook budget, else refuse 'busy' and queue. Everything up to the commit must finish within
+   `GUARD_MAX_MS` = 5 s, else the holder aborts: it removes its tmp directory and refuses 'busy'.
+3. List `v2/leases` and read each record (3 tries). Reclaim, by unique tombstone rename, any lease whose `heartbeatAt` is
+   older than `STALE_MS`, and any lease directory with no record. The latter cannot be legitimate (F3): leases are
+   committed whole by rename. A present but unparseable record refuses 'busy' only while younger than `STALE_MS`.
+4. `used[r]` = Σ amounts (capacity if any lease is exclusive on `r`, or if a live **non-bridge** 0.3 lock holds
+   `locks/<r>`).
+5. `claimed[r]` = demands of servable waiters ahead of this owner, plus aged waiters. The aged-claim exemption applies
+   only to `kind: tool` leases, and only on resources the owner already holds under one (F7); background leases get none.
+6. Grant all or none. Fixed `n`, `'all'` (needs used = claimed = 0) or elastic (largest fitting `j`). It must pass the
+   ledger gate and the live gates (section 3). A miss refuses the whole set, naming holders and, for elastic rules, a
+   `-j K` that fits now.
+7. **Bridges (F9)**: each `r` must have a bridge `locks/<r>` while v2 holds it. The bridge record is a 0.3 `Owner` with
+   `sessionId: "hardware-lock-v2"`, `hardware: "shared leases (0.4)"`, and a reason listing the holders.
+   - If `mkdir` succeeds, write the record.
+   - If the directory exists with a bridge record, **adopt** it: place a refreshed record and read it back.
+   - If it exists with a live 0.3 owner, refuse. If it exists with a stale 0.3 owner, take it over with the 0.3 protocol.
+   - Inside the guard each bridge is re-verified by a read (no spawn) and re-made if it is gone. On refusal, the bridges
+     this admission created are removed (token-checked), so the step stays all or none.
+   - A GPU lease bridges both `gpu` and `vram` of GPU 0, because 0.3 locks both.
+8. **Commit (F3, F4)**: write `lease.json` into `v2/tmp/<unique>/`, check elapsed `< GUARD_MAX_MS`, then rename the
+   directory to the fresh `v2/leases/<unique>` (a fresh name, so it never nests). Then read `v2/guard/owner.json`. If the
+   token is no longer ours, rename the lease away and refuse 'busy': the command has not run. This makes the commit
+   linearizable against a successor's listing.
+9. Release the guard (token-checked).
 
-**Residual race**: if a guard holder freezes for more than `GUARD_STALE_MS` between its elapsed check and its final rename
-(a stopped process, not a sleeping machine), a second holder can admit against the same free capacity. This is the same
-class as the README's "races that remain"; it is documented and not fixed.
+**Spawn count (F6)**, Windows *(est.)*:
 
-**Same owner**: each command takes its own lease (so one session's two background builds count twice), unless it is
-covered by a pinned `tool` lease of its owner (or a shared main-loop lease) that names every resource it needs. Inside such
-a lease the owner manages its own budget, which matches today's `coveringHold`.
+| Step | Spawns |
+| - | - |
+| Guard take (`mkdir`, `move`) | 2 |
+| tmp `mkdir`, commit rename | 2 |
+| Guard release (rename, `rmdir`) | 2 |
+| Lease reclaims | 0-2 |
+| **Steady state** | **6-8** |
+| Each bridge new to the machine (`mkdir`, `move`; pre-created outside the guard when possible) | +2 |
 
-**Queue and fairness**: the waiter file gains `amounts` (and `jobsMin`). A waiter without `amounts` (a 0.3 session) is read
-as exclusive on its resources. Order and the 15 s poll are unchanged. The poll first checks fit with a read-only sum, then
-takes the guard and admits a `reservation` lease (`reservedUntil = now + STALE_MS`). The first command or acquire of that
-owner converts the reservation to its kind instead of admitting anew. Small jobs backfill freely until a waiter ages; after
-`AGING_MS` its full demand is claimed (A10), so capacity drains to it.
+Adopted bridges cost one `move`, outside the guard. With three new bridges the total is 12-14 spawns at 30-150 ms each
+under load, so 0.4-2 s. A13 measures this with bridges on and two builds running.
 
-**Deadlock**: a set is one lease, granted in one decision, so there is no hold-and-wait within an admission, and there is
-only one lock (the guard), so there is no ordering cycle. The aging-claim exception for owners holding pinned leases is kept,
-as today, to prevent cycles among owners that hold one lease and wait for another.
+**Heartbeat** every 30 s:
 
-**Migration (expand, migrate, contract)**:
+- Each lease: rename a fresh `lease.json` into its existing directory. The rename fails if the lease was reclaimed, so a
+  heartbeat never resurrects it. The holder is told it **lost** the lease, as `holds.ts` reports 'lost' today.
+- Each bridge `r` on which this session holds a lease: one refreshed record. Records are identical apart from
+  `heartbeatAt`, and every v2 holder of `r` writes them.
 
-- *Expand (0.4.0)*: lease mode writes the `v2/` tree and **bridge** locks. A bridge is `locks/<r>` with a record that
-  parses as a 0.3 `Owner`: `sessionId: "hardware-lock-v2"`, `hardware: "shared leases (0.4)"`, a reason listing the
-  holders, a fixed token per bridge, and `heartbeatAt` refreshed by every 0.4 session that holds a lease on `r` on its
-  30 s heartbeat. 0.3 sessions see `r` as held, are refused or queued, and wake when the bridge is removed or goes stale
-  2 min after the last v2 heartbeat. 0.4 sessions treat a live non-bridge `locks/<r>` as an exclusive holder. A new option
-  `lockModel` (`leases` | `mutex`) keeps the 0.3 code path selectable. A mutex-mode session is a 0.3 client as far as the
-  protocol goes, so mixed modes are safe.
-- *Migrate*: 0.4.0 ships with `lockModel: leases` as default (flipped in slice S8, after A11 has been measured). README
-  "Upgrading": reload every session.
-- *Contract (not before 0.5.0, and only with root's approval)*: remove bridge writing, the reading of 0.3 locks, and mutex
-  mode, once at least one minor release has shipped with leases as default. Until then each step is reversible.
+**Release**: rename the lease directory away (no guard; it only frees capacity). Then, best effort under the guard: update
+profiles, and remove bridges of resources with no v2 lease left. A bridge left behind is adopted by the next admission,
+or goes stale in 2 min for 0.3 sessions.
 
-## 6. Adjusting the command (job count)
+**`/hwlock break`** in lease mode renames the chosen leases away without the guard. Their bridges follow the release rule
+above.
 
-The engine allows it: `next({ ...e, command })` (section 2). Since the permission prompt runs beneath the hook, a rewritten
-command may no longer match a user's allow rule (for example `Bash(cargo build:*)` against
-`export CARGO_BUILD_JOBS=8; cargo build`), and that turns a silent run into a prompt. Not verified on a live engine.
+**Same owner**: each command takes its own lease, so one session's two background builds count twice. The exception is
+a command covered by a pinned `tool` lease of the owner (or a shared main-loop lease) that names every resource it needs.
 
-Decision: a new option **`adjustJobs`**, `off` by default. When it is on, and the command has no explicit job count, the
-hook rewrites:
+**Reservation conversion (F8)**:
 
-- Bash: prefix `export CARGO_BUILD_JOBS=K; ` for cargo; insert `-jK` after `make`/`ninja`, or `--parallel K` after
-  `cmake --build`.
-- PowerShell: prefix `$env:CARGO_BUILD_JOBS='K'; ` for cargo; insert the flag for the others.
+- The poll's read-only fit check skips leases past `STALE_MS` and tmp directories. When the check passes, the poll takes
+  the guard and commits a `reservation` lease (`reservedUntil = now + STALE_MS`).
+- A command or acquire of that owner converts the reservation **on the session's `serial` chain**, only when its demand
+  is ≤ the reserved amounts on every resource. It rewrites the record to its kind and demand, which frees the remainder.
+- A second concurrent command finds no reservation and is admitted normally.
+- A larger demand is admitted under the guard, with the reservation's amounts counted as free to it and removed in the
+  same critical section.
 
-It never rewrites when quoting is unbalanced or several build commands appear. The grant is computed for `j = K`. When
-`adjustJobs` is off, elastic rules use the explicit `-j` or the tool default, and the refusal suggests a `-j K` that fits now,
-so the model can rerun within the budget without the mod rewriting anything. A1 is met either way (with explicit `-j`, or
-with `adjustJobs` on).
+**Queue**: waiter files gain `amounts`. A waiter without them (0.3) counts as exclusive. Small jobs backfill until a
+waiter ages; then its demand is claimed (A12).
 
-## 7. Interface changes
+**Deadlock**: one lease per set, granted in one decision; one global lock (the guard); the narrowed exemption above.
+
+## 8. Adjusting the command, migration, interfaces
+
+**adjustJobs** (default `off`, user decision). The permission prompt sees rewritten commands, so a rewrite can break an
+allow rule such as `Bash(cargo build:*)`. When it is on and no job count is given, the hook rewrites in a named function:
+
+- Bash: `export CARGO_BUILD_JOBS=K; ` for cargo, `-jK` for make/ninja, `--parallel K` for cmake.
+- PowerShell: `$env:CARGO_BUILD_JOBS='K'; ` for cargo, and the same flags for the others.
+
+It never rewrites with unbalanced quotes or several build commands. When it is off, refusals suggest a fitting `-j K`.
+
+**Migration** (expand, migrate, contract):
+
+- *Expand (0.4.0)*: `v2/` plus bridges. `lockModel` (`leases`|`mutex`) keeps the 0.3 path, and a mutex-mode session is
+  a 0.3 client, so mixed modes are safe.
+- *Migrate*: the default flips to `leases` in S11, after A13 has been measured.
+- *Contract* (0.5.0 or later, with root's approval): drop bridges, the reading of 0.3 locks, and mutex mode.
+
+**Rollback**:
+
+- Per session: set `lockModel: mutex`.
+- Downgrade to 0.3.4: 0.3 ignores `v2/`, treats bridges as live locks (stale 2 min after the last 0.4 heartbeat), and
+  reads waiter files with extra fields. While both versions run, 0.4 sessions keep bridges, so exclusion holds in both
+  directions.
+- `v2/` (profiles included) may be deleted once no 0.4 session runs. It is never needed by 0.3.
+- After the contract step there is no rollback.
 
 | Surface | Change | Class |
 | - | - | - |
-| Tool input | adds optional `amounts`: object of id → positive number or `"all"` (cpu cores, ram/vram MiB, slots). With `resources` only: exclusive, as 0.3 | compatible |
-| Tool `acquire` answer | adds `granted` (id → amount), `capacity`; refusal adds `fitsWith` (`-j K`) | compatible |
-| Tool `status` answer | each resource adds `capacity`, `used`, `unit`, `holders[]` (each with `amount`); `holder` kept as the largest holder | `holder` deprecating (remove at 1.0) |
-| `/hwlock status` text, status line | shows `cpu 12/16 cores, 2 holders`, `ram 18/28 GiB` | compatible (human text) |
-| Pane (`types/index.d.ts`) | `PaneRow` adds `holders`, `used`, `capacity`, `unit`; `PaneHolder` adds `amount`; `holder` removed in-mod | internal (the plugin's own state; only pane.tsx and its tests consume it) |
-| userConfig | adds `capacity` (JSON), `adjustJobs` (off/on), `lockModel` (leases/mutex) | compatible |
-| userConfig `minFreeRamPercent`, `minFreeVramMiB` | advisory → enforced margin in lease mode | behaviour change; documented in README and changelog |
-| `resourcePatterns` | adds optional `demand` per rule | compatible |
-| Lock folder | adds `v2/`; writes 0.3-format bridge locks; waiter files gain `amounts` (0.3 parser ignores them) | compatible (expand) |
+| Tool input | adds `amounts` (id → number or `"all"`) and `exclusive` (boolean) | compatible |
+| Tool names-only acquire | exclusive → default share (user decision) | **breaking behaviour**: version boundary 0.4.0, changelog, tool description; `exclusive: true` restores it |
+| Tool answers | acquire adds `granted`, `capacity`, `fitsWith`, `overrun`; status adds `capacity`, `used`, `unit`, `holders[]` (with amount), `measured` | compatible; status `holder` (largest holder) deprecating, removed at 1.0 |
+| `/hwlock` | status shows `used/capacity` and the live load; adds `profiles [reset]` | compatible |
+| Pane types | `PaneRow` adds `holders`, `used`, `capacity`, `unit`, `live`; `holder` removed in-mod | internal (only `pane.tsx` and its tests) |
+| userConfig | adds `capacity`, `adjustJobs`, `lockModel`, `diskMaxUtil`, `gpuMaxUtil`, `learn` | compatible |
+| `minFreeRamPercent`, `minFreeVramMiB` | advisory → enforced margins in lease mode | behaviour change, documented |
+| `resourcePatterns` | adds an optional `demand` per rule | compatible |
+| Lock folder | adds `v2/`; bridge locks in 0.3 format; waiter `amounts` | compatible (expand) |
 
-Contract tests to add:
+**Contract tests**:
 
-1. Names-only acquire is exclusive and all-or-none, and queues (copy of the 0.3 cases).
-2. `amounts` validation: an unknown id, a non-positive value, or a value over capacity gives an error that names valid ids.
+1. Names-only acquire takes the default share; `exclusive: true` matches 0.3.
+2. `amounts` validation: unknown ids, values ≤ 0, values over capacity.
 3. Status carries `holder` and `holders`.
-4. The bridge record passes 0.3 `parseOwner`, and the 0.3 `tryAcquire` (run with `lockModel: mutex`) is refused by it.
-5. A live 0.3 lock makes 0.4 admission refuse.
-6. A waiter without `amounts` is exclusive.
-7. The schema snapshot of the tool's `inputSchema` changes only additively.
+4. The bridge record passes 0.3 `parseOwner`, and 0.3 `tryAcquire` (in mutex mode) is refused by it.
+5. A live 0.3 lock, or the 0.1 legacy lock, refuses admission.
+6. A 0.3 waiter counts as exclusive.
+7. The tool `inputSchema` snapshot changes only additively.
 
-## 8. Implementation slices (dependency order; each lands green with `claude plugin test .`, 215 baseline)
+## 9. Implementation slices (dependency order)
 
-Limits: files under 400 lines, functions under 100 lines. `$` is passed only to named `function` declarations; hooks import
-only relative modules and `claude-code`.
+Each slice lands green with `claude plugin test .`, measured against the runner's own count at base. Root states 215;
+the critic counted about 206 `test(` calls by grep, so slices compare against what the runner reports. Limits: files
+under 400 lines, functions under 100. `$` is passed only to named `function` declarations; imports are relative and
+`claude-code` only.
 
 | Slice | Content | Proves it |
 | - | - | - |
-| S1 Demand and capacity model (pure) | new `demand.ts` (types `Amounts`, `Demand`, `jobsOf(command)`, the rule defaults table), `capacity.ts` (parse cores, RAM total, VRAM total, media slots, the `capacity` option); `rules.classify` returns a demand; probes read the extra fields. No behaviour change | unit tests: `-j`/`--jobs`/`CARGO_BUILD_JOBS`/`/m:` parsing, defaults per rule, override parsing, an unknown capacity falls back to 1 |
-| S2 Ledger on disk | new `ledger.ts` (pure: sums, fit, elastic grant, live gate), `leasefs.ts` (lease directory create/read/list/heartbeat/release/reclaim), guard on `v2/guard` reusing `take.tryAcquire` with a stale bound parameter; harness gains directory-onto-existing nesting | harness: two sessions interleaved never exceed capacity (A3); crash reclaim at 2 min (A6); guard stale takeover at 10 s; unreadable young lease refuses; heartbeat after reclaim does not resurrect. **Manual**: A11 timing on Windows |
-| S3 Bridge and 0.3 interop | `bridge.ts`: create, heartbeat, remove; reads non-bridge 0.3 locks as exclusive | contract tests 4–5 (A9); a crashed v2 holder's bridge goes stale; downgrade scenario (v2 folder ignored) |
-| S4 Admission wiring | `acquire-set` dispatches on `lockModel`; `guard.ts` passes demand; tool `amounts`; live RAM/VRAM gate; `claimOnChain` covers commands by pinned tool leases | A1, A2, A4, A5, A7 tests; the existing 215 pass under `lockModel: mutex` and, where semantics agree, under `leases` |
-| S5 Weighted queue | waiter `amounts`, weighted `servable`/`nextInLine`/`claimsByAge`, reservation lease and its conversion | A10 (a stream of small jobs against one large waiter), reservation expiry, pinned-owner exception, contract test 6 |
-| S6 Status, pane, tool answers | `holders[]`, used/capacity, `granted`, `fitsWith`; pane cards per lease with an amount bar | pane.test, contract tests 1–3, 7 |
-| S7 `adjustJobs` | rewrite in `guard.ts` (a named function) for cargo/make/ninja/cmake on Bash and PowerShell | rewrite only without an explicit job count; never on compound build commands or unbalanced quotes; grant equals K. **Manual**: whether an allow rule still matches |
-| S8 Release prep | README (model, options, limits, upgrading), changelog, default `lockModel: leases`, `plugin.json` 0.4.0, a manual checklist (two real cargo builds on one SSD, HDD serialization, 0.3/0.4 side by side) | the full suite plus the manual checklist |
+| S1 Splits and priors (pure) | Split `logic.ts` → `records.ts` (owner, waiter, lease parsers) and `tool.ts` → `toolviews.ts` (answers, status views) first. New `demand.ts` (priors table, `jobsOf` with the edge cases above, default shares, `amounts` validation) and `capacity.ts` (cores, RAM, VRAM, GPU count, `capacity` option). `rules.classify` returns a demand. No behaviour change | the existing suite unchanged; unit tests for `jobsOf`, priors, shares, overrides, and the fallback to 1 |
+| S2 Guard and ledger | `ledgerguard.ts` (F5), `leasefs.ts` (tmp build, rename commit, post-commit token check, reclaim, heartbeat, lost lease, sweep of `v2/tmp`), `ledger.ts` (pure sums, fit, elastic, pending/live gates). Harness: a directory renamed onto an existing one nests | interleavings never exceed capacity (A3); a crash after the tmp `mkdir` blocks nobody (F3); a successor guard forces withdrawal (F4); no guard put-back (F5); reclaim at 2 min (A8). **Manual**: A13 without bridges |
+| S3 Bridges and legacy | `bridge.ts`: create, adopt, re-verify, roll back, heartbeat, remove; the `legacyHolder` check | contract tests 4-5; adoption of a leftover bridge; rollback of a partial set; downgrade (F9, A11). **Manual**: A13 with bridges and two builds |
+| S4 Admission wiring | `acquire-set` dispatches on `lockModel`; the hook passes demand; tool `amounts`, `exclusive`, default share; ledger gates for all resources with priors; live RAM/VRAM gates with `pending` and a 10 s reading (F1, F2) | A1, A2, A4 (back-to-back test), A9; the old suite passes under `mutex` |
+| S5 Weighted queue | waiter amounts; weighted `servable`/`nextInLine`; aged claims with the narrowed exemption (F7); reservation commit and conversion on the serial chain (F8) | A12, including the streaming-background-builds variant; two concurrent commands converting one reservation; contract test 6 |
+| S6 Sampler and live utilization gates | `sampler.ts`: Windows raw perf, `/proc/diskstats`, `nvidia-smi` per GPU; `samples.json`; baseline; disk and GPU-compute live gates; NVMe peak. **Manual**: counter formulas on Windows | delta math from fixture raw readings; an old or missing sample falls back to the ledger; a disk near the ceiling queues (A5); GPU compute gate (A6) |
+| S7 Attribution and profiles (disk, GPU compute) | `profiles.ts`: solo and raise-only attribution, p90 per run, EWMA factor, bounded store under the guard, `/hwlock profiles` | three solo runs move the estimate (A7); shared samples only raise; the 256-entry bound; a corrupt file; learning off |
+| S8 Learning for cpu, ram, vram | the same attribution with admission-time baselines; floors 0.5 for memory | A7 for ram; the floor holds; elastic factor across `j` |
+| S9 Status, pane, tool answers | `holders[]`, used/capacity/live, `granted`, `fitsWith`, overrun notes | `pane.test`; contract tests 1-3, 7 |
+| S10 `adjustJobs` | the rewrite for cargo/make/ninja/cmake on Bash and PowerShell | rewrites only without a job count; never on compound or unbalanced commands; the grant equals K. **Manual**: allow rules |
+| S11 Release prep | README (model, measurement, options, limits, upgrading), changelog, default `lockModel: leases`, `plugin.json` 0.4.0; a manual checklist (two cargo builds on one SSD, HDD copies, two GPU jobs, 0.3/0.4 side by side) | full suite plus the checklist |
 
-Slices S1–S3 change no behaviour (`lockModel` is not wired yet). S4 ships behind `lockModel` with `mutex` as the default
-until S8.
+Order: S1 → S2 → S3 → S4 → {S5, S6} → S7 → S8, with S9 after S5 and S10 after S4, then S11. S1-S3 change no behaviour;
+S4-S10 sit behind `lockModel` (default `mutex`) until S11.
 
-## 9. Rollback
+## 10. Open items and risks
 
-- **Per session, immediately**: set `lockModel: mutex`. That session acts as a 0.3 client, and the bridges keep it
-  consistent with lease-mode sessions.
-- **Downgrade to 0.3.4**: safe. 0.3 ignores `v2/`, sees live bridges as held locks (they go stale within 2 min of the last
-  0.4 heartbeat), and reads waiter files with extra fields. `v2/` can be deleted by hand once no 0.4 session runs.
-- **Contract step**: not reversible after bridge removal (0.5.0 or later), which is why it is deferred and needs root's
-  approval.
-
-## 10. Open decisions and risks
-
-- **For the user**: (1) the `adjustJobs` default: off (proposed, because of the unverified effect on permission rules) or on;
-  (2) GPU time-sharing (`gpu` capacity 1 per GPU proposed, VRAM accounted separately); (3) the disk slot defaults
-  HDD 1 / SSD 4 / unknown 2; (4) names-only tool acquire stays exclusive (proposed).
-- **Risks**: demand estimates are unmeasured *(est.)*; A11 latency is unmeasured; rustc and LLVM threads exceed `-j`
-  briefly; macOS capacity probes are new code with no test machine named; the residual guard-freeze race (section 5).
-- **Critique wanted** (root to assign a critic): guard and stale bounds, the bridge's interaction with the 0.3
-  `takeOverStale` put-back, and reservation conversion under concurrent commands of one owner.
+- **Needs the user**: the default shares (cpu cores/4; ram and vram 25 %; gpu compute and disk 50) and the ceilings
+  (`diskMaxUtil` 90, `gpuMaxUtil` 95). These are proposals.
+- **Risks**: priors, `RAMP_MS`, the HDD seek penalty and NVMe peaks are unmeasured *(est.)*. NVMe random I/O is
+  under-measured. Learning is slow when jobs rarely run solo, which shared samples offset only by raising. A tool holder
+  can grow past its share after others are admitted. Windows sampling costs about 1 s of PowerShell per 15 s while leases
+  exist. The macOS probes are untested. The F4 check narrows, but does not remove, a holder that freezes between commit
+  and recheck while its successor lists; such a holder withdraws at the recheck, before its command runs.
+- **Critique wanted**: the guard sleep rule, adoption versus a racing 0.3 takeover of a stale bridge, the attribution
+  thresholds, and conversion under the serial chain.
