@@ -1,0 +1,123 @@
+import { expect, test } from 'claude-code/testing'
+
+import { HOME_POSIX, bash, lock, rig, runCommand, shell } from './harness'
+import type { World } from './harness'
+import { LEASES, leaseAs, machineIs, v2Dir } from './leaserig'
+import { parseExternalHolder, withoutExternal } from './external'
+
+// External holders: a record in `v2/external/<id>.json` counts as a lease while its process runs, and goes with it.
+
+const PID = 4242
+const MIB = 12_400
+const RECORD = { v: 1, id: 'imperium-4242', pid: PID, hardware: 'imperium runtime: qwen3-coder-30b resident', reason: 'model loaded', amounts: { vram: MIB }, acquiredAt: 0 }
+const dirOf = (w: World): string => `${v2Dir(w)}/external`
+
+/** Writes the record of an external holder; `over` replaces fields of RECORD. */
+const holderAs = (w: World, over: Record<string, unknown> = {}, alive = true): string => {
+  const rec = { ...RECORD, acquiredAt: w.clock.now(), ...over }
+  const path = `${dirOf(w)}/${String(rec.id)}.json`
+  for (const d of [w.root, v2Dir(w), dirOf(w)]) if (!w.dirs.has(d)) w.dirs.set(d, w.clock.now())
+  w.files.set(path, JSON.stringify(rec))
+  if (alive) w.pids.add(Number(rec.pid))
+  return path
+}
+
+/** A 24 GiB GPU with the resident model's memory and 1.6 GiB of other use in use. */
+const resident = async ($: Parameters<typeof rig>[0], on: Parameters<typeof rig>[1], opts = {}): Promise<World> => {
+  shell(on)
+  const w = await rig($, on, opts)
+  machineIs(w, 16, 32_768, 2_048)
+  w.answers.gpus = `0, 5 %, ${MIB + 1_600} MiB, 24576 MiB`
+  return w
+}
+
+test('external: a resident model counts against vram, so an agent asking for vram again is refused and one asking for gpu compute only is admitted', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  holderAs(w)
+  const again = await lock($, { action: 'acquire', amounts: { gpu: 50, vram: 12_000 }, reason: 'agent on the resident model' })
+  expect(again.acquired).toBe(false)
+  expect(JSON.stringify(again)).toContain('imperium runtime: qwen3-coder-30b resident')
+  const compute = await lock($, { action: 'acquire', amounts: { gpu: 50 }, reason: 'agent on the resident model' })
+  expect(compute).toMatchObject({ acquired: true, granted: { gpu: 50 } })
+})
+
+test('external: the holder shows in the status with its label and amount, and the record is left alone', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  const path = holderAs(w)
+  const status = await lock($, { action: 'status' })
+  const text = JSON.stringify(status)
+  expect(text).toContain('imperium runtime: qwen3-coder-30b resident')
+  expect(text).toContain(String(MIB))
+  expect(w.files.has(path)).toBe(true)
+})
+
+test('external: a record whose process is gone is reclaimed by the next admission and no longer holds anything', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  const path = holderAs(w, {}, false)
+  expect(w.files.has(path)).toBe(true)
+  expect((await lock($, { action: 'acquire', amounts: { gpu: 10 }, reason: 'after the crash' })).acquired).toBe(true)
+  expect(w.files.has(path)).toBe(false)
+  expect(JSON.stringify(await lock($, { action: 'status' }))).not.toContain('imperium runtime')
+})
+
+test('external: when the liveness check cannot run the holder stays, never reclaimed on doubt', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  const path = holderAs(w, {}, false)
+  w.pidCheckFails = true
+  expect((await lock($, { action: 'acquire', amounts: { vram: 12_000 }, reason: 'x' })).acquired).toBe(false)
+  expect(w.files.has(path)).toBe(true)
+})
+
+test('external: the liveness check on a posix machine is ps -p', LEASES, async ($, on) => {
+  const w = await resident($, on, { home: HOME_POSIX })
+  holderAs(w)
+  await lock($, { action: 'status' })
+  expect(w.ran.some(r => r === `ps -p ${PID} -o pid=`)).toBe(true)
+})
+
+test('external: records that are not valid are ignored and never deleted', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  const bad = [
+    holderAs(w, { id: 'imperium-1', pid: 1, amounts: { vram: -5 } }),
+    holderAs(w, { id: 'imperium-2', pid: 2, amounts: { 'Bad Id': 5 } }),
+    holderAs(w, { id: 'imperium-3', pid: 0 }),
+    holderAs(w, { id: 'imperium-4', pid: 4, v: 2 }),
+  ]
+  w.files.set(`${dirOf(w)}/mismatch.json`, JSON.stringify({ ...RECORD, id: 'someone-else' }))
+  w.files.set(`${dirOf(w)}/garbage.json`, 'not json')
+  w.answers.gpus = '0, 5 %, 1000 MiB, 24576 MiB'
+  expect((await lock($, { action: 'acquire', amounts: { vram: 20_000 }, reason: 'whole card' })).acquired).toBe(true)
+  for (const p of bad) expect(w.files.has(p)).toBe(true)
+})
+
+test('external: /hwlock break clears an external holder\'s record', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  const path = holderAs(w)
+  leaseAs(w, 'other', { cpu: 1 })
+  const out = await runCommand($, 'hwlock', 'break vram')
+  expect(out).toContain('vram')
+  expect(w.files.has(path)).toBe(false)
+})
+
+test('external: a builds guard still admits cpu work beside the holder', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  holderAs(w)
+  expect((await bash($, 'cargo build -j 4')).deny).toBeUndefined()
+})
+
+test('parseExternalHolder: reads a valid record and refuses what could forge more than a holding', () => {
+  const ok = JSON.stringify(RECORD)
+  expect(parseExternalHolder(ok, 'imperium-4242')).toMatchObject({ pid: PID, amounts: { vram: MIB } })
+  expect(parseExternalHolder(ok, 'imperium-9')).toBeNull()
+  expect(parseExternalHolder(JSON.stringify({ ...RECORD, amounts: {} }), 'imperium-4242')).toBeNull()
+  expect(parseExternalHolder(JSON.stringify({ ...RECORD, amounts: { vram: 1e12 } }), 'imperium-4242')).toBeNull()
+  expect(parseExternalHolder(JSON.stringify({ ...RECORD, pid: 1.5 }), 'imperium-4242')).toBeNull()
+  expect(parseExternalHolder(JSON.stringify({ ...RECORD, exclusive: ['vram'] }), 'imperium-4242')).not.toHaveProperty('exclusive')
+  expect(parseExternalHolder(`${ok}${' '.repeat(5_000)}`, 'imperium-4242')).toBeNull()
+  expect(parseExternalHolder('[]', 'imperium-4242')).toBeNull()
+})
+
+test('withoutExternal: takes the external grants out of the readings, never below 0', () => {
+  const d = { mem: { vram: { used: 14_000, total: 24_576 }, ram: { used: 500, total: 32_768 } }, load: { gpu: 10 } }
+  expect(withoutExternal(d, { vram: MIB, ram: 900 })).toEqual({ mem: { vram: { used: 1_600, total: 24_576 }, ram: { used: 0, total: 32_768 } }, load: { gpu: 10 } })
+})

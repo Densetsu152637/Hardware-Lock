@@ -13,6 +13,7 @@ import { scanLeases } from './leasefs'
 import type { V2 } from './ledgerguard'
 import { READ_SAMPLE_WINDOWS, diskLoads, parseDiskstats, parseWindowsSample } from './diskload'
 import type { RawDisks } from './diskload'
+import { externalUsage, withoutExternal } from './external'
 import { baselinesAfter, floorsAfter, isFresh, liveReading, parseSamples, probeOf } from './samples'
 import type { Derived, Probe, Samples } from './samples'
 import type { Ctx } from './state'
@@ -113,15 +114,15 @@ async function writeSamples($: EngineInterface, v: V2, s: Samples): Promise<void
 }
 
 /** The full grants of the active leases per resource and their ids (a read, no reclaim). */
-async function activeGrants(c: Ctx, $: EngineInterface, v: V2, caps: Readonly<Record<string, Capacity>>, now: number): Promise<{ grants: Usage; ids: string[] }> {
+async function activeGrants(c: Ctx, $: EngineInterface, v: V2, caps: Readonly<Record<string, Capacity>>, now: number): Promise<{ grants: Usage; ids: string[]; external: Usage }> {
   const scan = await scanLeases(c, $, v, now, false)
-  if (scan.kind === 'failed') return { grants: {}, ids: [] }
+  if (scan.kind === 'failed') return { grants: {}, ids: [], external: {} }
   const grants = scan.active.map(e => leaseUsage(e.lease, caps)).reduce<Usage>((sum, u) => {
     const out = { ...sum }
     for (const [id, n] of Object.entries(u)) out[id] = (out[id] ?? 0) + n
     return out
   }, {})
-  return { grants, ids: scan.active.map(e => e.lease.leaseId) }
+  return { grants, ids: scan.active.map(e => e.lease.leaseId), external: externalUsage(scan.active.map(e => e.lease)) }
 }
 
 /** The probes a measurement answered, from what it found. */
@@ -143,9 +144,12 @@ export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: Read
   const answered = answeredOf(m.derived)
   for (const p of answered) c.s.probesWorked.add(p)
   for (const id of [...Object.keys(m.derived.mem), ...Object.keys(m.derived.load)]) c.s.measuredIds.add(id)
+  // A resident model an external holder declares is a grant, not outside use: the baseline and the idle floor see the machine without it.
+  const outside = withoutExternal(m.derived, active.external)
+  const ownGrants = Object.fromEntries(Object.entries(active.grants).map(([id, n]) => [id, Math.max(n - (active.external[id] ?? 0), 0)]))
   const released = (prev?.leaseIds ?? []).filter(id => !active.ids.includes(id))
   const fresh: Samples = {
-    at: now, derived: m.derived, baseline: baselinesAfter(prev?.baseline ?? {}, m.derived, active.grants, prev?.floor ?? {}), floor: floorsAfter(prev?.floor ?? {}, m.derived, active.grants), probes: answered, leaseIds: active.ids, released,
+    at: now, derived: m.derived, baseline: baselinesAfter(prev?.baseline ?? {}, outside, ownGrants, prev?.floor ?? {}), floor: floorsAfter(prev?.floor ?? {}, outside, ownGrants), probes: answered, leaseIds: active.ids, released,
     ...(prev ? { prevAt: prev.at } : {}), ...(Object.keys(m.raw).length > 0 ? { raw: m.raw, rawAt: m.rawAt } : prev?.raw ? { raw: prev.raw, rawAt: prev.rawAt } : {}),
     ...(m.peaks ? { peaks: m.peaks } : {}), ...(m.listed ?? prev?.listed ? { listed: m.listed ?? prev?.listed } : {}), ...(m.cpuRaw ? { cpuRaw: m.cpuRaw } : {}),
   }

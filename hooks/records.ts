@@ -48,7 +48,7 @@ export type Waiter = {
 }
 
 /** How a lease is used: by one command, kept for a background command, taken with the tool, or reserved for a waiter. */
-export type LeaseKind = 'command' | 'background' | 'tool' | 'reservation'
+export type LeaseKind = 'command' | 'background' | 'tool' | 'reservation' | 'external'
 
 /** The record of one weighted lease (`v2/leases/<dir>/lease.json`): what one job holds of each resource. */
 export type Lease = {
@@ -85,7 +85,7 @@ export type Lease = {
 
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const str = (v: unknown): v is string => typeof v === 'string'
-const LEASE_KINDS: readonly string[] = ['command', 'background', 'tool', 'reservation']
+const LEASE_KINDS: readonly string[] = ['command', 'background', 'tool', 'reservation', 'external']
 
 /** The JSON object of `text`, read as named fields; null when it is not JSON or not an object. */
 const fieldsOfJson = (text: string): ReadonlyMap<string, unknown> | null => {
@@ -206,4 +206,4 @@ export const parseLease = (text: string): Lease | null => {
 }
 
 /** A lease kind from its checked text. */
-const leaseKindOf = (k: string): LeaseKind => (k === 'background' ? 'background' : k === 'tool' ? 'tool' : k === 'reservation' ? 'reservation' : 'command')
+const leaseKindOf = (k: string): LeaseKind => (k === 'background' ? 'background' : k === 'tool' ? 'tool' : k === 'reservation' ? 'reservation' : k === 'external' ? 'external' : 'command')
