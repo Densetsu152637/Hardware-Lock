@@ -16,6 +16,11 @@ export type LiveReading = {
   total: number; used: number; baseline: number; margin: number
   /** CPU: measured outside use up to this much is noise and counts as none (load averages and instantaneous CPU % are noisy). */
   noise?: number
+  /**
+   * A load (cpu, disk, GPU compute) rather than memory: outside use is what the fresh reading shows beyond the active
+   * grants, with no sticky baseline (overcommit there only slows jobs, so a lease's past overuse must not hold waiters out).
+   */
+  load?: boolean
 }
 
 /** Why a resource refused a request. */
@@ -45,14 +50,16 @@ export const ledgerUsed = (leases: readonly Lease[], caps: Readonly<Record<strin
 export const exclusiveIds = (leases: readonly Lease[]): Set<string> => new Set(leases.flatMap(l => l.exclusive))
 
 /**
- * The outside use of a measured resource, estimated (not bounded): what is used beyond the active grants, or the baseline
- * measured with no lease on it, whichever is larger. Outside growth during a lease is booked to the leases until it
- * shows above the baseline (section 2a's residual risk).
+ * The outside use of a measured resource, estimated (not bounded). Memory: what is used beyond the active grants, or the
+ * outside baseline, whichever is larger (outside growth during a lease is booked to the leases until it shows above the
+ * baseline: section 2a's residual risk). A load: what the fresh reading shows beyond the active grants, never below 0.
  */
-export const outsideOf = (r: LiveReading, activeGrants: number): number => Math.max(r.baseline, r.used - activeGrants)
+export const outsideOf = (r: LiveReading, activeGrants: number): number =>
+  r.load ? Math.max(r.used - activeGrants, 0) : Math.max(r.baseline, r.used - activeGrants)
 
-/** What the active leases are estimated to use now: measured use above the baseline, at most their grants. */
-export const realizedOf = (r: LiveReading, activeGrants: number): number => Math.min(Math.max(r.used - r.baseline, 0), activeGrants)
+/** What the active leases are estimated to use now, at most their grants: measured use above the baseline (memory) or the measured use (a load). */
+export const realizedOf = (r: LiveReading, activeGrants: number): number =>
+  Math.min(Math.max(r.load ? r.used : r.used - r.baseline, 0), activeGrants)
 
 /** Everything one fit is judged against. */
 export type FitInput = {
@@ -64,6 +71,11 @@ export type FitInput = {
   caps: Readonly<Record<string, Capacity>>
   /** Readings of the measured resources that have one; a resource without one is judged on the ledger alone. */
   live: Readonly<Record<string, LiveReading>>
+  /**
+   * The grants of the active leases that were already active when the readings were taken: a load subtracts only these
+   * from its reading (a grant committed after it is not in it, and counts in full on top). Absent: none.
+   */
+  sampled?: Readonly<Usage>
 }
 
 /** One resource's shortfall under the ledger clause, or null when it fits. */
@@ -86,7 +98,7 @@ const liveShort = (id: string, f: FitInput): Shortfall | null => {
   const active = f.used[id] ?? 0
   const sum = active + (f.claimed[id] ?? 0)
   const need = f.req.amounts[id] ?? 0
-  const outside = Math.max(outsideOf(r, active) - (r.noise ?? 0), 0)
+  const outside = Math.max(outsideOf(r, r.load ? Math.min(f.sampled?.[id] ?? 0, active) : active) - (r.noise ?? 0), 0)
   const room = r.total - r.margin - outside - sum
   return need <= room ? null : { id, reason: 'live', need, free: Math.max(Math.floor(room), 0) }
 }
@@ -107,16 +119,28 @@ export const largestFit = (lo: number, hi: number, fitsAt: (j: number) => boolea
   return null
 }
 
-/** How fast the outside baseline follows the measurement over intervals with no active lease. */
+/** How fast the outside baseline follows use beyond the active grants, sample by sample. */
 export const BASELINE_ALPHA = 0.3
 
 /**
  * The next outside baseline of a measured resource: raised at once whenever use beyond the active grants exceeds it,
- * and moved toward the measurement (EWMA) over an interval with no active lease on it; otherwise unchanged.
+ * else moved by EWMA toward that use (never below `floor`), also while leases are active: a lease that once used beyond
+ * its grant must not keep the baseline up for as long as any lease runs. Memory passes its idle floor (see nextFloor), so
+ * a lease using less than its grant cannot pull the baseline under the outside use measured with no lease (A4).
  */
-export const nextBaseline = (prev: number | undefined, used: number, activeGrants: number): number => {
-  const beyond = used - activeGrants
-  if (prev === undefined) return Math.max(beyond, 0)
-  if (beyond > prev) return beyond
-  return activeGrants === 0 ? prev + BASELINE_ALPHA * (used - prev) : prev
+export const nextBaseline = (prev: number | undefined, used: number, activeGrants: number, floor = 0): number => {
+  const beyond = Math.max(used - activeGrants, 0)
+  if (prev === undefined || beyond > prev) return beyond
+  return prev + BASELINE_ALPHA * (Math.max(beyond, floor) - prev)
+}
+
+/**
+ * The next idle floor of a memory resource: the outside use measured with no active lease on it (EWMA), unchanged while
+ * one is active (use beyond the grants then mixes outside use with the leases' under- or overuse), and never above the
+ * measured use.
+ */
+export const nextFloor = (prev: number | undefined, used: number, activeGrants: number): number | undefined => {
+  const next = activeGrants > 0 ? prev : prev === undefined ? Math.max(used, 0) : prev + BASELINE_ALPHA * (used - prev)
+  // Outside use can never exceed what is used in all: shrunk outside use cannot hold waiters out while leases run.
+  return next === undefined ? undefined : Math.min(next, Math.max(used, 0))
 }

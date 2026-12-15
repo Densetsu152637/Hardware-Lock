@@ -1,6 +1,6 @@
 import type { Jiffies, Memory } from './resources'
 import type { Peak, RawDisks } from './diskload'
-import { nextBaseline } from './ledger'
+import { nextBaseline, nextFloor } from './ledger'
 import type { LiveReading, Usage } from './ledger'
 import { kindOfId } from './demand'
 
@@ -21,6 +21,8 @@ export type Samples = {
   at: number
   derived: Derived
   baseline: Record<string, number>
+  /** Memory: the outside use measured with no lease on it, under which the baseline never decays. */
+  floor?: Record<string, number>
   probes: Probe[]
   /** Raw disk counters for the next delta. */
   raw?: RawDisks
@@ -94,6 +96,7 @@ export const parseSamples = (text: string): Samples | null => {
       at,
       derived: { mem: memories(d.get('mem')), load: numbers(d.get('load')), readShare: numbers(d.get('readShare')) },
       baseline: numbers(f.get('baseline')),
+      ...(f.has('floor') ? { floor: numbers(f.get('floor')) } : {}),
       probes: Array.isArray(probes) ? probes.filter((p): p is Probe => typeof p === 'string' && PROBES.includes(p)) : [],
       ...(rawOf(f.get('raw')) ? { raw: rawOf(f.get('raw')) } : {}),
       ...(typeof rawAt === 'number' ? { rawAt } : {}),
@@ -116,14 +119,22 @@ export const probeOf = (id: string): Probe | undefined => {
 /** The measured use of `id` in a sample: memory used (MiB) or load (units); undefined when not measured. */
 export const usedIn = (d: Derived, id: string): number | undefined => d.mem[id]?.used ?? d.load[id]
 
-/** The baselines after a sample: each measured resource's moved by its use and the active grants on it. */
-export const baselinesAfter = (prev: Readonly<Record<string, number>>, d: Derived, grants: Readonly<Usage>): Record<string, number> => {
+/** The baselines after a sample: each measured resource's moved by its use and the active grants on it, memory never under its idle floor. */
+export const baselinesAfter = (prev: Readonly<Record<string, number>>, d: Derived, grants: Readonly<Usage>, floors: Readonly<Record<string, number>> = {}): Record<string, number> => {
   const ids = [...new Set([...Object.keys(d.mem), ...Object.keys(d.load)])]
   return { ...prev, ...Object.fromEntries(ids.flatMap(id => {
     const used = usedIn(d, id)
-    return used === undefined ? [] : [[id, nextBaseline(prev[id], used, grants[id] ?? 0)]]
+    return used === undefined ? [] : [[id, nextBaseline(prev[id], used, grants[id] ?? 0, d.mem[id] ? floors[id] ?? 0 : 0)]]
   })) }
 }
+
+/** The memory idle floors after a sample: moved only where no lease is active (nextFloor). */
+export const floorsAfter = (prev: Readonly<Record<string, number>>, d: Derived, grants: Readonly<Usage>): Record<string, number> => ({
+  ...prev, ...Object.fromEntries(Object.entries(d.mem).flatMap(([id, m]) => {
+    const next = nextFloor(prev[id], m.used, grants[id] ?? 0)
+    return next === undefined ? [] : [[id, next]]
+  })),
+})
 
 /** What the live clause needs of one resource beyond the sample: its total (memory) or ceiling (load) and its margin. */
 export type Bound = { total: number; margin: number; /** CPU: outside use up to this counts as none (noisy readings). */ noise?: number }
@@ -132,7 +143,10 @@ export type Bound = { total: number; margin: number; /** CPU: outside use up to 
 export const liveReading = (s: Samples, id: string, bound: Bound): LiveReading | undefined => {
   const used = usedIn(s.derived, id)
   if (used === undefined) return undefined
-  return { total: bound.total, used, baseline: s.baseline[id] ?? Math.max(used, 0), margin: bound.margin, ...(bound.noise !== undefined ? { noise: bound.noise } : {}) }
+  return {
+    total: bound.total, used, baseline: s.baseline[id] ?? Math.max(used, 0), margin: bound.margin,
+    ...(bound.noise !== undefined ? { noise: bound.noise } : {}), ...(s.derived.mem[id] === undefined ? { load: true } : {}),
+  }
 }
 
 /** Whether a sample taken at `at` is fresh enough for the live clause at `now`. */
