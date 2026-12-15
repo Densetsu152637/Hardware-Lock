@@ -379,11 +379,14 @@ kind: command|background|tool|reservation, reservedUntil, shared, acquiredAt, ex
 - Each bridge `r` on which this session holds a lease (N3): read the record. Refresh it, keeping its token, only if it is
   a v2 bridge less than 60 s old, then read the token back. Otherwise write nothing. If the record is a 0.3 owner, the
   session's leases on `r` are reported lost, and their jobs overlap as in the README's "races that remain".
-- An **aging** bridge (60 s or older, whatever its age, as long as it is still a v2 bridge with the token this session
-  last saw) is renewed by the holder's own heartbeat: it takes the guard, re-checks the bridge's token, renames the
-  bridge to a unique tombstone, `mkdir`s a fresh one with a new token, and releases the guard. A bridge therefore never
-  goes stale under a running v2 job just because no admission happened. If the guard cannot be had in this heartbeat,
-  the holder retries at the next one, and two misses still leave 60 s before 0.3 judges the bridge stale.
+- An **aging** bridge (60 s or older but still under `STALE_MS` = 120 s, and still a v2 bridge with the token this
+  session last saw) is renewed by the holder's own heartbeat: it takes the guard, re-checks the bridge's token and age,
+  renames the bridge to a unique tombstone, `mkdir`s a fresh one with a new token, and releases the guard. A bridge
+  therefore never goes stale under a running v2 job just because no admission happened. If the guard cannot be had in
+  this heartbeat, the holder retries at the next one; at the 15 s heartbeat, two misses still leave 30 s before 0.3
+  judges the bridge stale. A bridge already at or past `STALE_MS` is never renamed by v2: from then on 0.3 may take it
+  over between a token check and a rename, so v2 follows the 0.3 protocol for it (treats it as stale, reports the lease
+  on `r` as lost, and re-admits through the guard), never tombstoning a lock 0.3 may now own.
 
 **Release**: rename the lease directory away; no guard is needed, because this only frees capacity. Then, best effort,
 take the guard to update profiles and remove bridges (N4):
