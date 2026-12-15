@@ -4,7 +4,9 @@ import { holderText } from './logic'
 import type { Layout, Who } from './logic'
 import { readingsLine, resolveResources } from './resources'
 import { exists, messageOf } from './io'
-import { layout, releaseLock, resLayout } from './lockfs'
+import { layout, readOwner, releaseLock, resLayout } from './lockfs'
+import { isBridge } from './bridge'
+import { breakLeases } from './leasetool'
 import { detectDisks, sessionCwd, validIds } from './probes'
 import { openPane, setStatus } from './panelive'
 import { stopHeartbeatIfIdle } from './holds'
@@ -36,9 +38,13 @@ async function breakVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<stri
   const r = rest.length > 0 ? resolveResources(rest, c.s.disks, await sessionCwd(c, $), l.isWindows) : { ids: validIds(c), unknown: [] as string[] }
   if (r.unknown.length > 0) return `Unknown resource(s): ${r.unknown.join(', ')}.`
   const cleared: string[] = []
+  const leases = c.cfg.lockModel === 'leases'
+  if (leases) cleared.push(...(await breakLeases(c, $, r.ids)).map(id => `leases on ${id}`))
   for (const id of r.ids) {
     const rl = resLayout(l, id)
     if (!(await exists($, rl.lock))) continue
+    // In lease mode a bridge goes with its leases (tidied inside the guard), never by itself.
+    if (leases && isBridge(await readOwner($, rl.owner))) continue
     for (const h of [...c.s.holds.values()].filter(x => x.id === id)) c.s.holds.delete(holdKey(h.who, id))
     if (await releaseLock($, rl)) cleared.push(id)
   }

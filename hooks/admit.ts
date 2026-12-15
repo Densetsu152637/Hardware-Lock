@@ -1,0 +1,123 @@
+import type { EngineInterface } from 'claude-code'
+
+import type { Layout, Who } from './logic'
+import type { Amount, Lease, Owner } from './records'
+import { resLayout, snapshot } from './lockfs'
+import { holderOf, legacyHolder } from './judge'
+import { v2Of } from './ledgerguard'
+import { sweepV2 } from './leasefs'
+import { fits, largestFit, ledgerUsed } from './ledger'
+import type { Fit, LiveReading, Request, Shortfall, Usage } from './ledger'
+import { admitStep } from './admitcore'
+import type { Decided, LeaseInfo, LockHeld, StepResult } from './admitcore'
+import { BRIDGE_SESSION, bridgeIdsFor, ensureBridge } from './bridge'
+import type { BridgeRef } from './bridge'
+import { capacitiesFor } from './machine'
+import { liveFor } from './sampler'
+import { planOf } from './plan'
+import type { Plan, Want } from './plan'
+import type { Capacity } from './capacity'
+import type { Ctx } from './state'
+
+// One admission in lease mode (docs/semaphores.md section 7): outside the guard, the 0.1.x lock, the capacities, fresh
+// readings, the 0.3 locks and the absent bridges; then the serial step decides against the ledger and the live clause.
+
+/** What an admission asks: the owner, the resource ids its job needs, what it wants of them, the lease's fields, the deadline and a lease it replaces. */
+export type AdmitAsk = { who: Who; ids: readonly string[]; want: Want; info: Omit<LeaseInfo, 'class'> & { class?: string }; deadline: number; replaces?: string; claimed?: Usage }
+
+/** What an admission came to. */
+export type AdmitResult =
+  | { ok: true; name: string; lease: Lease; bridges: BridgeRef[]; ledgerOnly: string[] }
+  /** Refused: the shortfalls, the leases active then (holders), and 0.3 or 0.1 locks that refused it. */
+  | { ok: false; kind: 'refused'; short: Shortfall[]; active: Lease[]; locks: LockHeld[]; caps: Record<string, Capacity>; fitsWith?: number; asked: Record<string, Amount> }
+  /** Not decided now: no guard in time, a lease unreadable, or a reading missing; the owner may queue. */
+  | { ok: false; kind: 'busy'; why: string; waiting?: string[]; asked?: Record<string, Amount> }
+
+/** The live 0.3 locks (not bridges) on `ids`: each counts as the whole resource. */
+async function lockedByOld(c: Ctx, $: EngineInterface, l: Layout, ids: readonly string[], now: number): Promise<{ id: string; holder: Owner }[]> {
+  const out: { id: string; holder: Owner }[] = []
+  for (const id of ids) {
+    const holder = holderOf(c, await snapshot($, resLayout(l, id)), now)
+    if (holder && holder.sessionId !== BRIDGE_SESSION) out.push({ id, holder })
+  }
+  return out
+}
+
+/** Pre-creates the bridges of absent locks outside the guard, to shorten the critical section. The ones it made. */
+async function precreate(c: Ctx, $: EngineInterface, l: Layout, ids: readonly string[], holders: string): Promise<BridgeRef[]> {
+  const made: BridgeRef[] = []
+  for (const id of ids) {
+    if ((await snapshot($, resLayout(l, id))).exists) continue
+    const step = await ensureBridge(c, $, l, id, holders, false)
+    if (step.ok && step.created) made.push(step.ref)
+  }
+  return made
+}
+
+/** The fit of a plan against the active leases: fixed, or the largest elastic count that fits (with the request it gives). */
+const decideWith = (plan: Plan, f: { used: Usage; claimed: Usage; caps: Record<string, Capacity>; live: Record<string, LiveReading> }): { fit: Fit; req?: Request; jobs?: number } => {
+  const check = (req: Request) => fits({ req, used: f.used, claimed: f.claimed, caps: f.caps, live: f.live })
+  if (plan.elastic) {
+    const { lo, hi, at } = plan.elastic
+    const j = largestFit(lo, hi, n => check(at(n)).ok)
+    return j === null ? { fit: check(at(lo)) } : { fit: { ok: true }, req: at(j), jobs: j }
+  }
+  const req = plan.fixed ?? { amounts: {}, exclusive: [] }
+  return { fit: check(req), req }
+}
+
+/** The largest count of an elastic plan that fits beside `active` on the ledger alone, for a refusal's advice. */
+const fitsWithOf = (plan: Plan, used: Usage, caps: Record<string, Capacity>): number | undefined => {
+  if (!plan.elastic) return undefined
+  const { at } = plan.elastic
+  return largestFit(1, plan.elastic.hi, n => fits({ req: at(n), used, claimed: {}, caps, live: {} }).ok) ?? undefined
+}
+
+/** The holders a bridge names for 0.3 sessions: this lease's owner. */
+const holdersText = (who: Who, hardware: string): string => `session ${who.sessionId}${who.agentId ? ` (agent ${who.agentId})` : ''}: ${hardware}`
+
+/** What a plan asks of each resource (an elastic one at its smallest count), as a waiter records it: 'all' for an exclusive resource. */
+export const askedOf = (plan: Plan): Record<string, Amount> => {
+  const req = plan.fixed ?? plan.elastic?.at(plan.elastic.lo) ?? { amounts: {}, exclusive: [] }
+  return Object.fromEntries(Object.entries(req.amounts).map(([id, n]): [string, Amount] => [id, req.exclusive.includes(id) ? 'all' : n]))
+}
+
+/** The admission's answer from its serial step. */
+const answerOf = (step: StepResult, plan: Plan, caps: Record<string, Capacity>, ledgerOnly: string[], locks: LockHeld[]): AdmitResult => {
+  const asked = askedOf(plan)
+  if (step.ok) return { ok: true, name: step.name, lease: step.lease, bridges: step.bridges, ledgerOnly }
+  if (step.kind === 'busy') return { ok: false, kind: 'busy', why: step.why, asked }
+  if (step.kind === 'locked') return { ok: false, kind: 'refused', short: [], active: [], locks: step.held, caps, asked }
+  const active = step.active.map(e => e.lease)
+  return { ok: false, kind: 'refused', short: step.short, active, locks, caps, asked, fitsWith: fitsWithOf(plan, ledgerUsed(active, caps, locks.map(x => x.id)), caps) }
+}
+
+/**
+ * Admits a lease for `ask` (docs/semaphores.md section 7, steps 1-9): a live 0.1.x lock refuses everything; the ledger
+ * and live clauses decide inside the guard; the 0.3 locks of its resources are bridged. Never throws.
+ */
+export async function admit(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk): Promise<AdmitResult> {
+  const v = v2Of(l)
+  const now = await $.clock.now()
+  await sweepV2($, v, now)
+  const caps = await capacitiesFor(c, $, l, ask.ids)
+  const plan = planOf(ask.want, ask.ids, caps)
+  const legacy = await legacyHolder(c, $, l)
+  if (legacy) return { ok: false, kind: 'refused', short: [], active: [], locks: plan.ids.map(id => ({ id, holder: legacy })), caps, asked: askedOf(plan) }
+  const inputs = await liveFor(c, $, v, plan.ids, caps)
+  if (inputs.waiting.length > 0) return { ok: false, kind: 'busy', why: 'waiting for a reading', waiting: inputs.waiting, asked: askedOf(plan) }
+  const old = await lockedByOld(c, $, l, plan.ids, now)
+  const locks: LockHeld[] = old.map(o => ({ id: o.id, holder: o.holder }))
+  const bridgeIds = bridgeIdsFor(plan.ids)
+  const holders = holdersText(ask.who, ask.info.hardware)
+  const precreated = await precreate(c, $, l, bridgeIds, holders)
+  const decide = (active: readonly Lease[]): Decided => {
+    const used = ledgerUsed(active, caps, old.map(o => o.id))
+    const d = decideWith(plan, { used, claimed: ask.claimed ?? {}, caps, live: inputs.live })
+    if (!d.fit.ok || !d.req) return { ok: false, short: d.fit.ok ? [] : d.fit.short }
+    return { ok: true, grant: { amounts: d.req.amounts, exclusive: [...d.req.exclusive], ...(d.jobs !== undefined ? { jobs: d.jobs } : {}) } }
+  }
+  const info: LeaseInfo = { ...ask.info, class: ask.info.class ?? plan.cls }
+  const step = await admitStep(c, $, v, { who: ask.who, deadline: ask.deadline, info, bridgeIds, holders, precreated, ...(ask.replaces ? { replaces: ask.replaces } : {}) }, decide)
+  return answerOf(step, plan, caps, inputs.ledgerOnly, locks)
+}

@@ -4,6 +4,10 @@ import { ownerKeyOf } from './logic'
 import type { Layout, Who } from './logic'
 import { compileRules } from './resources'
 import type { Disk, Readings, Rules, Thresholds } from './resources'
+import type { Amount, Lease } from './records'
+import type { MachineInfo } from './capacity'
+import { DEFAULT_SHARES } from './demand'
+import type { Shares } from './demand'
 
 // Hardware Lock: machine-wide leases for the resources heavy local jobs compete for: cpu, ram, gpu, vram, attached
 // devices, and each physical disk. A lease is a directory created exclusively, so exactly one owner wins; its holder
@@ -46,8 +50,14 @@ export type Hold = {
   reservedUntil: number
 }
 
+/**
+ * One lease this session holds in lease mode: its directory under `v2/leases`, its record as last written, the commands
+ * using it, whether it is kept past them (tool, background job, reservation), and the 0.3 locks it bridges.
+ */
+export type LeaseHold = { name: string; who: Who; lease: Lease; refs: number; pinned: boolean; bridges: string[] }
+
 /** One owner of this session in line for a set. This record, not the file, says what it waits for and since when. */
-export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; agentName?: string }
+export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount> }
 
 /** Runs work one item at a time, in the order asked; a failed item does not stop the next. */
 const makeQueue = () => {
@@ -89,6 +99,16 @@ export const freshState = () => ({
   detection: null as Promise<void> | null,
   /** Lease mode: the ledger guard record this process last saw held by another, and when it first saw it unchanged. */
   guardSeen: null as { key: string; firstSeen: number } | null,
+  /** Lease mode: this session's leases, by lease id. */
+  leases: new Map<string, LeaseHold>(),
+  /** Lease mode: the token this session last saw on each bridge it relies on, by resource id. */
+  bridgeTokens: new Map<string, string>(),
+  /** Lease mode: the machine's cores, RAM and GPUs, when read (and when a failed read may be tried again). */
+  machine: null as { at: number; info: MachineInfo; complete: boolean } | null,
+  /** Lease mode: the probes (ram, vram, disk, gpu) that have answered in this session: one that never did counts as absent. */
+  probesWorked: new Set<string>(),
+  /** Lease mode: the lease heartbeat timer. */
+  leaseBeat: null as Timer | null,
 })
 
 /** The state of this session's locks, waits, timers and machine readings. */
@@ -102,7 +122,27 @@ export type Config = {
   invalid: string[]
   lockRoot: string
   th: Thresholds
+  /** How resources are held: 0.3 mutexes, or weighted leases in a guarded ledger. */
+  lockModel: LockModel
+  /** The `capacity` option: an amount per resource id replacing the detected one. */
+  capacity: Record<string, number>
+  /** The default share of a names-only tool acquire. */
+  shares: Shares
+  /** Rewrite a build command without a job count to the count that fits (off by default). */
+  adjustJobs: boolean
+  /** The disk load ceiling, percent. */
+  diskMaxUtil: number
+  /** The GPU compute ceiling, percent. */
+  gpuMaxUtil: number
+  /** Learn per-workload profiles from measurements. */
+  learn: boolean
 }
+
+/** How resources are held: `mutex` (0.3 locks, a 0.3 client) or `leases` (weighted leases, 0.4). */
+export type LockModel = 'mutex' | 'leases'
+
+/** The lease-mode options when the options do not set them (the user's decisions). */
+export const LEASE_DEFAULTS = { lockModel: 'mutex' as LockModel, diskMaxUtil: 95, gpuMaxUtil: 100, adjustJobs: false, learn: true }
 
 /** The live locks pane: its refresh timer, and whether a refresh runs now or is asked for again. */
 export type PaneState = { timer: Timer | null; busy: boolean; again: boolean }
@@ -133,6 +173,13 @@ export const newCtx = (): Ctx => ({
     invalid: [],
     lockRoot: '',
     th: { ...DEFAULT_THRESHOLDS },
+    lockModel: LEASE_DEFAULTS.lockModel,
+    capacity: {},
+    shares: { ...DEFAULT_SHARES },
+    adjustJobs: LEASE_DEFAULTS.adjustJobs,
+    diskMaxUtil: LEASE_DEFAULTS.diskMaxUtil,
+    gpuMaxUtil: LEASE_DEFAULTS.gpuMaxUtil,
+    learn: LEASE_DEFAULTS.learn,
   },
   layoutCache: null,
   agentNames: new Map<string, string>(),

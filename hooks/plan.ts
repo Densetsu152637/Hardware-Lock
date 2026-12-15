@@ -1,0 +1,80 @@
+import { amountsAt, defaultJobs, kindOfId, maxAmount, shareOf } from './demand'
+import type { Kind, RuleDemand, Shares } from './demand'
+import { capacityIn } from './capacity'
+import type { Capacity } from './capacity'
+import type { Amount } from './records'
+import type { Request } from './ledger'
+
+// Turning what a job wants into the request an admission checks: the demand of its rules (priors, parallelism) or the
+// amounts of a tool call (exact, default share, exclusive), mapped onto resource ids and capped at capacity. Pure.
+
+/** What a job wants: the demands of its matched rules, or a tool call's amounts (the rest of its ids at the default share, or all exclusive). */
+export type Want =
+  | { kind: 'rules'; demands: readonly RuleDemand[]; adjustJobs: boolean }
+  | { kind: 'tool'; amounts: Readonly<Record<string, Amount>>; exclusive: boolean; shares: Readonly<Shares> }
+
+/** A request ready for the ledger: fixed, or elastic in the parallelism `j` from `lo` to `hi` (the largest that fits wins). */
+export type Plan = { ids: string[]; cls: string; fixed?: Request; elastic?: { lo: number; hi: number; at: (j: number) => Request } }
+
+/** The ids a demand kind stands for among the command's ids: its disks, its GPU (GPU 0 unless named), or the kind itself. */
+export const idsOfKind = (kind: Kind, ids: readonly string[]): string[] => {
+  const own = ids.filter(id => kindOfId(id) === kind)
+  if (own.length > 0) return own
+  return kind === 'disk' ? [] : [kind]
+}
+
+/** An amount per id as a ledger request: 'all' and resources degraded to a mutex become exclusive; numbers are capped at capacity. */
+export const requestOf = (amounts: Readonly<Record<string, Amount>>, caps: Readonly<Record<string, Capacity>>): Request => {
+  const entries = Object.entries(amounts)
+  const exclusive = entries.filter(([id, a]) => a === 'all' || capacityIn(caps, id).mutex).map(([id]) => id)
+  return {
+    exclusive,
+    amounts: Object.fromEntries(entries.map(([id, a]) => {
+      const cap = capacityIn(caps, id).cap
+      return [id, a === 'all' || exclusive.includes(id) ? cap : Math.min(Math.max(Math.ceil(a), 1), cap)]
+    })),
+  }
+}
+
+/** Whether adjustJobs may choose the count of a demand: on, adjustable, and no count given. */
+const choosable = (d: RuleDemand): boolean => d.jobs !== undefined && d.jobs.adjustable && d.jobs.ask.kind === 'default'
+
+/** The amounts per id of the rules run at `j` (a rule adjustJobs may size at `j`, every other at its own count): the largest per id. */
+const rulesAt = (demands: readonly RuleDemand[], ids: readonly string[], cores: number, j: number | undefined): Record<string, Amount> =>
+  demands.reduce<Record<string, Amount>>((acc, d) => {
+    const at = j !== undefined && choosable(d) ? j : d.jobs ? defaultJobs(d.jobs, cores) : 1
+    const kinds = amountsAt(d, at, cores)
+    const out = { ...acc }
+    for (const [kind, a] of Object.entries(kinds)) {
+      const k = kindOfId(kind)
+      if (k === undefined || a === undefined) continue
+      for (const id of idsOfKind(k, ids)) out[id] = maxAmount(out[id], a)
+    }
+    return out
+  }, {})
+
+/**
+ * The plan of a job that needs `ids`. Rules: each rule's prior at its parallelism; with adjustJobs on and no count given,
+ * elastic in [max(2, cores/4), cores]. A tool call: its amounts, the rest of its ids at the default share (or whole
+ * when exclusive). Undetected resources (mutexes) are taken whole, as in 0.3.
+ */
+export const planOf = (want: Want, ids: readonly string[], caps: Readonly<Record<string, Capacity>>): Plan => {
+  const cpu = capacityIn(caps, 'cpu')
+  const cores = cpu.mutex ? 1 : cpu.cap
+  if (want.kind === 'tool') {
+    const amounts: Record<string, Amount> = Object.fromEntries([...new Set([...ids, ...Object.keys(want.amounts)])].map(id => {
+      const given = want.amounts[id]
+      return [id, given ?? (want.exclusive ? 'all' : shareOf(id, capacityIn(caps, id), want.shares))]
+    }))
+    return { ids: Object.keys(amounts).sort(), cls: '', fixed: requestOf(amounts, caps) }
+  }
+  const cls = [...new Set(want.demands.map(d => d.cls))].join('+')
+  const fixedAmounts = rulesAt(want.demands, ids, cores, undefined)
+  const all = [...new Set([...ids, ...Object.keys(fixedAmounts)])].sort()
+  const withIds = (a: Record<string, Amount>): Record<string, Amount> => ({ ...Object.fromEntries(all.map(id => [id, 'all' as Amount])), ...a })
+  if (want.adjustJobs && want.demands.some(choosable) && !cpu.mutex) {
+    const lo = Math.min(Math.max(2, Math.floor(cores / 4)), cores)
+    return { ids: all, cls, elastic: { lo, hi: cores, at: j => requestOf(withIds(rulesAt(want.demands, ids, cores, j)), caps) } }
+  }
+  return { ids: all, cls, fixed: requestOf(withIds(fixedAmounts), caps) }
+}

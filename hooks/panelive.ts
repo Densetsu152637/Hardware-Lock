@@ -21,7 +21,7 @@ const PANE_REFRESH_MS = 5_000
 /** Shows what this session holds or waits for in the status line, and redraws the pane. */
 export function setStatus(c: Ctx, $: EngineInterface) {
   try {
-    const mine = [...c.s.holds.values()].filter(h => h.pinned || h.refs > 0).map(h => h.id)
+    const mine = [...[...c.s.holds.values()].filter(h => h.pinned || h.refs > 0).map(h => h.id), ...[...c.s.leases.values()].flatMap(h => Object.keys(h.lease.amounts))]
     const waiting = [...c.s.waits.values()].flatMap(w => w.resources)
     $.ui.status(mine.length > 0 ? `🔒 Hardware lock held: ${sortIds(mine).join(', ')}` : waiting.length > 0 ? `⏳ Waiting for hardware lock: ${sortIds(waiting).join(', ')}` : undefined)
   } catch { /* no status line on this surface */ }

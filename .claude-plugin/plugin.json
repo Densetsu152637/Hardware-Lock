@@ -44,13 +44,13 @@
     "minFreeRamPercent": {
       "type": "string",
       "title": "Load check: minimum free RAM (%)",
-      "description": "A locked job that needs RAM gets a note when less than this percentage of RAM is free. Advisory: the job still runs.",
+      "description": "mutex mode: a locked job that needs RAM gets a note when less than this percentage of RAM is free (advisory). Lease mode: the RAM kept free by admission (an enforced margin; the RAM capacity also keeps at least 2 GiB back).",
       "default": "10"
     },
     "minFreeVramMiB": {
       "type": "string",
       "title": "Load check: minimum free VRAM (MiB)",
-      "description": "A locked job that needs the GPU gets a note when the fullest GPU has less than this much memory free (read with nvidia-smi when present). Advisory.",
+      "description": "mutex mode: a locked job that needs the GPU gets a note when the fullest GPU has less than this much memory free (advisory). Lease mode: the VRAM kept free on each GPU by admission (an enforced margin).",
       "default": "1024"
     },
     "maxCpuPercent": {
@@ -58,6 +58,60 @@
       "title": "Load check: maximum CPU load (%)",
       "description": "A locked job that needs the CPU gets a note when the CPU is busier than this. Advisory.",
       "default": "90"
+    },
+    "lockModel": {
+      "type": "string",
+      "title": "Lock model",
+      "description": "leases: weighted leases in a guarded ledger (0.4): jobs share cpu, ram, each GPU's memory and compute, and each disk's load while their amounts fit, admitted one at a time machine-wide. mutex: every resource is one lock, as in 0.3 (a 0.3 client; the rollback). Mixed sessions exclude each other correctly.",
+      "default": "mutex",
+      "options": [
+        "leases",
+        "mutex"
+      ]
+    },
+    "capacity": {
+      "type": "string",
+      "title": "Lease mode: capacity overrides",
+      "description": "A JSON object replacing the detected capacity of any resource id, in its unit: {\"cpu\": 12, \"ram\": 24576, \"disk-2\": 100, \"gpu\": 100} (cpu in logical cores, ram and vram in MiB, gpu and disk in load units of 100). Empty: detected.",
+      "default": ""
+    },
+    "defaultShares": {
+      "type": "string",
+      "title": "Lease mode: default share of a names-only acquire",
+      "description": "A JSON object with any of cpu (cores), ram, vram, gpu, disk (percent of capacity): what hardware_lock acquire takes of each named resource when it gives no amounts and no exclusive. Default: cpu 1 core, ram and vram 25 %, gpu compute 50 %, disk 25 %; a device is always whole.",
+      "default": ""
+    },
+    "adjustJobs": {
+      "type": "string",
+      "title": "Lease mode: adjust build job counts",
+      "description": "on: a cargo, make, ninja or cmake build with no job count is rewritten to the largest count that fits now (the permission prompt sees the rewritten command, which can break an allow rule). off: commands run as written; a refusal suggests a -j that fits.",
+      "default": "off",
+      "options": [
+        "on",
+        "off"
+      ]
+    },
+    "diskMaxUtil": {
+      "type": "string",
+      "title": "Lease mode: disk load ceiling (%)",
+      "description": "Each disk is 100 load units; admission keeps measured load plus grants under this ceiling.",
+      "default": "95"
+    },
+    "gpuMaxUtil": {
+      "type": "string",
+      "title": "Lease mode: GPU compute ceiling (%)",
+      "description": "Each GPU's compute is 100 load units; admission keeps measured use plus grants under this ceiling.",
+      "default": "100"
+    },
+    "learn": {
+      "type": "string",
+      "title": "Lease mode: learn workload profiles",
+      "description": "on: estimates follow measurements of completed runs on this machine (after 3 runs, bounded); off: the static priors apply.",
+      "default": "on",
+      "options": [
+        "on",
+        "off"
+      ]
     }
   },
   "homepage": "https://github.com/Densetsu152637/Hardware-Lock",

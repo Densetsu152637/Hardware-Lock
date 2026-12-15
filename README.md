@@ -147,6 +147,17 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `leasefs.ts` | Lease mode: leases on disk (commit by rename, settled reads, reclaim, heartbeat record, sweep). |
 | `admitcore.ts` | Lease mode: one admission's serial step inside the guard (scan, decide, commit, recheck). |
 | `bridge.ts` | Lease mode: bridge records in the 0.3 lock directories while leases hold a resource. |
+| `machine.ts` | Lease mode: reading the machine's cores, RAM and GPUs once per session; the session's capacities. |
+| `samples.ts` | Lease mode: the machine-wide samples file, freshness, baselines and live readings (pure). |
+| `sampler.ts` | Lease mode: taking samples outside the guard (RAM, GPU memory and compute) and the live inputs of a request. |
+| `plan.ts` | Lease mode: a job's demand or a tool call's amounts as a ledger request (elastic, shares, exclusive). |
+| `admit.ts` | Lease mode: one admission (0.1 lock, readings, 0.3 locks, bridges, the serial step). |
+| `leasehold.ts` | Lease mode: this session's leases: cover, heartbeat (records and bridges), release and shrink. |
+| `leaseclaim.ts` | Lease mode: a command's lease or the tool lease that covers it; the tool's own lease. |
+| `leaseguard.ts` | Lease mode: the shell guard's path. |
+| `leasetool.ts` | Lease mode: the tool's acquire and release, and `/hwlock break` of leases. |
+| `leaseviews.ts` | Lease mode: refusals and holders as the texts and answers show them. |
+| `shelljob.ts` | What both shell guard paths share: the job, refusal text and queueing, advisory notes. |
 | `capacity.ts` | Lease mode: the capacity of each resource and reading the machine's cores and memory. |
 
 ### Manual two-session smoke check (Windows)

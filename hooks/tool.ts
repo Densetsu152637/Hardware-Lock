@@ -17,6 +17,7 @@ import { leaveQueueFor, leaveQueueOnRelease, queueWithin, stopPoll } from './wai
 import type { QueueAsk } from './waiting'
 import { answer, heldAnswer, statusAnswer, toolInputOf, whoOf } from './toolviews'
 import type { ToolAnswer, ToolInput } from './toolviews'
+import { acquireLeased, releaseLeasesFor } from './leasetool'
 import { holdKey } from './state'
 import type { Ctx, Hold, Look } from './state'
 
@@ -81,7 +82,10 @@ async function acquiredAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, 
 async function acquire(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ms = ACQUIRE_WAIT_MS): Promise<ToolAnswer> {
   const want = await wanted(c, $, input)
   if (want.unknown.length > 0) return answer({ acquired: false, error: `unknown resource(s): ${want.unknown.join(', ')}`, resources: validIds(c), note: 'Use resource ids (cpu, ram, gpu, vram, device, disk-<id>), or aliases such as "disk:D:" or "disk" (the disk of the working directory).' })
-  if (want.ids.length === 0) return answer({ acquired: false, error: 'name the resources to acquire', resources: validIds(c) })
+  const leases = c.cfg.lockModel === 'leases'
+  const amountIds = leases && typeof input.amounts === 'object' && input.amounts !== null ? Object.keys(input.amounts) : []
+  if (want.ids.length === 0 && amountIds.length === 0) return answer({ acquired: false, error: 'name the resources to acquire', resources: validIds(c) })
+  if (leases) return acquireLeased(c, $, who, input, want.ids, takeInfoOf(who, input, want.ids.length > 0 ? want.ids : amountIds), ms)
   const l = await layout(c, $)
   const info = takeInfoOf(who, input, want.ids)
   const res = await within<SetResult>($, ms, abandoned => acquirePinned(c, $, who, want.ids, { ...info, abandoned }), {
@@ -137,6 +141,7 @@ const problemOf = (id: string, outcome: ReleaseOutcome): string | undefined => {
  * @throws when the lock folder or the working directory cannot be had
  */
 export async function releaseFor(c: Ctx, $: EngineInterface, who: Who, named: string[]): Promise<ReleaseReport> {
+  if (c.cfg.lockModel === 'leases') return releaseLeasesFor(c, $, who, named)
   // The main loop frees its subagents' locks too; a subagent frees only its own.
   const mine = () => [...c.s.holds.values()].filter(h => (who.agentId ? ownerKeyOf(h.who) === ownerKeyOf(who) : h.who.sessionId === who.sessionId))
   const asked = named.length > 0 ? await pickNamed(c, $, mine(), named) : null

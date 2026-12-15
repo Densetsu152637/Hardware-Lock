@@ -18,12 +18,19 @@ import type { Ctx, Look } from './state'
 /** The fields of a hardware_lock call, as the model sent them: each is checked where it is read. */
 export type ToolInput = {
   action?: unknown; resources?: unknown; hardware?: unknown; reason?: unknown; expectedMinutes?: unknown; shareWithSubagents?: unknown
+  /** Lease mode: exact amounts per resource id (a number in its unit, or "all"). */
+  amounts?: unknown
+  /** Lease mode: take every named resource whole (as 0.3 did). */
+  exclusive?: unknown
 }
 
 /** The fields of a hardware_lock call, read by name with no assumption about their types. */
 export const toolInputOf = (e: object): ToolInput => {
   const f = fieldsOf(e)
-  return { action: f.get('action'), resources: f.get('resources'), hardware: f.get('hardware'), reason: f.get('reason'), expectedMinutes: f.get('expectedMinutes'), shareWithSubagents: f.get('shareWithSubagents') }
+  return {
+    action: f.get('action'), resources: f.get('resources'), hardware: f.get('hardware'), reason: f.get('reason'), expectedMinutes: f.get('expectedMinutes'),
+    shareWithSubagents: f.get('shareWithSubagents'), amounts: f.get('amounts'), exclusive: f.get('exclusive'),
+  }
 }
 
 /** The tool's answer to the model: `value` as JSON. */
@@ -60,7 +67,7 @@ export async function heldAnswer($: EngineInterface, look: Look, who: Who, ids: 
   const ahead = await placeInLine($, look, ids, who)
   return answer({
     acquired: false,
-    holders: held.map(h => h.holder ? holderView(h.resource, h.holder, look.now) : { resource: h.resource, queuedFor: { sessionId: h.queuedFor?.sessionId, agentId: h.queuedFor?.agentId || undefined, reason: h.queuedFor?.reason } }),
+    holders: held.map(h => h.holder ? { ...holderView(h.resource, h.holder, look.now), ...(h.note ? { note: h.note } : {}) } : h.note ? { resource: h.resource, note: h.note } : { resource: h.resource, queuedFor: { sessionId: h.queuedFor?.sessionId, agentId: h.queuedFor?.agentId || undefined, reason: h.queuedFor?.reason } }),
     queued: true,
     waitersAhead: Math.max(ahead, 0),
     note: 'Nothing was taken (all of the resources or none). Do other ready work meanwhile. This session is queued and will be told when all of them are free; do not poll and do not run the heavy command.',
@@ -115,6 +122,8 @@ export const TOOL_SCHEMA = {
     reason: { type: 'string', description: 'acquire: what the run is, a short sentence (shown to waiting sessions).' },
     expectedMinutes: { type: 'number', minimum: 1, description: `acquire: how long you expect to hold it, in minutes (default ${DEFAULT_EXPECTED_MIN}).` },
     shareWithSubagents: { type: 'boolean', description: 'acquire, main loop only: its subagents are covered by these locks too (default: each agent owns its own).' },
+    amounts: { type: 'object', additionalProperties: { anyOf: [{ type: 'number', exclusiveMinimum: 0 }, { type: 'string', enum: ['all'] }] }, description: 'acquire, lease mode: exact amounts per resource id in its unit (cpu cores, ram/vram MiB, gpu/disk load units of 100), or "all"; resources not listed take the default share.' },
+    exclusive: { type: 'boolean', description: 'acquire, lease mode: take every named resource whole, as 0.3 did (default: a share).' },
   },
   required: ['action'],
 }
