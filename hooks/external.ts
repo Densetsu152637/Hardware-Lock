@@ -152,6 +152,9 @@ async function holderAlive(c: Ctx, $: EngineInterface, v: V2, h: ExternalHolder,
   if (h.procStartedAt !== undefined && seen.startedAt !== undefined) {
     if (Math.abs(seen.startedAt - h.procStartedAt) > START_SLACK_MS) return false
     c.s.externalChecked.set(key, now)
+  } else if (withStart && v.isWindows) {
+    // The start time could not be read (access denied): the image alone is trusted for a while, not PowerShell run every scan.
+    c.s.externalChecked.set(key, now)
   }
   return true
 }

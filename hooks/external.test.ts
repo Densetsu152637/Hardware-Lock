@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { HOME_POSIX, bash, lock, rig, runCommand, shell } from './harness'
 import type { World } from './harness'
-import { LEASES, leaseAs, machineIs, v2Dir } from './leaserig'
+import { LEASES, leaseAs, leasesOn, machineIs, v2Dir } from './leaserig'
 import { parseExternalHolder, withoutExternal } from './external'
 
 // External holders: a record in `v2/external/<id>.json` counts as a lease while its process runs, and goes with it.
@@ -100,6 +100,72 @@ for (const [name, opts] of [['Windows', {}], ['posix', { home: HOME_POSIX }]] as
     expect(w.files.has(path)).toBe(true)
   })
 }
+
+const startReads = (w: World): number => w.ran.filter(r => r.includes('StartTime')).length
+
+test('external: a verified start time is not read again for ten minutes, and is read again after', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  holderAs(w, { image: 'llama-server', procStartedAt: w.clock.now() - 3_600_000 })
+  w.pidStarts.set(PID, w.clock.now() - 3_600_000)
+  await lock($, { action: 'status' })
+  await lock($, { action: 'status' })
+  expect(startReads(w)).toBe(1)
+  await w.clock.advance(11 * 60_000)
+  await lock($, { action: 'status' })
+  expect(startReads(w)).toBe(2)
+})
+
+test('external: a start time that cannot be read is not retried at every scan, and the image alone keeps the holder', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  const path = holderAs(w, { image: 'llama-server', procStartedAt: w.clock.now() - 3_600_000 })
+  await lock($, { action: 'status' })
+  await lock($, { action: 'status' })
+  await lock($, { action: 'status' })
+  expect(startReads(w)).toBe(1)
+  expect(w.files.has(path)).toBe(true)
+})
+
+test('external: a start time off by more than ten seconds is a reused pid; one within ten seconds is not', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  const started = w.clock.now() - 3_600_000
+  w.pidStarts.set(PID, started)
+  const path = holderAs(w, { image: 'llama-server', procStartedAt: started + 9_000 })
+  await lock($, { action: 'status' })
+  expect(w.files.has(path)).toBe(true)
+  holderAs(w, { image: 'llama-server', procStartedAt: started + 11_000 })
+  expect((await lock($, { action: 'acquire', amounts: { gpu: 10 }, reason: 'x' })).acquired).toBe(true)
+  expect(w.files.has(path)).toBe(false)
+})
+
+/** One npm build with a link-like spike, measured with a resident model's memory (`resident` MiB) under it. */
+async function spikyRun($: Parameters<typeof lock>[0], w: World, resident: number): Promise<number> {
+  const used = (extra: number): void => machineIs(w, 16, 32_768, 2_048 + resident + extra)
+  const started = bash($, 'npm run build', 'Bash', { run_in_background: true })
+  await w.clock.advance(3_000)
+  await started
+  const granted = Number(leasesOn(w).find(l => l.lease.kind !== 'external')?.lease.amounts.ram)
+  used(512)
+  await w.clock.advance(150_000)
+  used(4_096)
+  await w.clock.advance(17_000)
+  used(512)
+  await w.clock.advance(133_000)
+  used(0)
+  await lock($, { action: 'release' })
+  await w.clock.advance(20_000)
+  return granted
+}
+
+test('external: a resident model that declares ram does not stop RAM peak learning', { ...LEASES, timeoutMs: 40_000 }, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048 + 3_000)
+  holderAs(w, { amounts: { ram: 3_000 } })
+  const grants = []
+  for (let i = 0; i < 4; i++) grants.push(await spikyRun($, w, 3_000))
+  expect(grants.slice(0, 3)).toEqual([2_048, 2_048, 2_048])
+  expect(grants[3]).toBe(Math.ceil(2_048 * 2 * 1.2))
+})
 
 test('external: records that are not valid are ignored and never deleted', LEASES, async ($, on) => {
   const w = await resident($, on)
