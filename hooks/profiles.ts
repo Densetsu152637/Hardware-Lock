@@ -5,11 +5,8 @@ import type { Lease } from './records'
 // (solo: full samples; shared: raise-only), the run value at release (the peak for RAM, the p90 otherwise), the EWMA
 // factor over the static prior, the estimate with its floor, and the bounded store. Pure.
 
-/**
- * One profile entry: the factor over the prior (EWMA), how many runs it has learned from, when, the disk read share, and
- * for RAM `s: 'peak'`, marking a factor learned from peak use (0.4.3); RAM entries without it were learned from the p90.
- */
-export type Entry = { f: number; n: number; at: number; r?: number; s?: 'peak' }
+/** One profile entry: the factor over the prior (EWMA), how many runs it has learned from, when, and the disk read share. */
+export type Entry = { f: number; n: number; at: number; r?: number }
 
 /** The store (`v2/profiles.json`). */
 export type Profiles = { v: 1; entries: Record<string, Entry> }
@@ -38,11 +35,17 @@ export const emptyProfiles = (): Profiles => ({ v: 1, entries: {} })
  */
 export const learnsPeak = (id: string): boolean => kindOfId(id) === 'ram'
 
-/** The key of a class on a resource. */
-export const profileKey = (cls: string, id: string): string => `${cls}|${id}`
+/** Suffix of a key learned from peaks (0.4.3): `cargo|ram@peak`. A 0.4.2 session keeps such entries but never reads them. */
+const PEAK_SUFFIX = '@peak'
 
-/** The resource id of a profile key (read after the last `|`). */
-const idOfKey = (key: string): string => key.slice(key.lastIndexOf('|') + 1)
+/** The key of a class on a resource: `class|id`, with `@peak` for a resource that learns peaks. */
+export const profileKey = (cls: string, id: string): string => `${cls}|${id}${learnsPeak(id) ? PEAK_SUFFIX : ''}`
+
+/** Whether a stored key is current: a peak-learning resource's key without `@peak` was learned from the p90 (before 0.4.3). */
+const isCurrentKey = (key: string): boolean => {
+  const id = key.slice(key.lastIndexOf('|') + 1)
+  return id.endsWith(PEAK_SUFFIX) || !learnsPeak(id)
+}
 
 /** Reads the store's text; a corrupt or foreign file reads as empty (and is rewritten by the next update). Never throws. */
 export const parseProfiles = (text: string): Profiles => {
@@ -55,11 +58,11 @@ export const parseProfiles = (text: string): Profiles => {
     return { v: 1, entries: Object.fromEntries(Object.entries(entries).flatMap(([k, e]) => {
       if (e === null || typeof e !== 'object') return []
       const m = new Map(Object.entries(e))
-      const fv = m.get('f'), n = m.get('n'), at = m.get('at'), r = m.get('r'), peak = m.get('s') === 'peak'
+      const fv = m.get('f'), n = m.get('n'), at = m.get('at'), r = m.get('r')
       if (typeof fv !== 'number' || !(fv > 0) || typeof n !== 'number' || typeof at !== 'number') return []
       // A RAM entry learned from the p90 (before 0.4.3) is dropped: its class starts again from the prior.
-      if (learnsPeak(idOfKey(k)) && !peak) return []
-      return [[k, { f: fv, n, at, ...(typeof r === 'number' ? { r } : {}), ...(peak ? { s: 'peak' as const } : {}) }]]
+      if (!isCurrentKey(k)) return []
+      return [[k, { f: fv, n, at, ...(typeof r === 'number' ? { r } : {}) }]]
     })) }
   } catch { return emptyProfiles() }
 }
@@ -116,8 +119,7 @@ export const learned = (p: Profiles, run: Run, now: number): Profiles => {
   if (was && run.raiseOnly && run.factor <= was.f) return p
   const f = was ? was.f + PROFILE_ALPHA * (run.factor - was.f) : run.factor
   const r = run.readShare === undefined ? was?.r : was?.r === undefined ? run.readShare : was.r + PROFILE_ALPHA * (run.readShare - was.r)
-  const peak = learnsPeak(idOfKey(run.key))
-  const entry: Entry = { f, n: (was?.n ?? 0) + 1, at: now, ...(r !== undefined ? { r } : {}), ...(peak ? { s: 'peak' as const } : {}) }
+  const entry: Entry = { f, n: (was?.n ?? 0) + 1, at: now, ...(r !== undefined ? { r } : {}) }
   const all = Object.entries({ ...p.entries, [run.key]: entry }).sort((a, b) => b[1].at - a[1].at).slice(0, MAX_ENTRIES)
   return { v: 1, entries: Object.fromEntries(all) }
 }

@@ -64,9 +64,17 @@ async function oldLockOn(c: Ctx, $: EngineInterface, v: V2, id: string, now: num
 }
 
 /**
+ * Whether the leases a sample saw are all still active: one released since is missing from the scan, so its use would
+ * be booked to the leases left (a shared interval judged solo). The next sample lists it as released; until then the
+ * interval is skipped. A sample without `leaseIds` (written before 0.4.0) is taken as intact.
+ */
+export const intervalIntact = (sampled: readonly string[] | undefined, active: readonly string[]): boolean =>
+  (sampled ?? []).every(id => active.includes(id))
+
+/**
  * Attributes the last sample interval to this session's leases (learning on): per resource, a solo interval gives a full
  * sample, a shared one a raise-only sample when measured use exceeds the estimates. An interval with a release in it,
- * or one a lease did not cover whole, is skipped. Never throws.
+ * or one a lease did not cover whole, or one whose leases are no longer all active, is skipped. Never throws.
  */
 export async function attributeLeases(c: Ctx, $: EngineInterface, v: V2): Promise<void> {
   if (!c.cfg.learn || c.s.leases.size === 0) return
@@ -74,7 +82,7 @@ export async function attributeLeases(c: Ctx, $: EngineInterface, v: V2): Promis
   if (!s || s.prevAt === undefined || (s.released ?? []).length > 0) return
   const prevAt = s.prevAt
   const scan = await scanLeases(c, $, v, s.at, false)
-  if (scan.kind === 'failed') return
+  if (scan.kind === 'failed' || !intervalIntact(s.leaseIds, scan.active.map(e => e.lease.leaseId))) return
   for (const h of c.s.leases.values()) {
     const t = tracksOf(c, h)
     if (h.lease.acquiredAt > prevAt || s.at <= t.lastAt) continue

@@ -198,7 +198,7 @@ async function beatLeases(c: Ctx, $: EngineInterface) {
  * learning only at the 30 s heartbeat saw about one in four, and a RAM run learns its peak, which falls between them.
  */
 async function learnTick(c: Ctx, $: EngineInterface) {
-  if (c.s.ended || c.s.leases.size === 0) return
+  if (c.s.ended || c.s.leases.size === 0 || !c.cfg.learn) return
   try { await attributeLeases(c, $, v2Of(await layout(c, $))) } catch { /* the next tick tries again */ }
 }
 
@@ -209,7 +209,7 @@ async function learnTick(c: Ctx, $: EngineInterface) {
 export function ensureLeaseBeat(c: Ctx, $: EngineInterface) {
   if (c.s.ended) return
   if (!c.s.leaseBeat) c.s.leaseBeat = $.clock.every(HEARTBEAT_MS, () => { void serial(c, () => beatLeases(c, $)).catch(() => undefined) })
-  if (!c.s.learnBeat && c.cfg.learn) c.s.learnBeat = $.clock.every(SAMPLE_EVERY_MS, () => { void serial(c, () => learnTick(c, $)).catch(() => undefined) })
+  if (!c.s.learnBeat) c.s.learnBeat = $.clock.every(SAMPLE_EVERY_MS, () => { void serial(c, () => learnTick(c, $)).catch(() => undefined) })
 }
 
 /** The session ends: each lease's directory is renamed away once (no guard, no retry); tombstones and bridges are left to others. Never throws. */
