@@ -29,6 +29,8 @@ export type V2 = {
   guard: string
   tmp: string
   leases: string
+  /** Holder records of programs that are not Claude sessions (see external.ts). */
+  external: string
   samples: string
   profiles: string
   isWindows: boolean
@@ -37,7 +39,7 @@ export type V2 = {
 /** The lease-mode folders under a lock root. */
 export const v2Of = (l: Layout): V2 => {
   const root = `${l.root}/v2`
-  return { base: l, root, guard: `${root}/guard`, tmp: `${root}/tmp`, leases: `${root}/leases`, samples: `${root}/samples.json`, profiles: `${root}/profiles.json`, isWindows: l.isWindows }
+  return { base: l, root, guard: `${root}/guard`, tmp: `${root}/tmp`, leases: `${root}/leases`, external: `${root}/external`, samples: `${root}/samples.json`, profiles: `${root}/profiles.json`, isWindows: l.isWindows }
 }
 
 /** The guard as a lock layout: its directory and record, with temp files and tombstones in `v2/`. */

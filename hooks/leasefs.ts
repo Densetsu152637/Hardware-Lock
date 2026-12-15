@@ -7,6 +7,7 @@ import type { Lease } from './records'
 import { exists, listDir, mtimeOf, pause, presence, rand, readText, retry, run } from './io'
 import { sweepTombs } from './lockfs'
 import { canJudge } from './judge'
+import { scanExternal } from './external'
 import type { V2 } from './ledgerguard'
 import type { Ctx } from './state'
 
@@ -103,9 +104,15 @@ async function judgeEntry(c: Ctx, $: EngineInterface, v: V2, name: string, now: 
 
 /**
  * Lists the leases and reads each record with settled retries; `reclaim` true moves away the stale and the record-less
- * ones (inside the guard only). Never throws.
+ * ones (inside the guard only). The external holders whose process runs count as leases too (see external.ts). Never throws.
  */
 export async function scanLeases(c: Ctx, $: EngineInterface, v: V2, now: number, reclaim: boolean): Promise<LeaseScan> {
+  const own = await scanLeaseDirs(c, $, v, now, reclaim)
+  if (own.kind === 'failed') return own
+  return { ...own, active: [...own.active, ...(await scanExternal(c, $, v, now, reclaim))] }
+}
+
+async function scanLeaseDirs(c: Ctx, $: EngineInterface, v: V2, now: number, reclaim: boolean): Promise<LeaseScan> {
   const listed = await listDir($, v.leases)
   if (!listed) return (await presence($, v.leases)) === false ? { kind: 'read', active: [], busy: false } : { kind: 'failed' }
   const names = listed.filter(e => e.kind === 'dir').map(e => e.name).sort()

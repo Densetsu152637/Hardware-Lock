@@ -15,6 +15,7 @@ import { acquireLease } from './leaseclaim'
 import type { LeaseRefusal } from './leaseclaim'
 import { leaseIds, releaseLease, shrinkLease, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
 import { v2Of } from './ledgerguard'
+import { EXTERNAL_PREFIX, removeExternal } from './external'
 import { removeLeaseDir, scanLeases } from './leasefs'
 import { heldViewsOf } from './leaseviews'
 import { askedOf } from './admit'
@@ -130,7 +131,8 @@ export async function breakLeases(c: Ctx, $: EngineInterface, ids: readonly stri
   const hit = scan.active.filter(e => Object.keys(e.lease.amounts).some(id => ids.includes(id)))
   const broken: string[] = []
   for (const e of hit) {
-    if (await removeLeaseDir($, v, e.name, 'break')) broken.push(...Object.keys(e.lease.amounts))
+    const gone = e.lease.kind === 'external' ? await removeExternal($, v, e.name.slice(EXTERNAL_PREFIX.length)) : await removeLeaseDir($, v, e.name, 'break')
+    if (gone) broken.push(...Object.keys(e.lease.amounts))
     c.s.leases.delete(e.lease.leaseId)
   }
   stopLeaseBeatIfIdle(c)

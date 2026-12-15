@@ -24,6 +24,12 @@ export type World = {
   dirs: Map<string, number>
   /** Every argv the mod ran, in order, as a joined string. */
   ran: string[]
+  /** The process ids that run (external holders' liveness checks); a pid not in it is gone. `pidCheckFails` makes the check itself fail. */
+  pids: Set<number>
+  /** Each running pid's image (default llama-server.exe) and start time (mock ms; unset: unknown). */
+  pidImages: Map<number, string>
+  pidStarts: Map<number, number>
+  pidCheckFails: boolean
   /** The agents `$.agent.list()` answers. */
   agents: Array<{ id: string; status: string; description?: string; type?: string }>
   /** Every process the mod starts takes this long (mock time): a slow session chain. */
@@ -100,7 +106,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   mock.store(on)
   const root = opts.lockRoot ? norm(opts.lockRoot) : `${norm(home)}/.claude/hardware-lock`
   const w: World = {
-    clock, session, files: new Map(), dirs: new Map(), ran: [], sent: [], agents: [], slowProcess: 0, submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
+    clock, session, files: new Map(), dirs: new Map(), ran: [], sent: [], agents: [], slowProcess: 0, pids: new Set(), pidImages: new Map(), pidStarts: new Map(), pidCheckFails: false, submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
     root, locks: `${root}/locks`, lock: `${root}/locks/cpu`, owner: `${root}/locks/cpu/owner.json`, waiters: `${root}/waiters`,
     cwd: opts.cwd ?? (home.includes('\\') ? 'C:/Projects/app' : '/home/me/app'),
     answers: { disks: DISKS_JSON, readings: READINGS_OK, nvidia: null, lsblk: null, nproc: '8', machine: MACHINE_OK, gpus: null, perf: null },
@@ -170,6 +176,22 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
     const res = (exitCode: number) => ({ value: { exitCode, stdout: '', stderr: exitCode ? 'failed' : '' } }) as never
     const answered = (text: string | null) => ({ value: { exitCode: text === null ? 1 : 0, stdout: text ?? '', stderr: '' } }) as never
     const joined = argv.join(' ')
+    if (argv[0] === 'powershell' && joined.includes('StartTime')) {
+      const pid = Number(/-Id (\d+)/.exec(joined)?.[1])
+      const at = w.pidStarts.get(pid)
+      return at === undefined || w.pidCheckFails ? res(1) : answered(String(at))
+    }
+    if (argv[0] === 'tasklist' || argv[0] === 'ps') {
+      const pid = argv[0] === 'tasklist' ? Number(/PID eq (\d+)/.exec(joined)?.[1]) : Number(argv[2])
+      if (w.pidCheckFails) return res(2)
+      const image = w.pidImages.get(pid) ?? 'llama-server.exe'
+      if (argv[0] === 'tasklist') return answered(w.pids.has(pid) ? `"${image}","${pid}","Console","1","10,000 K"` : 'INFO: No tasks are running which match the specified criteria.')
+      if (!w.pids.has(pid)) return res(1)
+      const start = w.pidStarts.get(pid)
+      const secs = Math.max(Math.round((clock.now() - (start ?? clock.now())) / 1000), 0)
+      return answered(`${image.replace(/\.exe$/, '')} ${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}
+`)
+    }
     if (argv[0] === 'powershell') return answered(joined.includes('Get-PhysicalDisk') ? w.answers.disks : joined.includes('NumberOfLogicalProcessors') ? w.answers.machine : joined.includes('PerfDisk') ? (w.perfAt ? w.perfAt(clock.now()) : w.answers.perf ? (w.answers.perf.length > 1 ? w.answers.perf.shift() ?? null : w.answers.perf[0] ?? null) : w.answers.readings) : joined.includes('Win32_OperatingSystem') ? w.answers.readings : null)
     if (argv[0] === 'nvidia-smi') return answered(joined.includes('index,utilization.gpu') ? w.answers.gpus : w.answers.nvidia)
     if (argv[0] === 'lsblk') return answered(w.answers.lsblk)

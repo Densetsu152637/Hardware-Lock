@@ -70,6 +70,24 @@ A resource whose capacity is not detected (no `nvidia-smi`, an unknown OS) falls
 
 **On disk**, under the lock root: `v2/guard/` (the ledger guard, stale after 10 s), `v2/leases/<owner>-<ms>-<rand>/lease.json` (built in `v2/tmp/` and committed by renaming the directory), `v2/samples.json`, `v2/profiles.json`. While a lease holds a resource, its 0.3 lock directory `locks/<id>` holds a **bridge** record (`sessionId: hardware-lock-v2`, label `shared leases (0.4)`), so 0.3 sessions see it held; a lease on GPU 0 bridges both `gpu` and `vram`. Leases heartbeat every 30 s and are reclaimed after 2 minutes without one.
 
+## External holders
+
+A program that is not a Claude session can hold hardware in lease mode: Imperium's model runtime keeps a model resident in VRAM between sessions, and without a record the lock sees that memory only as unexplained outside use. The holder writes one JSON file, `<lock folder>/v2/external/<id>.json` (the lock folder is `~/.claude/hardware-lock`, or the `lockRoot` option):
+
+```json
+{ "v": 1, "id": "imperium-4242", "pid": 4242, "hardware": "imperium runtime: qwen3-coder-30b resident",
+  "reason": "model loaded; agents on it ask for gpu compute only", "amounts": { "vram": 12400, "ram": 600 }, "acquiredAt": 1766000000000,
+  "image": "llama-server.exe", "procStartedAt": 1765999990000 }
+```
+
+- **Written whole.** Write a temp file in the same folder (not ending in `.json`) and rename it onto the final name, so the lock never reads half a record. Rewrite it the same way to change the amounts; delete it to release. The file name must be `<id>.json` with the same `id` (`A-Za-z0-9_-`, at most 64 characters), at most 4 KiB.
+- **Keyed to a process.** `pid` is the process whose life the holding lasts (for a model, its server). Optional `image` (its image name) and `procStartedAt` (its start time, ms since the epoch) bind the record to that process and not to the number: the lock checks the pid, the image and the start time (within 10 s) on every scan (`tasklist` on Windows, `ps -p -o comm= -o etime=` elsewhere; on Windows the start time is read with PowerShell once per record per 10 minutes). A pid that is gone, runs another image or started at another time is a reused pid: the record is deleted by the next admission, so a crash never strands capacity. If the check itself cannot run, the holder is kept. Without `image` and `procStartedAt` only the pid is checked, and a reused pid keeps a stale record alive. The writer should delete its record when it stops and clear its old ones when it starts.
+- **A lease, not a lock.** `amounts` are in each resource's unit (`vram`, `ram` in MiB; `gpu` and `disk-<id>` in load units of 100). No `exclusive`, no heartbeat: the record counts in full while the process runs. It appears in `/hwlock status`, the tool's `status` and the pane under its `hardware` label, held by no session, so no session releases it; `/hwlock break <resource>` deletes it.
+- **Not outside use.** The measured memory of an external holder's amount is taken out of the outside baseline and the idle floor, so it is held out once (as a grant), not twice (as a grant and as unexplained use).
+- **Local, same user.** The folder is under the user's home like every other record of the lock; an entry is a number per resource id (at most 16 ids, each above 0 and at most 1e9) and a live pid, so it can claim no more than any process of the user could already claim with a lease record. Invalid records are ignored and never deleted.
+
+**Agents on a resident model ask for gpu compute only.** A job that runs on a model an external holder keeps resident takes `gpu` (load units, for example `amounts: { "gpu": 50 }`) and not `vram`: the model's memory is already granted to its holder, and asking for it again counts it twice and queues the job behind the idle model. Take `vram` only for memory the job itself adds (a second model the runtime does not hold). The shell guard's own classes (`vllm serve`, `llama-bench`, training) still take `vram` for their own processes.
+
 ## Options
 
 Set in the plugin's settings.
