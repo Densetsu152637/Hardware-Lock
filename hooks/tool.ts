@@ -14,7 +14,7 @@ import type { ReleaseOutcome } from './holds'
 import { acquirePinned, busy } from './acquire-set'
 import type { SetResult } from './acquire-set'
 import type { TakeInfo } from './take'
-import { leaveQueueFor, queueWithin, stopPoll } from './waiting'
+import { leaveQueueFor, leaveQueueOnRelease, queueWithin, stopPoll } from './waiting'
 import type { QueueAsk } from './waiting'
 import { holdKey, minutesOf } from './state'
 import type { Ctx, Hold, Look } from './state'
@@ -150,11 +150,11 @@ async function acquire(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, m
   return heldAnswer($, look, who, want.ids, res.held)
 }
 
-/** What a release did: the ids freed, the ones it could not free and why, or why nothing was looked at. */
-export type ReleaseReport = { released: string[]; problems: string[]; error?: string }
+/** What a release did: the ids freed, why others were not, whether the owner left the queue, or an error for an unknown name. */
+export type ReleaseReport = { released: string[]; problems: string[]; leftQueue: boolean; error?: string }
 
 /** The holds a release is to free and the named ids it cannot, or an error for an unknown name. */
-type Picked = { targets: Hold[]; problems: string[] } | { error: string }
+type Picked = { targets: Hold[]; problems: string[]; ids: string[] } | { error: string }
 
 /** The holds of `mine` that `named` (ids or aliases) names; one not held, or in use by a command, is a problem instead. */
 async function pickNamed(c: Ctx, $: EngineInterface, mine: readonly Hold[], named: string[]): Promise<Picked> {
@@ -164,7 +164,7 @@ async function pickNamed(c: Ctx, $: EngineInterface, mine: readonly Hold[], name
     const h = mine.find(x => x.id === id)
     return !h ? { problem: `${id}: not held by this owner` } : !h.pinned ? { problem: `${id}: ${IN_USE}` } : { target: h }
   })
-  return { targets: picks.flatMap(p => (p.target ? [p.target] : [])), problems: picks.flatMap(p => (p.problem ? [p.problem] : [])) }
+  return { targets: picks.flatMap(p => (p.target ? [p.target] : [])), problems: picks.flatMap(p => (p.problem ? [p.problem] : [])), ids: r.ids }
 }
 
 /** Why a release of `id` did not free it, or undefined when it did. */
@@ -179,22 +179,31 @@ const problemOf = (id: string, outcome: ReleaseOutcome): string | undefined => {
 
 /**
  * Frees the locks `who` took on purpose: those `named` (ids or aliases), or all of them. The main loop frees its
- * subagents' too. A lock a running command uses is not freed now: it goes when that command ends. Updates the status line.
+ * subagents' too. A lock a running command uses is not freed now: it goes when that command ends. `who` also leaves the
+ * queue (see leaveQueueOnRelease), so it is not later woken for hardware it gave up. Updates the status line.
  * @returns what was released and what was not, or an error for an unknown resource name
  * @throws when the lock folder or the working directory cannot be had
  */
 export async function releaseFor(c: Ctx, $: EngineInterface, who: Who, named: string[]): Promise<ReleaseReport> {
   // The main loop frees its subagents' locks too; a subagent frees only its own.
-  const mine = [...c.s.holds.values()].filter(h => (who.agentId ? ownerKeyOf(h.who) === ownerKeyOf(who) : h.who.sessionId === who.sessionId))
-  const picked = named.length > 0 ? await pickNamed(c, $, mine, named) : { targets: mine.filter(h => h.pinned), problems: [] }
-  if ('error' in picked) return { released: [], problems: [], error: picked.error }
+  const mine = () => [...c.s.holds.values()].filter(h => (who.agentId ? ownerKeyOf(h.who) === ownerKeyOf(who) : h.who.sessionId === who.sessionId))
+  const asked = named.length > 0 ? await pickNamed(c, $, mine(), named) : null
+  if (asked && 'error' in asked) return { released: [], problems: [], leftQueue: false, error: asked.error }
+  // Out of the queue before anything is freed, so a poll between the two cannot reserve for an owner giving up.
+  const look = { l: await layout(c, $), now: await $.clock.now() }
+  const left = await leaveQueueOnRelease(c, $, look, who, asked ? asked.ids : null)
+    .then(isLeft => ({ isLeft, problem: [] as string[] }), (err: unknown) => ({ isLeft: false, problem: [`the queue entry could not be removed (${messageOf(err)})`] }))
+  // The holds are listed only now: a reservation a poll made while the queue entry was being removed is freed too.
+  const picked = named.length > 0 ? await pickNamed(c, $, mine(), named) : { targets: mine().filter(h => h.pinned), problems: [], ids: [] }
+  if ('error' in picked) return { released: [], problems: [...left.problem], leftQueue: left.isLeft, error: picked.error }
   // One release at a time, in order, on the lock chain.
   const outcomes: { id: string; outcome: ReleaseOutcome }[] = []
   for (const h of picked.targets) outcomes.push({ id: h.id, outcome: await releaseHold(c, $, h, { kind: 'on-purpose' }) })
   setStatus(c, $)
   return {
     released: outcomes.filter(o => o.outcome === 'released').map(o => o.id),
-    problems: [...picked.problems, ...outcomes.flatMap(o => problemOf(o.id, o.outcome) ?? [])],
+    problems: [...picked.problems, ...outcomes.flatMap(o => problemOf(o.id, o.outcome) ?? []), ...left.problem],
+    leftQueue: left.isLeft,
   }
 }
 
@@ -202,7 +211,9 @@ export async function releaseFor(c: Ctx, $: EngineInterface, who: Who, named: st
 async function release(c: Ctx, $: EngineInterface, who: Who, input: ToolInput): Promise<ToolAnswer> {
   const r = await releaseFor(c, $, who, strings(input.resources))
   if (r.error) return answer({ released: [], error: r.error, resources: validIds(c) })
-  return answer({ released: r.released, problems: r.problems.length > 0 ? r.problems : undefined, note: r.released.length === 0 && r.problems.length === 0 ? 'This owner holds nothing it took explicitly.' : undefined })
+  const nothing = r.released.length === 0 && r.problems.length === 0
+  const note = nothing ? (r.leftQueue ? 'Left the queue; this owner held nothing it took explicitly.' : 'This owner holds nothing it took explicitly.') : undefined
+  return answer({ released: r.released, leftQueue: r.leftQueue || undefined, problems: r.problems.length > 0 ? r.problems : undefined, note })
 }
 
 /** One resource as status shows it: its holder (null when free), whether a stale holder is present, and its queue. */

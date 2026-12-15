@@ -1,5 +1,6 @@
 // Pure logic of Hardware Lock: shapes, staleness, pattern matching and the texts the model reads. No engine calls.
 
+/** Prefix of every text this plugin shows the model. */
 export const TAG = '[Hardware Lock]'
 
 /** The holder rewrites `heartbeatAt` this often. */
@@ -10,9 +11,11 @@ export const STALE_MS = 2 * 60_000
 export const POLL_MS = 15_000
 /** The longest a session may say it will hold the lock; a longer `expectedMinutes` is cut to it. */
 export const MAX_EXPECTED_MIN = 24 * 60
+/** The hold time assumed when a session gives no `expectedMinutes`. */
 export const DEFAULT_EXPECTED_MIN = 30
 /** A rename that fails while its source still exists (an indexer or scanner holding it on Windows) is tried this often. */
 export const RENAME_TRIES = 3
+/** Pause between those rename attempts, in milliseconds. */
 export const RENAME_RETRY_MS = 150
 /** A tombstone older than this is deleted by whoever sees it. */
 export const TOMB_SWEEP_MS = 60_000
@@ -23,6 +26,7 @@ export const AGING_MS = 5 * 60_000
 /** How many waiters of a resource are looked at when deciding who is next in line. */
 export const QUEUE_SCAN = 8
 
+/** The record of a lock holder (the contents of a lock's `owner.json`). */
 export type Owner = {
   sessionId: string
   hardware: string
@@ -42,6 +46,7 @@ export type Owner = {
   unreadable?: boolean
 }
 
+/** The record of a session or subagent queued for one or more resources. */
 export type Waiter = {
   sessionId: string
   hardware: string
@@ -63,6 +68,10 @@ export type Waiter = {
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const str = (v: unknown): v is string => typeof v === 'string'
 
+/**
+ * Reads an `owner.json` text. Returns null when it is not JSON or lacks a string `sessionId` and numeric `heartbeatAt` and
+ * `acquiredAt`; other fields that are missing or mistyped fall back to defaults. Never throws.
+ */
 export const parseOwner = (text: string): Owner | null => {
   try {
     const o = JSON.parse(text) as Partial<Owner> | null
@@ -87,11 +96,16 @@ export const parseOwner = (text: string): Owner | null => {
 /** The holder of a lock directory whose owner.json is missing or unreadable and which is not stale yet. */
 export const UNREADABLE_SESSION = '(unreadable)'
 
+/** A stand-in Owner for an unreadable lock directory, timed from its `mtime` (or `now` when unknown) so it ages out like a real one. */
 export const unknownOwner = (mtime: number | undefined, now: number): Owner => ({
   sessionId: UNREADABLE_SESSION, unreadable: true, hardware: 'unknown hardware', reason: 'owner not readable yet', acquiredAt: mtime ?? now,
   expectedEndAt: (mtime ?? now) + STALE_MS, heartbeatAt: mtime ?? now, token: '', agentId: '', shared: false,
 })
 
+/**
+ * Reads a waiter file's text. Returns null when it is not JSON or lacks a string `sessionId` and numeric `registeredAt`
+ * and `heartbeatAt`; other fields fall back to defaults. Never throws.
+ */
 export const parseWaiter = (text: string): Waiter | null => {
   try {
     const w = JSON.parse(text) as Partial<Waiter> | null
@@ -126,6 +140,7 @@ export const isStale = (owner: Owner | null, dirMtime: number | undefined, now: 
   return dirMtime !== undefined && now - dirMtime > STALE_MS
 }
 
+/** Whether the waiter's heartbeat is within STALE_MS of `now`, so it still counts in the queue. */
 export const isLiveWaiter = (w: Waiter, now: number): boolean => !isOffClock(w.heartbeatAt, now)
 
 /** Code-unit order: the same in every process, whatever its locale. */
@@ -228,10 +243,12 @@ export const stripProse = (command: string): string => {
 
 // ---- paths and commands -----------------------------------------------------------------------------------------
 
+/** Whether the path is a drive-letter path (`C:\` or `C:/`) or a UNC path (`\\host`). */
 export const isWindowsPath = (path: string): boolean => /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')
 
 const fwd = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
 
+/** The folders and files the lock state lives in, as `layoutOf` resolves them. */
 export type Layout = { root: string; /** The folder of the per-resource locks. */ locks: string; /** The single lock of 0.1.x, read only. */ lock: string; owner: string; waiters: string; isWindows: boolean; /** A lockRoot option that was refused (not an absolute local path), so the default folder is used. */ rejected?: string }
 
 /**
@@ -256,7 +273,9 @@ export const waiterPath = (l: Layout, ownerKey: string): string => `${l.waiters}
 
 /** Who holds or waits: the session, and the subagent in it ('' for the main loop). */
 export type Who = { sessionId: string; agentId: string }
+/** The key that names one holder or waiter: the session id, plus the subagent id when there is one. */
 export const ownerKeyOf = (w: Who): string => (w.agentId ? `${w.sessionId}.${w.agentId}` : w.sessionId)
+/** The id made safe as a file name: characters outside `A-Za-z0-9_-` become `_`, cut to 128 characters, never empty. */
 export const safeId = (id: string): string => id.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128) || '_'
 
 /** Exclusive create: succeeds for exactly one of any number of concurrent callers, and fails if the path exists. */
@@ -269,25 +288,30 @@ export const moveArgv = (from: string, to: string, isWindows: boolean, overwrite
     ? ['cmd', '/c', 'move', ...(overwrite ? ['/y'] : []), native(from, true), native(to, true)]
     : ['mv', ...(overwrite ? ['-f'] : []), from, to]
 
+/** The command line that deletes a directory with everything in it, without prompting. */
 export const removeDirArgv = (path: string, isWindows: boolean): string[] =>
   isWindows ? ['cmd', '/c', 'rmdir', '/s', '/q', native(path, true)] : ['rm', '-rf', path]
 
+/** The command line that deletes a file without prompting; a missing file is not an error on non-Windows. */
 export const removeFileArgv = (path: string, isWindows: boolean): string[] =>
   isWindows ? ['cmd', '/c', 'del', '/f', '/q', native(path, true)] : ['rm', '-f', path]
 
 // ---- texts ------------------------------------------------------------------------------------------------------
 
+/** The local time of day of `ms` (epoch milliseconds) as `HH:MM`. */
 export const clock = (ms: number): string => {
   const d = new Date(ms)
   const p = (n: number) => String(n).padStart(2, '0')
   return `${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
+/** A duration in milliseconds as `N min`, or `H h M min` from an hour up; rounded to the minute, negative as 0. */
 export const minutes = (ms: number): string => {
   const m = Math.max(Math.round(ms / 60_000), 0)
   return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`
 }
 
+/** One sentence saying who holds the lock, for what, and when it should end (or that it is past its expected end). */
 export const holderText = (o: Owner, now: number): string => {
   const left = o.expectedEndAt - now
   const end = left > 0 ? `expected to finish in about ${minutes(left)} (${clock(o.expectedEndAt)})` : `past its expected end (${clock(o.expectedEndAt)}) and still alive`
@@ -311,11 +335,14 @@ export const denyHeld = (labels: string, held: HeldView[], now: number, ctx: { a
   return `${TAG} This command needs exclusive use of hardware (${labels}), and ${parts.join('; ')}.${tail}`
 }
 
+/** The warning shown when a heavy command runs without the lock because enforcement is set to "warn". */
 export const warnUnlocked = (labels: string): string =>
   `${TAG} This command needs exclusive use of hardware (${labels}), and the lock is not enforced (enforce is "warn"): it ran without taking the lock, so other sessions' measurements may be skewed.`
 
+/** The prompt that wakes a waiting session: its resources are free and reserved for it for 2 minutes. */
 export const freedPrompt = (resources: string[]): string =>
   `${TAG} The hardware you waited for (${resources.join(', ')}) is free and is now reserved for you for 2 minutes; you are no longer queued. Run your command (the reservation is used automatically and released when it ends), or call the hardware_lock tool with action "acquire" for the same resources to keep it for a longer run, and release it when the run is done. A reservation you do not use is released.`
 
+/** The same notice as `freedPrompt`, worded as a note for a session that is busy and reaches the run later. */
 export const freedNote = (resources: string[]): string =>
   `${TAG} The hardware you waited for (${resources.join(', ')}) is free and is now reserved for you for 2 minutes; you are no longer queued. When you reach the run that needs it, run the command (the reservation is used automatically) or call hardware_lock with action "acquire" to keep it for a longer run; a reservation you do not use is released.`

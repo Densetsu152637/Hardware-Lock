@@ -25,7 +25,8 @@ export type VerbInput = { who: Who; rest: string[]; args: string; origin: string
 async function releaseVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<string> {
   const out = await releaseFor(c, $, v.who, v.rest)
   if (out.error) return `Nothing released: ${out.error}.`
-  return out.released.length > 0 ? `Released ${out.released.join(', ')}.` : `Nothing released${out.problems.length > 0 ? `: ${out.problems.join('; ')}` : ''}.`
+  const left = out.leftQueue ? ' Left the queue.' : ''
+  return (out.released.length > 0 ? `Released ${out.released.join(', ')}.` : `Nothing released${out.problems.length > 0 ? `: ${out.problems.join('; ')}` : ''}.`) + left
 }
 
 async function breakVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<string> {

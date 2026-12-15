@@ -12,6 +12,7 @@ export type PaneOwner = {
   unreadable?: boolean
 }
 
+/** A lock's holder with its timing and what the pane may do with it. */
 export type PaneHolder = PaneOwner & {
   hardware: string
   reason: string
@@ -25,8 +26,10 @@ export type PaneHolder = PaneOwner & {
   canRelease: boolean
 }
 
+/** A session or subagent queued for the resources in `resources`, and for how long. */
 export type PaneWaiter = PaneOwner & { reason: string; resources: string[]; waitingMinutes: number }
 
+/** One resource in the pane: its holder (null when free), whether that lock is stale, and its queue. */
 export type PaneRow = { id: string; label: string; holder: PaneHolder | null; isStale: boolean; waiters: PaneWaiter[] }
 
 /** `legacy` is what holds the 0.1.x single lock, `error` why the locks could not be read; each absent (or '') when there is none. */
