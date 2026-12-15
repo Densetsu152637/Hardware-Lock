@@ -100,7 +100,6 @@ export const mediaName = (v: unknown): string => {
 const lettersOf = (v: unknown): string[] =>
   (Array.isArray(v) ? v : typeof v === 'string' && v ? [v] : []).map(x => String(x).replace(/:.*/, '').toUpperCase()).filter(x => /^[A-Z]$/.test(x))
 
-/** Parses DETECT_WINDOWS output; null when it is not what was asked for or a query failed part way (`complete` false: the caller falls back to one lock for every disk). Disks with no drive letter are left out. */
 /** The JSON value of `text`, or undefined when it is not JSON. */
 const jsonOf = (text: string): { value: unknown } | undefined => {
   try { return { value: JSON.parse(text) } } catch { return undefined }
@@ -117,6 +116,7 @@ const windowsDisk = (o: { number: number; name?: unknown; media?: unknown; lette
   }
 }
 
+/** Parses DETECT_WINDOWS output; null when it is not what was asked for or a query failed part way (`complete` false: the caller falls back to one lock for every disk). Disks with no drive letter are left out. */
 export const parseWindowsDisks = (stdout: string): Disk[] | null => {
   const parsed = jsonOf(stdout.trim())
   if (!parsed) return null
@@ -155,7 +155,6 @@ const mediaOfRota = (rota: Block['rota']): string => {
   return 'unknown media'
 }
 
-/** Parses lsblk JSON: each whole disk with the mount points of its partitions (and of volumes stacked on them). */
 /** One whole disk of lsblk output with its mount points, or null when it is no disk or mounts nothing. */
 const lsblkDisk = (b: Block | null): Disk | null => {
   if (b === null || typeof b !== 'object' || b.type !== 'disk' || !b.name) return null
@@ -165,6 +164,7 @@ const lsblkDisk = (b: Block | null): Disk | null => {
   return { id: `disk-${b.name}`, letters: [], mounts, media, label: `${mounts.join(' ')} (${media}, ${b.name})` }
 }
 
+/** Parses lsblk JSON: each whole disk with the mount points of its partitions (and of volumes stacked on them). */
 export const parseLsblk = (stdout: string): Disk[] | null => {
   const parsed = jsonOf(stdout)
   const data = parsed?.value as { blockdevices?: Block[] } | null | undefined
@@ -181,11 +181,6 @@ export const FALLBACK_DISK: Disk = { id: 'disk', label: 'all disks (detection fa
 /** Resource names resolved: the lock ids, sorted, and the names that matched none. */
 export type ResolveResult = { ids: string[]; unknown: string[] }
 
-/**
- * Turns what the model wrote into lock ids: `cpu`, `ram`, `gpu`, `vram`, `device`, `disk-1`, `disk:D:` or `disk:D` (the
- * disk of that drive), `disk:/mnt/x` (the disk of a path), `disk` (the disk of the session's directory), `disks` (every
- * disk) and `all`.
- */
 /** The lock ids one name stands for, or the name itself when it stands for none (see resolveResources). */
 const resolveName = (raw: string, disks: readonly Disk[], cwd: string, isWindows: boolean): { ids: string[] } | { unknown: string } => {
   const t = raw.trim()
@@ -208,6 +203,11 @@ const resolveName = (raw: string, disks: readonly Disk[], cwd: string, isWindows
   return { unknown: t }
 }
 
+/**
+ * Turns what the model wrote into lock ids: `cpu`, `ram`, `gpu`, `vram`, `device`, `disk-1`, `disk:D:` or `disk:D` (the
+ * disk of that drive), `disk:/mnt/x` (the disk of a path), `disk` (the disk of the session's directory), `disks` (every
+ * disk) and `all`.
+ */
 export const resolveResources = (tokens: readonly string[], disks: readonly Disk[], cwd: string, isWindows: boolean): ResolveResult => {
   const names = tokens.map(raw => resolveName(raw, disks, cwd, isWindows))
   return {
@@ -219,7 +219,6 @@ export const resolveResources = (tokens: readonly string[], disks: readonly Disk
 /** Whether a whole word (or one of its plurals) of `words` is in `text`: "download" has no "load" in it, "respond" no "esp". Digits and letters bound a word; - and _ do not. */
 const hasWord = (text: string, words: string): boolean => new RegExp(`(?<![a-z0-9])(?:${words})s?(?![a-z0-9])`).test(text)
 
-/** The `hardware` label of 0.1.x as resources: what that old lock stood for, spelled in the new ones. */
 /** The words of a 0.1.x label, and the resources a label with one of them stood for, in this order. */
 const LEGACY_WORDS: readonly (readonly [string, readonly string[]])[] = [
   ['gpu|cuda|nvidia|train(?:ing)?|inference|llm', ['gpu', 'vram']],
@@ -230,6 +229,7 @@ const LEGACY_WORDS: readonly (readonly [string, readonly string[]])[] = [
   ['disk|drive|ssd|hdd|storage', ['disk']],
 ]
 
+/** The `hardware` label of 0.1.x as resources: what that old lock stood for, spelled in the new ones. */
 export const legacyResources = (label: string): string[] => {
   const l = label.toLowerCase()
   const out = new Set(LEGACY_WORDS.flatMap(([words, ids]) => (hasWord(l, words) ? ids : [])))

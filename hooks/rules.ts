@@ -83,10 +83,6 @@ export const BUILTIN_RULES: readonly Rule[] = [
 
 const TOKENS = new Set<string>([...BASE_RESOURCES, 'disk'])
 
-/**
- * User rules from the `resourcePatterns` option: a JSON array of `{ pattern, resources, label? }`; `resources: []` exempts a
- * command. Never throws: entries that are not valid (or a text that is not a JSON array) are returned in `invalid`.
- */
 /** Whether `pattern` compiles and matches something: one that matches the empty string would match every command (and with `resources: []` exempt them all). */
 const usefulPattern = (pattern: string): boolean => {
   try { return !new RegExp(pattern, 'i').test('') } catch { return false }
@@ -105,6 +101,10 @@ const jsonOf = (text: string): { value: unknown } | undefined => {
   try { return { value: JSON.parse(text) } } catch { return undefined }
 }
 
+/**
+ * User rules from the `resourcePatterns` option: a JSON array of `{ pattern, resources, label? }`; `resources: []` exempts a
+ * command. Never throws: entries that are not valid (or a text that is not a JSON array) are returned in `invalid`.
+ */
 export const parseUserRules = (text: string): { rules: Rule[]; invalid: string[] } => {
   if (!text.trim()) return { rules: [], invalid: [] }
   const parsed = jsonOf(text)
