@@ -146,6 +146,7 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `ledgerguard.ts` | Lease mode: the machine-wide ledger guard (`v2/guard`) and the `v2/` layout. |
 | `leasefs.ts` | Lease mode: leases on disk (commit by rename, settled reads, reclaim, heartbeat record, sweep). |
 | `admitcore.ts` | Lease mode: one admission's serial step inside the guard (scan, decide, commit, recheck). |
+| `bridge.ts` | Lease mode: bridge records in the 0.3 lock directories while leases hold a resource. |
 | `capacity.ts` | Lease mode: the capacity of each resource and reading the machine's cores and memory. |
 
 ### Manual two-session smoke check (Windows)
