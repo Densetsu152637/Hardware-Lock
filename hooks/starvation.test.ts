@@ -84,6 +84,50 @@ test('starvation: memory decays back after an overuse spike, never under its idl
   expect((await ask($, w, { ram: 9_000 })).acquired).toBe(true)
 })
 
+test('S1: back-to-back against one load reading, a grant committed after it counts in full: no overcommit', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  // 16 cores, 10 busy outside, no lease.
+  machineIs(w, 16, 32_768, 2_048, 62.5)
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 6 }, reason: 'A', agentId: 'a' })).acquired).toBe(true)
+  // The same reading again: A's grant is not in it, so 10 + 6 + 6 > 16.
+  const b = await lock($, { action: 'acquire', amounts: { cpu: 6 }, reason: 'B', agentId: 'b' })
+  expect(b.acquired).toBe(false)
+  expect(leasesOn(w)).toHaveLength(1)
+})
+
+test('S2: outside memory that shrinks while a RAM lease stays active no longer holds a fitting waiter out; late growth still refuses', { ...LEASES, timeoutMs: 20_000 }, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  // Measured with no lease: 20 GiB used outside.
+  machineIs(w, 16, 32_768, 20_480)
+  expect((await lock($, { action: 'acquire', amounts: { ram: 1_024 }, reason: 'first' })).acquired).toBe(true)
+  await lock($, { action: 'release' })
+  const build = leaseAs(w, 'build', { ram: 8_192 })
+  const beat = () => { leaseAs(w, 'build', { ram: 8_192 }, { name: build }) }
+  // The outside program exits: 9 GiB used in all, the build's included.
+  machineIs(w, 16, 32_768, 9_000)
+  for (let i = 0; i < 3; i++) { beat(); expect((await ask($, w, { ram: 20_000 })).acquired).toBe(false) }
+  beat()
+  // At most 9 GiB outside + 8 granted + 8 asked + 3.2 margin fits in 32.
+  expect((await ask($, w, { ram: 8_000 })).acquired).toBe(true)
+})
+
+test('counter fallback: a parsed sample without % Processor Time uses LoadPercentage; with neither it queues', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  w.answers.readings = JSON.stringify({ ramFreeKb: 30 * 1024 * 1024, ramTotalKb: 32 * 1024 * 1024, cpu: null, load: 100 })
+  const full = await lock($, { action: 'acquire', amounts: { cpu: 4 }, reason: 'x' })
+  expect(full.acquired).toBe(false)
+  expect(JSON.stringify(full.holders)).toContain('measured use')
+  w.answers.readings = JSON.stringify({ ramFreeKb: 30 * 1024 * 1024, ramTotalKb: 32 * 1024 * 1024, cpu: null, load: 2 })
+  expect((await ask($, w, { cpu: 4 })).acquired).toBe(true)
+  await lock($, { action: 'release', agentId: 'waiter' })
+  w.answers.readings = JSON.stringify({ ramFreeKb: 30 * 1024 * 1024, ramTotalKb: 32 * 1024 * 1024, cpu: null, load: null })
+  expect(await ask($, w, { cpu: 4 })).toMatchObject({ acquired: false, error: 'waiting for a reading' })
+})
+
 test('orphaned bridges: an admission under the guard removes bridges no active lease needs, an expired lease\'s too', LEASES, async ($, on) => {
   shell(on)
   const w = await rig($, on)
@@ -107,13 +151,15 @@ test('orphaned bridges: an admission under the guard removes bridges no active l
   expect(w.files.has(`${w.locks}/device/owner.json`)).toBe(true)
 })
 
-test('Windows CPU sample: the \\Processor(_Total)\\% Processor Time counter, not LoadPercentage; a null value is a failed sample', () => {
+test('Windows CPU sample: the \\Processor(_Total)\\% Processor Time counter; LoadPercentage only where it is absent; both null is a failed sample', () => {
   expect(READ_SAMPLE_WINDOWS).toContain('Win32_PerfFormattedData_PerfOS_Processor')
   expect(READ_SAMPLE_WINDOWS).toContain('_Total')
   expect(READ_SAMPLE_WINDOWS).toContain('PercentProcessorTime')
-  expect(READ_SAMPLE_WINDOWS).not.toContain('LoadPercentage')
-  const at = (cpu: unknown) => parseWindowsSample(JSON.stringify({ ramFreeKb: 1024, ramTotalKb: 2048, cpu, disks: [] }))
-  expect(at(21)).toMatchObject({ cpuPercent: 21, parsed: true })
+  // LoadPercentage is queried only when the counter is null.
+  expect(READ_SAMPLE_WINDOWS).toContain('if ($null -eq $c) { (Get-CimInstance Win32_Processor')
+  const at = (cpu: unknown, load: unknown = null) => parseWindowsSample(JSON.stringify({ ramFreeKb: 1024, ramTotalKb: 2048, cpu, load, disks: [] }))
+  expect(at(21, 38)).toMatchObject({ cpuPercent: 21, parsed: true })
+  expect(at(null, 38)).toMatchObject({ cpuPercent: 38, parsed: true })
   expect(at(null).cpuPercent).toBeUndefined()
   expect(parseWindowsSample('{ broken').parsed).toBe(false)
 })

@@ -17,10 +17,11 @@ export type Peak = { bps: number; at: number }
 /** Windows: memory, CPU load and every physical disk's raw perf counters in one PowerShell call (one start-up). */
 export const READ_SAMPLE_WINDOWS =
   '$o = Get-CimInstance Win32_OperatingSystem; $c = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor | Where-Object { $_.Name -eq \'_Total\' }).PercentProcessorTime; ' +
+  '$l = $(if ($null -eq $c) { (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average } else { $null }); ' +
   '$d = @(Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk | Where-Object { $_.Name -ne \'_Total\' } | ForEach-Object { [pscustomobject]@{ ' +
   'name = [string]$_.Name; idle = [double]$_.PercentIdleTime; read = [double]$_.DiskReadBytesPersec; write = [double]$_.DiskWriteBytesPersec; ' +
   'sys = [double]$_.Timestamp_Sys100NS; perf = [double]$_.Timestamp_PerfTime; freq = [double]$_.Frequency_PerfTime } }); ' +
-  '[pscustomobject]@{ ramFreeKb = [int64]$o.FreePhysicalMemory; ramTotalKb = [int64]$o.TotalVisibleMemorySize; cpu = $(if ($null -ne $c) { [double]$c } else { $null }); disks = $d } | ConvertTo-Json -Compress -Depth 4'
+  '[pscustomobject]@{ ramFreeKb = [int64]$o.FreePhysicalMemory; ramTotalKb = [int64]$o.TotalVisibleMemorySize; cpu = $(if ($null -ne $c) { [double]$c } else { $null }); load = $(if ($null -ne $l) { [double]$l } else { $null }); disks = $d } | ConvertTo-Json -Compress -Depth 4'
 
 const HUNDRED_NS_PER_S = 1e7
 const SECTOR_BYTES = 512
@@ -46,13 +47,15 @@ const windowsDiskId = (name: string): string | undefined => {
   return n === undefined ? undefined : `disk-${n}`
 }
 
-/** Parses READ_SAMPLE_WINDOWS output: memory, CPU load (percent; absent when null) and the raw counters of each disk. Never throws. */
+/** Parses READ_SAMPLE_WINDOWS output: memory, CPU load (percent: `% Processor Time`, else LoadPercentage; absent when both are null) and the raw counters of each disk. Never throws. */
 export const parseWindowsSample = (stdout: string): { mem?: Memory; disks: RawDisks; cpuPercent?: number; /** The JSON parsed: a failed parse is a failed sample, never 'no disks'. */ parsed: boolean } => {
   const mem = parseWindowsMemory(stdout)
   try {
     const o: unknown = JSON.parse(stdout.trim())
-    const cpu = o !== null && typeof o === 'object' ? new Map(Object.entries(o)).get('cpu') : undefined
-    const cpuPercent = typeof cpu === 'number' && Number.isFinite(cpu) ? { cpuPercent: cpu } : {}
+    const top = o !== null && typeof o === 'object' ? new Map(Object.entries(o)) : new Map<string, unknown>()
+    // `% Processor Time` first; LoadPercentage only where the counter is absent on this machine; neither: a failed sample.
+    const cpu = [top.get('cpu'), top.get('load')].find((n): n is number => typeof n === 'number' && Number.isFinite(n))
+    const cpuPercent = cpu !== undefined ? { cpuPercent: cpu } : {}
     const list = o !== null && typeof o === 'object' ? new Map(Object.entries(o)).get('disks') : undefined
     const items = Array.isArray(list) ? list : list !== null && typeof list === 'object' ? [list] : []
     const disks: RawDisks = Object.fromEntries(items.flatMap((item: unknown) => {

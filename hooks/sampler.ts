@@ -135,12 +135,14 @@ const answeredOf = (d: Derived): Probe[] =>
  */
 export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: ReadonlySet<Probe>, caps: Readonly<Record<string, Capacity>>): Promise<Samples> {
   const prev = await readSamples($, v)
+  // The leases are listed before measuring: one committed after the listing counts in full on top of the reading, never
+  // subtracted from a reading that may not hold its use yet.
+  const active = await activeGrants(c, $, v, caps, await $.clock.now())
   const m = await measure(c, $, v.base, probes, prev)
   const now = await $.clock.now()
   const answered = answeredOf(m.derived)
   for (const p of answered) c.s.probesWorked.add(p)
   for (const id of [...Object.keys(m.derived.mem), ...Object.keys(m.derived.load)]) c.s.measuredIds.add(id)
-  const active = await activeGrants(c, $, v, caps, now)
   const released = (prev?.leaseIds ?? []).filter(id => !active.ids.includes(id))
   const fresh: Samples = {
     at: now, derived: m.derived, baseline: baselinesAfter(prev?.baseline ?? {}, m.derived, active.grants, prev?.floor ?? {}), floor: floorsAfter(prev?.floor ?? {}, m.derived, active.grants), probes: answered, leaseIds: active.ids, released,
@@ -152,7 +154,13 @@ export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: Read
 }
 
 /** The live clause's inputs for a request: a fresh reading per measured resource, those waiting for one, and those judged on the ledger alone (no probe). */
-export type LiveInputs = { live: Record<string, LiveReading>; waiting: string[]; ledgerOnly: string[]; /** When the readings in `live` were taken: the decision judges their age again inside the guard. */ at?: number }
+export type LiveInputs = {
+  live: Record<string, LiveReading>; waiting: string[]; ledgerOnly: string[]
+  /** When the readings in `live` were taken: the decision judges their age again inside the guard. */
+  at?: number
+  /** The leases active when they were taken: only their grants are subtracted from a load's reading. */
+  leaseIds?: string[]
+}
 
 /** The live clause's total and margin of a measured resource. */
 const boundOf = (c: Ctx, id: string, cap: Capacity, mem: Memory | undefined) => {
@@ -195,7 +203,7 @@ export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly s
   const covered = (s: Samples | null) => s !== null && isFresh(s.at, now) && measured.every(id => s.derived.mem[id] !== undefined || s.derived.load[id] !== undefined || none.has(id))
   const s = covered(known) ? known : await takeSample(c, $, v, probes, caps).catch(() => null)
   for (const id of measured) if (!none.has(id) && s && (await probeUnavailable(c, $, v.base, id, s))) none.add(id)
-  const out: LiveInputs = { live: {}, waiting: [], ledgerOnly: [], ...(s ? { at: s.at } : {}) }
+  const out: LiveInputs = { live: {}, waiting: [], ledgerOnly: [], ...(s ? { at: s.at, leaseIds: s.leaseIds ?? [] } : {}) }
   const at = await $.clock.now()
   for (const id of measured) {
     const cap = caps[id]

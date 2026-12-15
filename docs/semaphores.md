@@ -96,10 +96,13 @@ The user's principle: "the allocation should be serial, but the share of the res
     `outside[r] = max(baseline[r], used[r] − Σ grants[r])`. `baseline[r]` is raised at once whenever `used − Σ grants`
     exceeds it, and otherwise moves toward `max(used − Σ grants, floor[r])` by EWMA at every sample, also while leases
     are active (0.4.2). `floor[r]` is outside use measured over sample intervals with no active lease on `r` (an EWMA),
-    so a lease using less than its grant never pulls the baseline under it, and a lease that once used far beyond its
+    capped at the measured `used` every sample (outside use can never exceed it), so a lease using less than its grant
+    never pulls the baseline under it, outside use that shrank while a lease runs does not hold waiters out, and a lease that once used far beyond its
     grant does not keep the baseline up for as long as any lease runs.
-  - Loads (cpu, disk, GPU compute; 0.4.2): `outside[r] = max(used[r] − Σ grants[r], 0)` from the fresh reading, with no
-    sticky baseline. A lease's past overuse must not hold waiters out (it starved them for hours in 0.4.1), and
+  - Loads (cpu, disk, GPU compute; 0.4.2): `outside[r] = max(used[r] − Σ sampled[r], 0)` from the fresh reading, with no
+    sticky baseline, where `sampled` are the grants of the active leases that were already active when the reading was
+    taken (the sample's `leaseIds`, listed before measuring); a grant committed after the reading counts in full in
+    `Σ grants`, so back-to-back admissions against one reading cannot overcommit. A lease's past overuse must not hold waiters out (it starved them for hours in 0.4.1), and
     overcommitting a load only slows jobs.
   - This is **not** a guaranteed upper bound on outside use. Outside growth during a lease is booked to the leases until
     `used − Σ grants` exceeds the baseline. Example: baseline 10 GiB; A is granted 8 GiB and uses 2 GiB; outside use
@@ -554,4 +557,9 @@ only over intervals with no active lease, stayed there while any cpu lease ran (
 9 cores busy). The fix (section 2a): loads take outside use from the fresh reading alone; the baseline always decays,
 memory never under its idle floor (the A4 late-growth case still refuses); every guard tenure that lists the leases
 sweeps orphaned bridges (section 7, release); the Windows CPU reading is the `% Processor Time` counter.
+
+Fix round after review: a load subtracts only the grants of leases its reading already saw (`sampled`, from the
+sample's `leaseIds`); the memory floor is capped at the measured use every sample; where a parsed Windows sample has no
+`% Processor Time` value (the counter missing or broken on that machine), Win32_Processor LoadPercentage is used, and
+only both missing, or an unparsable answer, is a failed sample.
 

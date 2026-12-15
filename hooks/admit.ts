@@ -72,8 +72,8 @@ const baselinesOf = (live: Record<string, LiveReading>): { baselines?: Usage } =
 }
 
 /** The fit of a plan against the active leases: fixed, or the largest elastic count that fits (with the request it gives). */
-const decideWith = (plan: Plan, f: { used: Usage; claimed: Readonly<Usage>; caps: Record<string, Capacity>; live: Record<string, LiveReading> }): { fit: Fit; req?: Request; jobs?: number } => {
-  const check = (req: Request) => fits({ req, used: f.used, claimed: f.claimed, caps: f.caps, live: f.live })
+const decideWith = (plan: Plan, f: { used: Usage; claimed: Readonly<Usage>; caps: Record<string, Capacity>; live: Record<string, LiveReading>; sampled: Usage }): { fit: Fit; req?: Request; jobs?: number } => {
+  const check = (req: Request) => fits({ req, used: f.used, claimed: f.claimed, caps: f.caps, live: f.live, sampled: f.sampled })
   if (plan.elastic) {
     const { lo, hi, at } = plan.elastic
     const j = largestFit(lo, hi, n => check(at(n)).ok)
@@ -148,7 +148,9 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk): 
     const used = ledgerUsed(active, caps, old.map(o => o.id))
     const claims = claimsOf({ waiters: list.waiters, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps, exempt: ask.exempt ?? [] })
     claimants = claims.by
-    const d = decideWith(seekPenalized(plan, active, c.s.disks, profiles), { used, claimed: claims.claimed, caps, live: inputs.live })
+    // Only the leases the readings already saw are subtracted from a load's reading; later grants count in full.
+    const sampled = ledgerUsed(active.filter(x => (inputs.leaseIds ?? []).includes(x.leaseId)), caps, [])
+    const d = decideWith(seekPenalized(plan, active, c.s.disks, profiles), { used, claimed: claims.claimed, caps, live: inputs.live, sampled })
     if (!d.fit.ok || !d.req) return { ok: false, short: d.fit.ok ? [] : d.fit.short }
     const req = (plan.fixed ?? (d.jobs !== undefined ? plan.elastic?.at(d.jobs) : undefined)) ?? d.req
     return { ok: true, grant: { amounts: req.amounts, exclusive: [...req.exclusive], ...(d.jobs !== undefined ? { jobs: d.jobs } : {}), ...(req.priors ? { priors: req.priors } : {}), ...baselinesOf(inputs.live) } }

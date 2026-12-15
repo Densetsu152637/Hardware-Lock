@@ -71,6 +71,11 @@ export type FitInput = {
   caps: Readonly<Record<string, Capacity>>
   /** Readings of the measured resources that have one; a resource without one is judged on the ledger alone. */
   live: Readonly<Record<string, LiveReading>>
+  /**
+   * The grants of the active leases that were already active when the readings were taken: a load subtracts only these
+   * from its reading (a grant committed after it is not in it, and counts in full on top). Absent: none.
+   */
+  sampled?: Readonly<Usage>
 }
 
 /** One resource's shortfall under the ledger clause, or null when it fits. */
@@ -93,7 +98,7 @@ const liveShort = (id: string, f: FitInput): Shortfall | null => {
   const active = f.used[id] ?? 0
   const sum = active + (f.claimed[id] ?? 0)
   const need = f.req.amounts[id] ?? 0
-  const outside = Math.max(outsideOf(r, active) - (r.noise ?? 0), 0)
+  const outside = Math.max(outsideOf(r, r.load ? Math.min(f.sampled?.[id] ?? 0, active) : active) - (r.noise ?? 0), 0)
   const room = r.total - r.margin - outside - sum
   return need <= room ? null : { id, reason: 'live', need, free: Math.max(Math.floor(room), 0) }
 }
@@ -131,7 +136,11 @@ export const nextBaseline = (prev: number | undefined, used: number, activeGrant
 
 /**
  * The next idle floor of a memory resource: the outside use measured with no active lease on it (EWMA), unchanged while
- * one is active (use beyond the grants then mixes outside use with the leases' under- or overuse).
+ * one is active (use beyond the grants then mixes outside use with the leases' under- or overuse), and never above the
+ * measured use.
  */
-export const nextFloor = (prev: number | undefined, used: number, activeGrants: number): number | undefined =>
-  activeGrants > 0 ? prev : prev === undefined ? Math.max(used, 0) : prev + BASELINE_ALPHA * (used - prev)
+export const nextFloor = (prev: number | undefined, used: number, activeGrants: number): number | undefined => {
+  const next = activeGrants > 0 ? prev : prev === undefined ? Math.max(used, 0) : prev + BASELINE_ALPHA * (used - prev)
+  // Outside use can never exceed what is used in all: shrunk outside use cannot hold waiters out while leases run.
+  return next === undefined ? undefined : Math.min(next, Math.max(used, 0))
+}
