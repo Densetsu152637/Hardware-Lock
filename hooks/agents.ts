@@ -4,7 +4,10 @@ import type { Ctx } from './state'
 
 // This session's subagents, as the engine lists them: a name for people reading the locks, and whether one still runs.
 
-/** Names a subagent of this session for people reading the locks: its name or task, and its type. Cached once found. */
+/**
+ * Names a subagent of this session for people reading the locks: its name or task, and its type (80 characters at most).
+ * Cached in the Ctx once found. Returns undefined for the main loop ('') or an agent the engine does not list. Never throws.
+ */
 export async function agentNameOf(c: Ctx, $: EngineInterface, agentId: string): Promise<string | undefined> {
   if (!agentId) return undefined
   const known = c.agentNames.get(agentId)
@@ -19,7 +22,7 @@ export async function agentNameOf(c: Ctx, $: EngineInterface, agentId: string): 
   } catch { return undefined }
 }
 
-/** Whether a subagent's loop may be running: false only when the engine lists it as ended. */
+/** Whether a subagent's loop may be running: false only when the engine lists it as ended. Never throws. */
 export async function agentRunning($: EngineInterface, agentId: string): Promise<boolean> {
   try {
     const found = (await $.agent.list()).find(a => a.id === agentId)

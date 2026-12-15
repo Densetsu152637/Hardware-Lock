@@ -7,6 +7,10 @@ import type { Ctx } from './state'
 
 // The lock protocol on disk: where the locks live, reading and placing owner records, renaming a lock away.
 
+/**
+ * Where the locks live: under the `lockRoot` option, else `.claude/hardware-lock` in the home folder. Cached in the Ctx.
+ * @throws when there is neither a home folder nor a lockRoot option
+ */
 export async function layout(c: Ctx, $: EngineInterface): Promise<Layout> {
   if (c.layoutCache) return c.layoutCache
   const home = ((await $.env.get('USERPROFILE')) || (await $.env.get('HOME')) || '').trim()
@@ -18,7 +22,7 @@ export async function layout(c: Ctx, $: EngineInterface): Promise<Layout> {
 /** The layout of one resource's lock: the same folders, its own lock directory and owner record. */
 export const resLayout = (l: Layout, id: string): Layout => ({ ...l, lock: `${l.locks}/${safeId(id)}`, owner: `${l.locks}/${safeId(id)}/owner.json` })
 
-/** Renames the lock directory to `tomb`; false when it is gone or could not be moved. */
+/** Renames the lock directory to `tomb`, retrying a transient failure unless `tries` is false; false when it is gone or could not be moved. Never throws. */
 export function moveLock($: EngineInterface, l: Layout, tomb: string, tries = true): Promise<boolean> {
   return tries
     ? retry($, moveArgv(l.lock, tomb, l.isWindows), async () => !(await exists($, l.lock)))
@@ -37,7 +41,7 @@ async function readOwnerAt($: EngineInterface, path: string): Promise<OwnerRead>
   return owner ? { kind: 'owner', owner } : { kind: 'unreadable' }
 }
 
-/** readOwnerAt, read again while the record is unreadable, up to RENAME_TRIES reads in all. */
+/** Reads an owner record, again while it is unreadable, up to RENAME_TRIES reads in all. Never throws. */
 export async function readOwnerSettled($: EngineInterface, path: string): Promise<OwnerRead> {
   let read = await readOwnerAt($, path)
   for (let i = 1; i < RENAME_TRIES && read.kind === 'unreadable'; i++) {
@@ -47,14 +51,18 @@ export async function readOwnerSettled($: EngineInterface, path: string): Promis
   return read
 }
 
+/** The owner a read found, or null when the record was absent or unreadable. */
 export const ownerIn = (read: OwnerRead): Owner | null => (read.kind === 'owner' ? read.owner : null)
 
+/** The owner record at `path`, or null when it is absent or unreadable (the two are not told apart). Never throws. */
 export async function readOwner($: EngineInterface, path: string): Promise<Owner | null> {
   return ownerIn(await readOwnerAt($, path))
 }
 
+/** A lock as one look found it: whether its directory exists, its owner record (null when unreadable) and the directory's modification time. */
 export type Snapshot = { exists: boolean; owner: Owner | null; mtime?: number }
 
+/** Looks at one lock: its directory, owner record and modification time. Never throws. */
 export async function snapshot($: EngineInterface, l: Layout): Promise<Snapshot> {
   if (!(await exists($, l.lock))) return { exists: false, owner: null }
   const owner = await readOwner($, l.owner)
@@ -64,7 +72,7 @@ export async function snapshot($: EngineInterface, l: Layout): Promise<Snapshot>
 }
 
 /**
- * Puts `owner` in `<lock>/owner.json`: written to a temporary file under the root (outside the lock directory, so a write
+ * Puts `owner` in `<lock>/owner.json` and returns whether it went in (never throws): written to a temporary file under the root (outside the lock directory, so a write
  * can never recreate a lock that was removed), then renamed in, which fails when the directory is gone. `guard`, when
  * given, is asked just before the rename; false abandons the write.
  */
@@ -79,7 +87,7 @@ export async function placeOwner($: EngineInterface, l: Layout, owner: Owner, gu
   return ok
 }
 
-/** Deletes tombstones (`stale-*` directories) and owner temp files (`owner-*.tmp`) left behind: whoever sees one old enough removes it. */
+/** Deletes tombstones (`stale-*` directories) and owner temp files (`owner-*.tmp`) left behind, a few per call: whoever sees one old enough removes it. Never throws. */
 export async function sweepTombs($: EngineInterface, l: Layout, now: number) {
   let entries: { name: string; kind: string }[] = []
   try { entries = await $.fs.list(l.root) } catch { return }
@@ -94,7 +102,10 @@ export async function sweepTombs($: EngineInterface, l: Layout, now: number) {
   }
 }
 
-/** Frees a lock by renaming it away at once (a half-deleted directory is never mistaken for a holder); `full` deletes it too. */
+/**
+ * Frees a lock by renaming it away at once (a half-deleted directory is never mistaken for a holder); `full` deletes it
+ * too, and `tries` false makes one attempt only. Returns true when the lock is gone. Never throws.
+ */
 export async function releaseLock($: EngineInterface, l: Layout, full = true, tries = true): Promise<boolean> {
   const tomb = `${l.root}/stale-release-${await $.clock.now()}-${rand()}`
   if (await moveLock($, l, tomb, tries)) {

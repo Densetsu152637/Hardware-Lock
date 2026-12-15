@@ -10,6 +10,7 @@ import type { Ctx } from './state'
 
 // Taking one resource's lock: exclusive mkdir, an owner record renamed in and read back, a stale lock moved away first.
 
+/** What one take found: the lock, with the token of its record, or its holder (null when none could be named) and why it failed. */
 export type Attempt = { acquired: true; token: string } | { acquired: false; holder: Owner | null; error?: string }
 
 /**

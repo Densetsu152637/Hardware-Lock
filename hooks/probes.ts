@@ -78,7 +78,10 @@ async function loadDisks(c: Ctx, $: EngineInterface, l: Layout, force: boolean):
   if (c.s.disksFailed) toast($, 'Hardware Lock could not detect the disks: all disk jobs share one lock (Hardware Lock).', 12_000)
 }
 
-/** Runs a disk detection, or joins the one running: never two at once, so their results cannot swap ids under each other. */
+/**
+ * Runs a disk detection (`force` skips the 12-hour cache), or joins the one running: never two at once, so their results
+ * cannot swap ids under each other. Never rejects. Side effects: replaces the session's disks, writes the cache, toasts a failure.
+ */
 export function detectDisks(c: Ctx, $: EngineInterface, l: Layout, force: boolean): Promise<void> {
   if (c.s.detection) return c.s.detection
   const state = c.s
@@ -87,11 +90,12 @@ export function detectDisks(c: Ctx, $: EngineInterface, l: Layout, force: boolea
   return job
 }
 
+/** The session's working directory; the one session start saw when the engine cannot tell. Never throws. */
 export async function sessionCwd(c: Ctx, $: EngineInterface): Promise<string> {
   try { return await $.session.cwd() } catch { return c.s.cwd }
 }
 
-/** Live readings of what the needs touch, each cached READING_CACHE_MS (a minute); a reading that cannot be had is left out. */
+/** Live readings of what the needs touch, each cached READING_CACHE_MS (a minute); a reading that cannot be had is left out. Never throws. */
 export async function readNow(c: Ctx, $: EngineInterface, l: Layout, needs: readonly string[]): Promise<Readings> {
   const now = await $.clock.now()
   const out: Readings = {}
@@ -121,11 +125,13 @@ export async function readNow(c: Ctx, $: EngineInterface, l: Layout, needs: read
   return out
 }
 
+/** Every resource id this session knows: the base resources, the detected disks and `disk-unmapped`. */
 export const validIds = (c: Ctx): string[] => {
   const disks = c.s.disks.map(d => d.id)
   return [...BASE_RESOURCES, ...disks, ...(disks.includes(UNMAPPED_DISK_ID) ? [] : [UNMAPPED_DISK_ID])]
 }
 
+/** The label of a resource for people: a disk's description, else its id. */
 export const labelOf = (c: Ctx, id: string): string =>
   c.s.disks.find(d => d.id === id)?.label ?? (id === UNMAPPED_DISK_ID ? 'paths on no listed disk (one shared lock)' : id)
 
@@ -141,7 +147,7 @@ async function diskLocksPresent($: EngineInterface, l: Layout): Promise<string[]
 }
 
 /**
- * The disk ids a command needs. A letter no detection listed locks as its own disk, and the detection is run again (not
+ * The disk ids a command needs (`withCwd`: the working directory's disk too). A letter no detection listed locks as its own disk, and the detection is run again (not
  * more than every 5 minutes). Sessions whose detection failed lock every disk as one (FALLBACK_DISK) while others lock
  * each disk: so a session without a detection also takes every disk lock present, and a session with one also takes the
  * one-for-all lock when it is present; all or none, as always.

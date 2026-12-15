@@ -20,7 +20,10 @@ import type { Ctx } from './state'
 
 type Args<E extends EventName> = Parameters<Hook<E>>
 
-/** A second register in the same module (a reload): the old timers stop, and lock work still running gives back what it takes. */
+/**
+ * Resets the Ctx in place for a register: a second register in the same module (a reload) stops the old timers, and
+ * lock work still running gives back what it takes (the generation moves on). The pane's timer stops too.
+ */
 export const resetCtx = (c: Ctx) => {
   c.s.heartbeat?.cancel(); c.s.poll?.cancel(); c.s.ticker?.cancel()
   c.generation++
@@ -31,7 +34,7 @@ export const resetCtx = (c: Ctx) => {
   c.pane.busy = false
 }
 
-/** Reads the mod's options into the Ctx. */
+/** Reads the mod's options into the Ctx: enforce, lockBuilds, resourcePatterns (invalid entries kept to report), lockRoot and the load thresholds. */
 export const applyOptions = (c: Ctx, options: PluginOptions) => {
   const enforce = String(options.enforce ?? 'deny')
   c.cfg.enforce = enforce === 'warn' || enforce === 'off' ? enforce : 'deny'
@@ -52,6 +55,11 @@ async function step($: EngineInterface, what: string, work: () => Promise<void>)
   try { await work() } catch (err) { toast($, `Hardware Lock could not ${what} (${messageOf(err)}).`, 15_000) }
 }
 
+/**
+ * `session.start`: registers the tool and /hwlock, starts the ticker and the first disk detection, picks up what this
+ * session's main loop held or waited for before a reload, and keeps an open pane drawing. A failed step is toasted;
+ * the rest still run.
+ */
 export async function onSessionStart(c: Ctx, $: EngineInterface, e: Args<'session.start'>[1], next: Args<'session.start'>[2]): Promise<EventResult<'session.start'>> {
   const r = await next(e)
   c.s.ended = false
@@ -107,9 +115,12 @@ export async function onSessionStart(c: Ctx, $: EngineInterface, e: Args<'sessio
   return r
 }
 
-// The end gets little time, so it does one rename per lock this session holds (each only if the record is its own, all
-// at once) and one file write per waiter entry, marking it dead; tombstones are swept by whoever comes next. Lock work
-// still running when it comes gives back what it takes (the generation moves on), and no timer starts again.
+/**
+ * `session.end`: frees this session's locks and marks its waiter entries dead. The end gets little time, so it does one
+ * rename per lock this session holds (each only if the record is its own, all at once) and one file write per waiter
+ * entry; tombstones are swept by whoever comes next. Lock work still running when it comes gives back what it takes
+ * (the generation moves on), and no timer starts again. Never throws.
+ */
 export async function onSessionEnd(c: Ctx, $: EngineInterface, e: Args<'session.end'>[1], next: Args<'session.end'>[2]): Promise<EventResult<'session.end'>> {
   const mine = [...c.s.holds.values()].filter(h => h.who.sessionId === e.sessionId)
   const waits = [...c.s.waits.values()]
@@ -137,8 +148,11 @@ export async function onSessionEnd(c: Ctx, $: EngineInterface, e: Args<'session.
   return next(e)
 }
 
-// The pane's Refresh and Release buttons. Release frees one lock this session took on purpose (with the tool, for a
-// background job, or reserved for it); a lock a running command uses is freed when that command ends.
+/**
+ * `ui.press` on the pane: its Refresh and Release buttons. Release frees one lock this session took on purpose (with
+ * the tool, for a background job, or reserved for it) and toasts the outcome; a lock a running command uses is freed
+ * when that command ends. Any other press goes on.
+ */
 export async function onPress(c: Ctx, $: EngineInterface, e: Args<'ui.press'>[1], next: Args<'ui.press'>[2]): Promise<EventResult<'ui.press'>> {
   if (e.element === REFRESH_KEY) { void refreshPane(c, $); return { element: e.element } }
   if (!e.element.startsWith(RELEASE_PREFIX)) return next(e)
@@ -155,19 +169,23 @@ export async function onPress(c: Ctx, $: EngineInterface, e: Args<'ui.press'>[1]
   return { element: e.element }
 }
 
+/** `ui.close`: closing the locks pane stops its redraws. */
 export const onClose = (c: Ctx, e: Args<'ui.close'>[1], next: Args<'ui.close'>[2]) => {
   if (e.id === PANE) stopPane(c)
   return next(e)
 }
 
+/** `turn.start`: notes the main loop's running turn, so a wake-up becomes a note rather than a prompt. */
 export const onTurnStart = (c: Ctx, e: Args<'turn.start'>[1], next: Args<'turn.start'>[2]) => {
   if (e.agentId === undefined) c.s.mainTurn = e.turnId
   return next(e)
 }
 
-// A subagent's turn is one run of its loop: when it completes, the subagent holds nothing and waits for nothing, whatever
-// it left running or queued. (turn.complete, not agent.report: engines before 2.1.335 have no agent.report and refuse
-// to load a module that hooks it.)
+/**
+ * `turn.complete`: the main loop's turn ended; or a subagent's, which is one run of its loop: the subagent then holds
+ * nothing and waits for nothing, whatever it left running or queued (freed detached). turn.complete, not agent.report:
+ * engines before 2.1.335 have no agent.report and refuse to load a module that hooks it.
+ */
 export function onTurnComplete(c: Ctx, $: EngineInterface, e: Args<'turn.complete'>[1], next: Args<'turn.complete'>[2]) {
   if (e.agentId === undefined) c.s.mainTurn = ''
   // Detached: the end is not held up by this session's chain of lock work, and the hook's budget is not spent on it.

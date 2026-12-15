@@ -16,10 +16,13 @@ import type { Ctx, Hold } from './state'
 
 /** Nothing was taken: who holds what was wanted, or why it could not be taken ('busy': not in time; the owner may queue). */
 export type Refused = { ok: false; held: HeldView[]; error?: string }
+/** A set take: every id taken (those newly taken; ones already held are not listed), or refused. */
 export type SetResult = { ok: true; taken: string[] } | Refused
 
+/** The refusal of a take that could not run in time. */
 export const busy = (): Refused => ({ ok: false, held: [], error: 'busy' })
 
+/** What a take writes in the owner records (label, reason, expected minutes, shared with subagents), and whether its caller gave up. */
 export type AcquireInfo = { hardware: string; reason: string; minutes: number; shared: boolean; /** The caller gave up: what was taken is given back. */ abandoned?: () => boolean }
 
 /**
@@ -35,7 +38,7 @@ export const claimsByAge = (c: Ctx, w: Waiter, other: Who, now: number): boolean
   !w.resources.some(r => c.s.holds.has(holdKey(other, r))) &&
   ![...c.s.holds.values()].some(h => h.pinned && ownerKeyOf(h.who) === ownerKeyOf(other))
 
-/** Whether a waiter could take its whole set now: each resource of it, but `except`, is free or its own (or covered by its owner's shared hold). */
+/** Whether a waiter could take its whole set now (never throws): each resource of it, but `except`, is free or its own (or covered by its owner's shared hold). */
 export async function servable(c: Ctx, $: EngineInterface, l: Layout, w: Waiter, now: number, except = ''): Promise<boolean> {
   const who: Who = { sessionId: w.sessionId, agentId: w.agentId }
   for (const r of w.resources) {
@@ -111,7 +114,7 @@ export async function acquireSetNow(c: Ctx, $: EngineInterface, who: Who, ids: r
   return { ok: true, taken: taken.map(h => h.id) }
 }
 
-/** Takes a set with the tool, on the chain, and pins what the owner holds of it there, so nothing frees it in between. */
+/** Takes a set with the tool, on the chain, and pins what the owner holds of it there, so nothing frees it in between. Rejects as acquireSetNow. */
 export function acquirePinned(c: Ctx, $: EngineInterface, who: Who, ids: readonly string[], info: AcquireInfo): Promise<SetResult> {
   return serial(c, async () => {
     const res = await acquireSetNow(c, $, who, ids, info)
@@ -124,6 +127,7 @@ export function acquirePinned(c: Ctx, $: EngineInterface, who: Who, ids: readonl
   })
 }
 
+/** A command's claim: the holds it counts on, or why it could not have them. */
 export type ClaimResult = { ok: true; claims: Claim[] } | Refused
 
 /** Takes what the command lacks and counts it on every hold it uses, all on the chain, so no release frees a hold in between. */

@@ -44,7 +44,7 @@ async function readWaiterList($: EngineInterface, l: Layout, now: number): Promi
   return { kind: 'read', waiters, unreadable }
 }
 
-/** readWaiterList, tried once more when the list could not be had. */
+/** Reads the waiting list (removing garbage entries), once more when it could not be had. Never throws. */
 export async function readWaitersSettled($: EngineInterface, l: Layout, now: number): Promise<WaiterList> {
   const first = await readWaiterList($, l, now)
   if (first.kind === 'read') return first
@@ -52,7 +52,10 @@ export async function readWaitersSettled($: EngineInterface, l: Layout, now: num
   return readWaiterList($, l, now)
 }
 
-/** The waiters; throws when the list cannot be read, so no caller takes a failed read for an empty queue. */
+/**
+ * The live waiters; garbage entries are removed on the way.
+ * @throws WAITERS_UNREADABLE when the list cannot be read, so no caller takes a failed read for an empty queue
+ */
 export async function readWaiters($: EngineInterface, l: Layout, now: number): Promise<Waiter[]> {
   const list = await readWaitersSettled($, l, now)
   if (list.kind === 'failed') throw new Error(WAITERS_UNREADABLE)
@@ -60,7 +63,7 @@ export async function readWaiters($: EngineInterface, l: Layout, now: number): P
 }
 
 /**
- * Writes a waiter entry whole: to a temporary file beside it (`.tmp`, which no reader takes for an entry; the write makes
+ * Writes a waiter entry whole (throws when it cannot be written): to a temporary file beside it (`.tmp`, which no reader takes for an entry; the write makes
  * the folder), then renamed over the entry, so no reader sees half of one.
  */
 export async function writeWaiter($: EngineInterface, l: Layout, w: Waiter): Promise<void> {
@@ -72,6 +75,7 @@ export async function writeWaiter($: EngineInterface, l: Layout, w: Waiter): Pro
   throw new Error('the waiting list entry could not be written')
 }
 
+/** Removes the waiter file of `who`, if there is one. Never throws. */
 export async function dropWaiter($: EngineInterface, l: Layout, who: Who) {
   const path = waiterPath(l, ownerKeyOf(who))
   if (await exists($, path)) await run($, removeFileArgv(path, l.isWindows))
@@ -83,7 +87,7 @@ export const waiterRecord = (wait: Wait, now: number): Waiter => ({
   registeredAt: wait.registeredAt, heartbeatAt: now, agentName: wait.agentName,
 })
 
-/** Takes a wait out of line, unless it was replaced since it was looked at (a newer queueing of the same owner). */
+/** Takes a wait out of line and removes its file, on the waiter chain, unless it was replaced since it was looked at (a newer queueing of the same owner). */
 export function dequeue(c: Ctx, $: EngineInterface, l: Layout, key: string, wait: Wait): Promise<void> {
   return waiterSerial(c, async () => {
     if (c.s.waits.get(key) !== wait) return

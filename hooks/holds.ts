@@ -13,6 +13,7 @@ import type { Ctx, Hold } from './state'
 
 // The holds this session keeps: their heartbeat, when one is lost, the release policy, and counting the commands using them.
 
+/** Stops the heartbeat when this session holds nothing. */
 export function stopHeartbeatIfIdle(c: Ctx) {
   if (c.s.holds.size === 0) { c.s.heartbeat?.cancel(); c.s.heartbeat = null }
 }
@@ -68,6 +69,7 @@ async function beat(c: Ctx, $: EngineInterface) {
   } catch { /* the next beat tries again; a lock stale for 2 minutes is taken over by others */ }
 }
 
+/** Starts the heartbeat (every HEARTBEAT_MS: refreshes each hold's record, notices lost ones, frees expired and idle ones), unless it runs or the session ended. */
 export function ensureHeartbeat(c: Ctx, $: EngineInterface) {
   if (!c.s.heartbeat && !c.s.ended) c.s.heartbeat = $.clock.every(HEARTBEAT_MS, () => { void beat(c, $) })
 }
@@ -83,6 +85,7 @@ export type ReleasePolicy =
   /** Its owner ended (a subagent): freed whatever it left running. */
   | { kind: 'owner-gone' }
 
+/** What a release did: freed it, unpinned it until its command ends, kept it (the policy no longer allows it), or could not confirm it. */
 export type ReleaseOutcome = 'released' | 'deferred' | 'kept' | 'failed'
 
 const decide = (h: Hold, policy: ReleasePolicy): 'release' | 'defer' | 'keep' => {
@@ -115,6 +118,7 @@ async function releaseHoldNow(c: Ctx, $: EngineInterface, h: Hold, policy: Relea
   return 'failed'
 }
 
+/** Frees one hold on the lock chain, as releaseHoldNow. Never rejects. */
 export function releaseHold(c: Ctx, $: EngineInterface, h: Hold, policy: ReleasePolicy, full = true, tries = true): Promise<ReleaseOutcome> {
   return serial(c, () => releaseHoldNow(c, $, h, policy, full, tries))
 }

@@ -2,7 +2,8 @@ import type { Register } from 'claude-code'
 
 import { PANE, registerPane } from './pane'
 import { onCommand } from './command'
-import { onToolCall } from './guard'
+import { guardShell } from './guard'
+import { toolCall } from './tool'
 import { applyOptions, onClose, onPress, onSessionEnd, onSessionStart, onTurnComplete, onTurnStart, resetCtx } from './lifecycle'
 import { COMMAND, PLUGIN, newCtx } from './state'
 
@@ -12,6 +13,11 @@ import { COMMAND, PLUGIN, newCtx } from './state'
 /** The one Ctx of this module, reset in place at every register (never replaced: in-flight work compares its generation). */
 const c = newCtx()
 
+/**
+ * Wires the mod's hooks. A second call (a reload) stops the old timers and resets the Ctx in place, so lock work begun
+ * before it gives back what it takes; then the options are read again (enforce, lockBuilds, resourcePatterns, lockRoot,
+ * minFreeRamPercent, minFreeVramMiB, maxCpuPercent).
+ */
 export const register: Register = (on, options) => {
   resetCtx(c)
   registerPane(on)
@@ -23,5 +29,6 @@ export const register: Register = (on, options) => {
   on('turn.start', (_$, e, next) => onTurnStart(c, e, next))
   on('turn.complete', ($, e, next) => onTurnComplete(c, $, e, next))
   on('command.run', { command: COMMAND }, ($, e) => onCommand(c, $, e.args, e.origin.kind))
-  on('tool.call', ($, e, next) => onToolCall(c, $, e, next))
+  // The model's own tool is answered here; every other call goes through the shell guard.
+  on('tool.call', ($, e, next) => (String(e.tool) === c.s.toolName ? toolCall(c, $, e, next) : guardShell(c, $, e, next)))
 }

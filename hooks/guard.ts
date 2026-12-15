@@ -2,7 +2,7 @@ import type { EngineInterface, EventResult, Hook } from 'claude-code'
 
 import { DEFAULT_EXPECTED_MIN, TAG, denyHeld, warnUnlocked } from './logic'
 import type { Who } from './logic'
-import { classify, isDetached, loadWarnings, readingsLine, sortIds } from './resources'
+import { classify, isDetached, loadWarnings, sortIds } from './resources'
 import { fieldsOf, messageOf, settleWithin, within } from './io'
 import type { Budget } from './io'
 import { layout } from './lockfs'
@@ -14,8 +14,8 @@ import type { Claim } from './holds'
 import { busy, claimOnChain } from './acquire-set'
 import type { AcquireInfo, ClaimResult, Refused } from './acquire-set'
 import { queueWithin } from './waiting'
-import { acquire, answer, holderView, release, rowView, statusOf, toolInputOf, whoOf } from './tool'
-import type { Ctx } from './state'
+import { whoOf } from './tool'
+import type { Config, Ctx } from './state'
 
 // The shell guard: a heavy-looking Bash or PowerShell command takes the locks it needs around its run, or is refused.
 
@@ -116,75 +116,78 @@ const shellCallOf = (e: { tool: unknown; agentId?: unknown }): { command: string
   return { command, background: f.get('run_in_background') === true || isDetached(command), agentId: e.agentId }
 }
 
+type ShellCall = NonNullable<ReturnType<typeof shellCallOf>>
 type ToolCallArgs = Parameters<Hook<'tool.call'>>
+type CallResult = EventResult<'tool.call'>
 
-export async function onToolCall(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2]): Promise<EventResult<'tool.call'>> {
-  // The model's tool, answered here.
-  if (String(e.tool) === c.s.toolName) {
-    const input = toolInputOf(e)
-    try {
-      const who = await whoOf($, e.agentId)
-      switch (input.action) {
-        case 'acquire': return await acquire(c, $, who, input, Math.max((next.budget?.remainingMs ?? 8_500) - 1_000, 500))
-        case 'release': return await release(c, $, who, input)
-        case 'status': {
-          const st = await statusOf(c, $, who)
-          return answer({
-            resources: st.rows.map(r => rowView(c, r, who, st.now)),
-            legacyLock: st.legacy ? holderView('all', st.legacy, st.now) : undefined,
-            disks: c.s.disks.map(d => ({ id: d.id, label: d.label })), disksDetected: !c.s.disksFailed,
-            load: readingsLine(st.readings),
-          })
-        }
-        default: return answer({ error: 'action must be "acquire", "release" or "status"' })
-      }
-    } catch (err) {
-      return answer({ error: `hardware lock failed: ${messageOf(err)}` })
-    }
-  }
+/** What becomes of a command: it runs as it is (with notes for the model), it is refused, or it runs with its locks. */
+type Verdict =
+  | { kind: 'run'; notes: string[] }
+  | { kind: 'deny'; reason: string }
+  | { kind: 'lock'; ids: string[]; labels: string; buildOnly: boolean }
 
-  // Heavy-looking shell commands need what they compete for. Subagents hold their own locks unless the main loop shared its own.
-  const call = c.cfg.enforce === 'off' ? null : shellCallOf(e)
-  if (!call) return next(e)
-  const need = await needFor(c, $, call.command)
-  const withContext = (ran: Awaited<ReturnType<typeof next>>, notes: string[]) =>
-    ran.deny !== undefined || ran.isError === true || notes.length === 0 ? ran : { ...ran, context: [...(ran.context ?? []), ...notes] }
+/** The verdict on a command from what it needs and the enforcement mode (never 'off': the guard does not look then). */
+const verdictFor = (enforce: Config['enforce'], need: Need): Verdict => {
   switch (need.kind) {
-    case 'none': return next(e)
-    case 'unclassified':
-      // Whether it is heavy is not known: it runs, and the model is told it ran without a lock.
-      return withContext(await next(e), [`${TAG} The hardware lock could not classify this command (${need.error}); it ran without a lock. If it is a heavy hardware run, take the locks with hardware_lock first.`])
-    case 'unresolved':
-      if (c.cfg.enforce === 'warn') return withContext(await next(e), [warnUnlocked(need.labels)])
-      return { deny: `${TAG} The hardware lock could not be checked (${need.error}); this command looks like ${need.labels || 'a heavy run'} and is not run without it.` }
-    case 'needs': break
+    case 'none': return { kind: 'run', notes: [] }
+    // Whether it is heavy is not known: it runs, and the model is told it ran without a lock.
+    case 'unclassified': return { kind: 'run', notes: [`${TAG} The hardware lock could not classify this command (${need.error}); it ran without a lock. If it is a heavy hardware run, take the locks with hardware_lock first.`] }
+    case 'unresolved': return enforce === 'warn'
+      ? { kind: 'run', notes: [warnUnlocked(need.labels)] }
+      : { kind: 'deny', reason: `${TAG} The hardware lock could not be checked (${need.error}); this command looks like ${need.labels || 'a heavy run'} and is not run without it.` }
+    case 'needs': return enforce === 'warn'
+      ? { kind: 'run', notes: [warnUnlocked(`${need.labels}: ${need.ids.join(', ')}`)] }
+      : { kind: 'lock', ids: need.ids, labels: need.labels, buildOnly: need.buildOnly }
   }
-  const { ids, labels, buildOnly } = need
-  if (c.cfg.enforce === 'warn') return withContext(await next(e), [warnUnlocked(`${labels}: ${ids.join(', ')}`)])
+}
 
-  const who = await whoOf($, call.agentId)
-  const info: AcquireInfo = { hardware: labels, reason: call.command.slice(0, 120), minutes: DEFAULT_EXPECTED_MIN, shared: false }
+/** A command's result with the notes added for the model, unless it was refused or failed, or there are none. */
+const withNotes = (ran: CallResult, notes: string[]): CallResult =>
+  ran.deny !== undefined || ran.isError === true || notes.length === 0 ? ran : { ...ran, context: [...(ran.context ?? []), ...notes] }
+
+/** Runs a command with the locks it needs, taken within the hook's budget, or refuses it; frees what it took when it ends. */
+async function runLocked(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2], job: ShellCall & Extract<Verdict, { kind: 'lock' }>): Promise<CallResult> {
+  const { ids, labels, buildOnly } = job
+  const who = await whoOf($, job.agentId)
+  const info: AcquireInfo = { hardware: labels, reason: job.command.slice(0, 120), minutes: DEFAULT_EXPECTED_MIN, shared: false }
   // Every wait here counts against the hook's 10 s budget; a hook that overran it would let the command run unlocked.
   // So each take is given what is left minus a margin, and when there is none the command is refused (fail closed).
   const budget: Budget = { left: () => next.budget?.remainingMs ?? 0, aborted: () => next.signal?.aborted === true }
   let got: ClaimResult
   try {
-    got = await claimFor(c, $, who, ids, call.background, info, budget)
+    got = await claimFor(c, $, who, ids, job.background, info, budget)
   } catch (err) {
     return { deny: `${TAG} The hardware lock could not be checked (${messageOf(err)}); this command needs ${ids.join(', ')}.` }
   }
-  if (!got.ok) return { deny: await refusal(c, $, who, ids, labels, call.command, got, budget) }
+  if (!got.ok) return { deny: await refusal(c, $, who, ids, labels, job.command, got, budget) }
   const claims = got.claims
-  const notes = await notesFor(c, $, who, ids, buildOnly, claims, call.background)
+  const notes = await notesFor(c, $, who, ids, buildOnly, claims, job.background)
   let ran = false
   try {
     const result = await next(e)
     ran = result.deny === undefined && result.isError !== true
-    return withContext(result, ran ? notes : [])
+    return withNotes(result, ran ? notes : [])
   } finally {
     // A background job that did not run (refused, failed or thrown) keeps nothing: its holds are freed like a foreground command's.
     const frees = unclaim(c, $, claims, ran)
     if (frees.length > 0) await settleWithin($, Promise.all(frees), (next.budget?.remainingMs ?? 0) - 1_500)
     setStatus(c, $)
+  }
+}
+
+/**
+ * The shell guard of `tool.call`: a heavy-looking Bash or PowerShell command takes what it competes for around its run
+ * (subagents hold their own locks unless the main loop shared its own), runs with a reminder in warn mode, or is refused
+ * with the holders named and its owner queued. Any other call goes on untouched. Fails closed: when the locks cannot be
+ * checked the command is refused. Side effects: takes and frees locks, queues the owner, updates the status line.
+ */
+export async function guardShell(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2]): Promise<CallResult> {
+  const call = c.cfg.enforce === 'off' ? null : shellCallOf(e)
+  if (!call) return next(e)
+  const verdict = verdictFor(c.cfg.enforce, await needFor(c, $, call.command))
+  switch (verdict.kind) {
+    case 'run': return withNotes(await next(e), verdict.notes)
+    case 'deny': return { deny: verdict.reason }
+    case 'lock': return runLocked(c, $, e, next, { ...call, ...verdict })
   }
 }

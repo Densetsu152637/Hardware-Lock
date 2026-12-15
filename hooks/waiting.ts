@@ -35,7 +35,10 @@ async function queueOwner(c: Ctx, $: EngineInterface, l: Layout, who: Who, ids: 
   return { written: touchWaiter(c, $, l, key, wait, now).catch(() => undefined) }
 }
 
-/** Queues an owner and waits for its entry to be written at most `ms`; the rest goes on behind the caller. */
+/**
+ * Queues an owner for a set (keeping its place if it is queued) and starts polling; waits for its entry to be written at
+ * most `ms`, and the rest goes on behind the caller. Updates the status line.
+ */
 export async function queueWithin(c: Ctx, $: EngineInterface, l: Layout, who: Who, ids: string[], hardware: string, reason: string, now: number, ms: number): Promise<void> {
   const q = await queueOwner(c, $, l, who, ids, hardware, reason, now)
   await settleWithin($, q.written, ms)
@@ -134,13 +137,18 @@ async function pollOnce(c: Ctx, $: EngineInterface) {
   }
 }
 
+/** Starts polling the waits every POLL_MS, unless it runs or the session ended. */
 export function startPoll(c: Ctx, $: EngineInterface) {
   if (!c.s.poll && !c.s.ended) c.s.poll = $.clock.every(POLL_MS, () => { void pollOnce(c, $) })
 }
 
+/** Stops polling the waits. */
 export const stopPoll = (c: Ctx) => { c.s.poll?.cancel(); c.s.poll = null }
 
-/** After a take with the tool: the queue entry goes when what it waited for is now held; acquiring something else leaves it in line. */
+/**
+ * After a take with the tool: the queue entry goes when what it waited for is now held; acquiring something else leaves
+ * it in line. Throws when the waiting list cannot be read
+ */
 export function leaveQueueFor(c: Ctx, $: EngineInterface, l: Layout, who: Who, ids: readonly string[], now: number): Promise<void> {
   return waiterSerial(c, async () => {
     const key = ownerKeyOf(who)
@@ -153,7 +161,7 @@ export function leaveQueueFor(c: Ctx, $: EngineInterface, l: Layout, who: Who, i
   })
 }
 
-/** Frees everything a subagent holds and takes it out of the queue: it has ended. */
+/** Frees everything a subagent holds and takes it out of the queue: it has ended. Throws when the lock folder cannot be had */
 export async function releaseAgent(c: Ctx, $: EngineInterface, agentId: string) {
   const l = await layout(c, $)
   for (const h of [...c.s.holds.values()].filter(x => x.who.agentId === agentId)) await releaseHold(c, $, h, { kind: 'owner-gone' })

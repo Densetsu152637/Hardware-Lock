@@ -27,7 +27,7 @@ export function setStatus(c: Ctx, $: EngineInterface) {
   void refreshPane(c, $)
 }
 
-/** Reads the locks again and redraws the pane; a call while one runs makes it run once more after. Nothing while the pane is closed. */
+/** Reads the locks again and redraws the pane; a call while one runs makes it run once more after. Nothing while the pane is closed. Never rejects. */
 export async function refreshPane(c: Ctx, $: EngineInterface): Promise<void> {
   if (!c.pane.timer) return
   if (c.pane.busy) { c.pane.again = true; return }
@@ -42,13 +42,16 @@ export async function refreshPane(c: Ctx, $: EngineInterface): Promise<void> {
   } catch { /* the next tick tries again */ } finally { c.pane.busy = false }
 }
 
+/** Starts redrawing the pane every PANE_REFRESH_MS, and redraws it now. */
 export function startPane(c: Ctx, $: EngineInterface): void {
   if (!c.pane.timer) c.pane.timer = $.clock.every(PANE_REFRESH_MS, () => { void refreshPane(c, $) })
   void refreshPane(c, $)
 }
 
+/** Stops redrawing the pane. */
 export function stopPane(c: Ctx): void { c.pane.timer?.cancel(); c.pane.timer = null }
 
+/** Opens the locks pane and starts redrawing it. Returns the text /hwlock answers. Throws when the engine cannot open it */
 export async function openPane(c: Ctx, $: EngineInterface): Promise<string> {
   const opened = await $.ui.open({ id: PANE, title: PANE_TITLE })
   startPane(c, $)

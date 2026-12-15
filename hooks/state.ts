@@ -10,10 +10,13 @@ import type { Disk, Readings, Rules, Thresholds } from './resources'
 // keeps a heartbeat in it, and a waiting session's own mod polls and wakes its session when what it waits for is free.
 // No session ever messages another. This file holds the session state every other module reads through one Ctx.
 
+/** The plugin's name, as the engine keys its hooks and pane presses. */
 export const PLUGIN = 'hardware-lock'
 /** The name the engine gives the tool, until `$.tool.register` says otherwise. */
 export const TOOL = `mcp__${PLUGIN}__hardware_lock`
+/** The slash command the mod registers: `/hwlock`. */
 export const COMMAND = 'hwlock'
+/** The error of a take or a status when the waiting list cannot be read (no caller takes that for an empty queue). */
 export const WAITERS_UNREADABLE = 'the waiting list could not be read'
 
 /** One lease this session holds, for one owner (the session's main loop or one of its subagents). */
@@ -122,9 +125,15 @@ export const newCtx = (): Ctx => ({
   pane: { timer: null, busy: false, again: false },
 })
 
+/** The key of a hold in `Session.holds`: one per owner and resource. */
 export const holdKey = (who: Who, id: string) => `${ownerKeyOf(who)}|${id}`
 
-/** Takes and frees locks of this session one at a time, so parallel commands see each other and a release finishes before the next take. */
+/**
+ * Runs `work` on this session's lock chain: takes and frees locks one at a time, so parallel commands see each other and
+ * a release finishes before the next take. Reads the chain at call time, so a reset Ctx starts a new one.
+ * @returns what `work` returns; a rejection of `work` is passed on, and the next item still runs
+ */
 export const serial = <T>(c: Ctx, work: () => Promise<T>): Promise<T> => c.s.lockQueue(work)
+/** Runs `work` on this session's waiter-file chain, one write or removal at a time, so a stale write never undoes a newer one. */
 export const waiterSerial = <T>(c: Ctx, work: () => Promise<T>): Promise<T> => c.s.waiterQueue(work)
 

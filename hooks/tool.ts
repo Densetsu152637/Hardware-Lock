@@ -1,8 +1,8 @@
-import type { EngineInterface } from 'claude-code'
+import type { EngineInterface, EventResult, Hook } from 'claude-code'
 
 import { DEFAULT_EXPECTED_MIN, MAX_EXPECTED_MIN, ownerKeyOf, queueOf } from './logic'
 import type { Owner, Waiter, Who } from './logic'
-import { legacyResources, loadWarnings, resolveResources } from './resources'
+import { legacyResources, loadWarnings, readingsLine, resolveResources } from './resources'
 import { fieldsOf, messageOf, strings, within } from './io'
 import { layout, resLayout, snapshot } from './lockfs'
 import { holderOf, legacyHolder, staleNow, tick } from './judge'
@@ -21,22 +21,32 @@ import type { Ctx } from './state'
 /** How long the tool waits for its queue entry to be written before it answers (a refused command does not wait); the poll writes it again if it is not. */
 const QUEUE_WRITE_WAIT_MS = 1_000
 
+/** The fields of a hardware_lock call, as the model sent them: each is checked where it is read. */
 export type ToolInput = {
   action?: unknown; resources?: unknown; hardware?: unknown; reason?: unknown; expectedMinutes?: unknown; shareWithSubagents?: unknown
 }
 
-export const toolInputOf = (e: object): ToolInput => {
+const toolInputOf = (e: object): ToolInput => {
   const f = fieldsOf(e)
   return { action: f.get('action'), resources: f.get('resources'), hardware: f.get('hardware'), reason: f.get('reason'), expectedMinutes: f.get('expectedMinutes'), shareWithSubagents: f.get('shareWithSubagents') }
 }
 
-export const answer = (value: Record<string, unknown>) => ({ result: JSON.stringify(value) })
+/** The tool's answer to the model: `value` as JSON. */
+const answer = (value: Record<string, unknown>) => ({ result: JSON.stringify(value) })
 
+/** What every action of the tool answers. */
+export type ToolAnswer = ReturnType<typeof answer>
+
+/**
+ * The owner a call comes from: this session, and the subagent that made it ('' for the main loop).
+ * @param agentId the event's `agentId`; anything but a string counts as the main loop
+ * @throws when the engine cannot tell the session id
+ */
 export async function whoOf($: EngineInterface, agentId: unknown): Promise<Who> {
   return ({ sessionId: await $.session.id(), agentId: typeof agentId === 'string' ? agentId : '' })
 }
 
-export const holderView = (resource: string, o: Owner, now: number) => ({
+const holderView = (resource: string, o: Owner, now: number) => ({
   resource, sessionId: o.sessionId, agentId: o.agentId || undefined, hardware: o.hardware, reason: o.reason,
   expectedEndAt: new Date(o.expectedEndAt).toISOString(), expectedMinutesLeft: Math.max(Math.round((o.expectedEndAt - now) / 60_000), 0),
 })
@@ -50,7 +60,8 @@ async function wanted(c: Ctx, $: EngineInterface, input: ToolInput): Promise<{ i
   return resolveResources(tokens, c.s.disks, cwd, l.isWindows)
 }
 
-export async function acquire(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ms = 6_000) {
+/** The tool's `acquire`: takes the named set for `who` within `ms`, all or none; queues the owner when it is held. */
+async function acquire(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ms = 6_000): Promise<ToolAnswer> {
   const want = await wanted(c, $, input)
   if (want.unknown.length > 0) return answer({ acquired: false, error: `unknown resource(s): ${want.unknown.join(', ')}`, resources: validIds(c), note: 'Use resource ids (cpu, ram, gpu, vram, device, disk-<id>), or aliases such as "disk:D:" or "disk" (the disk of the working directory).' })
   if (want.ids.length === 0) return answer({ acquired: false, error: 'name the resources to acquire', resources: validIds(c) })
@@ -101,8 +112,15 @@ export async function acquire(c: Ctx, $: EngineInterface, who: Who, input: ToolI
   })
 }
 
+/** What a release did: the ids freed, the ones it could not free and why, or why nothing was looked at. */
 export type ReleaseReport = { released: string[]; problems: string[]; error?: string }
 
+/**
+ * Frees the locks `who` took on purpose: those `named` (ids or aliases), or all of them. The main loop frees its
+ * subagents' too. A lock a running command uses is not freed now: it goes when that command ends.
+ * @returns what was released and what was not, or an error for an unknown resource name
+ * @throws when the lock folder or the working directory cannot be had
+ */
 export async function releaseFor(c: Ctx, $: EngineInterface, who: Who, named: string[]): Promise<ReleaseReport> {
   // The main loop frees its subagents' locks too; a subagent frees only its own.
   const mine = [...c.s.holds.values()].filter(h => (who.agentId ? ownerKeyOf(h.who) === ownerKeyOf(who) : h.who.sessionId === who.sessionId))
@@ -133,14 +151,20 @@ export async function releaseFor(c: Ctx, $: EngineInterface, who: Who, named: st
   return { released, problems }
 }
 
-export async function release(c: Ctx, $: EngineInterface, who: Who, input: ToolInput) {
+/** The tool's `release`. */
+async function release(c: Ctx, $: EngineInterface, who: Who, input: ToolInput): Promise<ToolAnswer> {
   const r = await releaseFor(c, $, who, strings(input.resources))
   if (r.error) return answer({ released: [], error: r.error, resources: validIds(c) })
   return answer({ released: r.released, problems: r.problems.length > 0 ? r.problems : undefined, note: r.released.length === 0 && r.problems.length === 0 ? 'This owner holds nothing it took explicitly.' : undefined })
 }
 
+/** One resource as status shows it: its holder (null when free), whether a stale holder is present, and its queue. */
 export type ResourceRow = { id: string; label: string; holder: Owner | null; isStale: boolean; waiters: Waiter[] }
 
+/**
+ * Reads every resource lock, the queue, the 0.1.x lock and the load, for `who`.
+ * @throws when the lock folder or the waiting list cannot be read
+ */
 export async function statusOf(c: Ctx, $: EngineInterface, who: Who) {
   const l = await layout(c, $)
   const now = await $.clock.now()
@@ -156,13 +180,14 @@ export async function statusOf(c: Ctx, $: EngineInterface, who: Who) {
   return { l, now, rows, legacy, readings, who }
 }
 
-export const rowView = (c: Ctx, r: ResourceRow, who: Who, now: number) => ({
+const rowView = (c: Ctx, r: ResourceRow, who: Who, now: number) => ({
   resource: r.id, label: r.label !== r.id ? r.label : undefined,
   held: Boolean(r.holder), heldByYou: Boolean(r.holder && r.holder.sessionId === who.sessionId && r.holder.agentId === who.agentId && c.s.holds.has(holdKey(who, r.id))),
   holder: r.holder ? holderView(r.id, r.holder, now) : undefined,
   waiters: r.waiters.map(w => ({ sessionId: w.sessionId, agentId: w.agentId || undefined, resources: w.resources, reason: w.reason, waitingMinutes: Math.round((now - w.registeredAt) / 60_000) })),
 })
 
+/** The tool's description, as the model reads it. */
 export const TOOL_DESCRIPTION =
   'Machine-wide leases for the hardware heavy local jobs compete for, shared by every Claude Code session on this computer. Resources: cpu, ram, gpu, vram, device (attached boards, phones, emulator USB) and one lock per physical disk (disk-<id>; aliases "disk:D:", "disk:/mnt/x", "disk" for the disk of the working directory, "disks", "all"). ' +
   'Benchmarks, GPU and training jobs, stress tests, emulators, flashing, disk-heavy copies and archives, and builds and full test suites are locked automatically by a hook around Bash and PowerShell: a foreground command takes what it needs and releases it when it ends, a background command keeps it until you release it, and a command whose resources are held by another owner waits a few seconds, then is refused with the holders named and its owner queued: the hardware is reserved for the owner when it frees, so retry the command later (a subagent should do other ready work meanwhile). ' +
@@ -170,6 +195,7 @@ export const TOOL_DESCRIPTION =
   'Action "release" (optional resources) frees what you took; locks are also released when the session ends and taken over if the holder stops responding. Action "status" shows every resource, its holder and waiters, the disks found and live load readings. ' +
   'Each agent owns its own locks; acquire with shareWithSubagents: true for a main-loop run that subagents carry out. The old "hardware" label still works and maps to resources.'
 
+/** The tool's input schema. */
 export const TOOL_SCHEMA = {
   type: 'object',
   properties: {
@@ -181,4 +207,53 @@ export const TOOL_SCHEMA = {
     shareWithSubagents: { type: 'boolean', description: 'acquire, main loop only: its subagents are covered by these locks too (default: each agent owns its own).' },
   },
   required: ['action'],
+}
+
+/** What a tool action is handed: the calling owner, its input, and what is left of the hook's budget (ms). */
+export type ActionInput = { who: Who; input: ToolInput; remainingMs: () => number }
+
+async function acquireAction(c: Ctx, $: EngineInterface, a: ActionInput): Promise<ToolAnswer> {
+  return acquire(c, $, a.who, a.input, Math.max(a.remainingMs() - 1_000, 500))
+}
+
+async function releaseAction(c: Ctx, $: EngineInterface, a: ActionInput): Promise<ToolAnswer> {
+  return release(c, $, a.who, a.input)
+}
+
+async function statusAction(c: Ctx, $: EngineInterface, a: ActionInput): Promise<ToolAnswer> {
+  const st = await statusOf(c, $, a.who)
+  return answer({
+    resources: st.rows.map(r => rowView(c, r, a.who, st.now)),
+    legacyLock: st.legacy ? holderView('all', st.legacy, st.now) : undefined,
+    disks: c.s.disks.map(d => ({ id: d.id, label: d.label })), disksDetected: !c.s.disksFailed,
+    load: readingsLine(st.readings),
+  })
+}
+
+/** Runs the action a call names. */
+function runAction(c: Ctx, $: EngineInterface, action: unknown, a: ActionInput): Promise<ToolAnswer> {
+  // A static switch of one-line delegations, not a table of handlers: the engine's loader follows $ only into a function
+  // it can name where it is called, so a handler looked up at run time could not be handed $.
+  switch (action) {
+    case 'acquire': return acquireAction(c, $, a)
+    case 'release': return releaseAction(c, $, a)
+    case 'status': return statusAction(c, $, a)
+    default: return Promise.resolve(answer({ error: 'action must be "acquire", "release" or "status"' }))
+  }
+}
+
+type ToolCallArgs = Parameters<Hook<'tool.call'>>
+
+/**
+ * Answers a call of the model's hardware_lock tool (acquire, release or status). Never throws: a failure is answered as
+ * an error. Takes or frees locks as the action says, queues the owner, and updates the status line.
+ */
+export async function toolCall(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2]): Promise<EventResult<'tool.call'>> {
+  const input = toolInputOf(e)
+  try {
+    const who = await whoOf($, e.agentId)
+    return await runAction(c, $, input.action, { who, input, remainingMs: () => next.budget?.remainingMs ?? 8_500 })
+  } catch (err) {
+    return answer({ error: `hardware lock failed: ${messageOf(err)}` })
+  }
 }
