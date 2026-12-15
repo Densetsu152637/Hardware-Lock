@@ -186,13 +186,16 @@ const problemOf = (id: string, outcome: ReleaseOutcome): string | undefined => {
  */
 export async function releaseFor(c: Ctx, $: EngineInterface, who: Who, named: string[]): Promise<ReleaseReport> {
   // The main loop frees its subagents' locks too; a subagent frees only its own.
-  const mine = [...c.s.holds.values()].filter(h => (who.agentId ? ownerKeyOf(h.who) === ownerKeyOf(who) : h.who.sessionId === who.sessionId))
-  const picked = named.length > 0 ? await pickNamed(c, $, mine, named) : { targets: mine.filter(h => h.pinned), problems: [], ids: [] }
-  if ('error' in picked) return { released: [], problems: [], leftQueue: false, error: picked.error }
+  const mine = () => [...c.s.holds.values()].filter(h => (who.agentId ? ownerKeyOf(h.who) === ownerKeyOf(who) : h.who.sessionId === who.sessionId))
+  const asked = named.length > 0 ? await pickNamed(c, $, mine(), named) : null
+  if (asked && 'error' in asked) return { released: [], problems: [], leftQueue: false, error: asked.error }
   // Out of the queue before anything is freed, so a poll between the two cannot reserve for an owner giving up.
   const look = { l: await layout(c, $), now: await $.clock.now() }
-  const left = await leaveQueueOnRelease(c, $, look, who, named.length > 0 ? picked.ids : null)
+  const left = await leaveQueueOnRelease(c, $, look, who, asked ? asked.ids : null)
     .then(isLeft => ({ isLeft, problem: [] as string[] }), (err: unknown) => ({ isLeft: false, problem: [`the queue entry could not be removed (${messageOf(err)})`] }))
+  // The holds are listed only now: a reservation a poll made while the queue entry was being removed is freed too.
+  const picked = named.length > 0 ? await pickNamed(c, $, mine(), named) : { targets: mine().filter(h => h.pinned), problems: [], ids: [] }
+  if ('error' in picked) return { released: [], problems: [...left.problem], leftQueue: left.isLeft, error: picked.error }
   // One release at a time, in order, on the lock chain.
   const outcomes: { id: string; outcome: ReleaseOutcome }[] = []
   for (const h of picked.targets) outcomes.push({ id: h.id, outcome: await releaseHold(c, $, h, { kind: 'on-purpose' }) })
