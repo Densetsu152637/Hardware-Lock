@@ -6,6 +6,7 @@ import { compileRules } from './resources'
 import type { Disk, Readings, Rules, Thresholds } from './resources'
 import type { Amount, Lease } from './records'
 import type { MachineInfo } from './capacity'
+import type { LeaseTracks } from './profilesio'
 import { DEFAULT_SHARES } from './demand'
 import type { Shares } from './demand'
 
@@ -111,6 +112,8 @@ export const freshState = () => ({
   leaseBeat: null as Timer | null,
   /** Lease mode: the resources a sample has measured on this machine: one that never was is judged on the ledger alone. */
   measuredIds: new Set<string>(),
+  /** Lease mode: what this session has attributed to each of its leases, by lease id. */
+  tracks: new Map<string, LeaseTracks>(),
   /** Lease mode: the machine-wide sampler timer. */
   sampler: null as Timer | null,
 })

@@ -18,6 +18,8 @@ import type { BridgeRef } from './bridge'
 import { capacitiesFor } from './machine'
 import { liveFor, startSampler } from './sampler'
 import { planOf } from './plan'
+import { readProfiles } from './profilesio'
+import { seekPenalized } from './seek'
 import type { Plan, Want } from './plan'
 import type { Capacity } from './capacity'
 import type { Ctx } from './state'
@@ -59,6 +61,12 @@ async function precreate(c: Ctx, $: EngineInterface, l: Layout, ids: readonly st
     if (step.ok && step.created) made.push(step.ref)
   }
   return made
+}
+
+/** The memory readings at admission (MiB used per memory resource): the baselines of the lease's own attribution. */
+const baselinesOf = (live: Record<string, LiveReading>): { baselines?: Usage } => {
+  const mem = Object.entries(live).filter(([id]) => id === 'ram' || id.startsWith('vram'))
+  return mem.length > 0 ? { baselines: Object.fromEntries(mem.map(([id, r]) => [id, r.used])) } : {}
 }
 
 /** The fit of a plan against the active leases: fixed, or the largest elastic count that fits (with the request it gives). */
@@ -109,7 +117,8 @@ export async function admit(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk
   await sweepV2($, v, now)
   const caps = await capacitiesFor(c, $, l, ask.ids)
   startSampler(c, $, v, caps)
-  const plan = planOf(ask.want, ask.ids, caps)
+  const profiles = c.cfg.learn ? await readProfiles($, v) : undefined
+  const plan = planOf(ask.want, ask.ids, caps, profiles)
   const legacy = await legacyHolder(c, $, l)
   if (legacy) return { ok: false, kind: 'refused', short: [], active: [], locks: plan.ids.map(id => ({ id, holder: legacy })), caps, asked: askedOf(plan) }
   const inputs = await liveFor(c, $, v, plan.ids, caps)
@@ -126,9 +135,10 @@ export async function admit(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk
     const used = ledgerUsed(active, caps, old.map(o => o.id))
     const claims = claimsOf({ waiters: list.waiters, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps, exempt: ask.exempt ?? [] })
     claimants = claims.by
-    const d = decideWith(plan, { used, claimed: claims.claimed, caps, live: inputs.live })
+    const d = decideWith(seekPenalized(plan, active, c.s.disks, profiles), { used, claimed: claims.claimed, caps, live: inputs.live })
     if (!d.fit.ok || !d.req) return { ok: false, short: d.fit.ok ? [] : d.fit.short }
-    return { ok: true, grant: { amounts: d.req.amounts, exclusive: [...d.req.exclusive], ...(d.jobs !== undefined ? { jobs: d.jobs } : {}) } }
+    const req = (plan.fixed ?? (d.jobs !== undefined ? plan.elastic?.at(d.jobs) : undefined)) ?? d.req
+    return { ok: true, grant: { amounts: req.amounts, exclusive: [...req.exclusive], ...(d.jobs !== undefined ? { jobs: d.jobs } : {}), ...(req.priors ? { priors: req.priors } : {}), ...baselinesOf(inputs.live) } }
   }
   const info: LeaseInfo = { ...ask.info, class: ask.info.class ?? plan.cls }
   const step = await admitStep(c, $, v, { who: ask.who, deadline: ask.deadline, info, bridgeIds, holders, precreated, ...(ask.replaces ? { replaces: ask.replaces } : {}) }, decide)

@@ -160,6 +160,9 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `shelljob.ts` | What both shell guard paths share: the job, refusal text and queueing, advisory notes. |
 | `queueclaims.ts` | Lease mode: what waiters ahead claim (servable or aged; a 0.3 waiter wants its resources whole). |
 | `diskload.ts` | Lease mode: disk load from raw counters (Windows perf data, /proc/diskstats), deltas, NVMe peaks (pure). |
+| `profiles.ts` | Lease mode: learned profiles: attribution rules, p90 runs, EWMA factor, floor, bounded store (pure). |
+| `profilesio.ts` | Lease mode: attribution at the heartbeat and learning at release, under the guard. |
+| `seek.ts` | Lease mode: the HDD seek penalty for mixed jobs (pure). |
 | `capacity.ts` | Lease mode: the capacity of each resource and reading the machine's cores and memory. |
 
 ### Manual two-session smoke check (Windows)

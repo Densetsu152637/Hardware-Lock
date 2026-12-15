@@ -91,15 +91,16 @@ async function writeSamples($: EngineInterface, v: V2, s: Samples): Promise<void
   if (!(await run($, moveArgv(tmp, v.samples, v.isWindows, true)))) await run($, removeFileArgv(tmp, v.isWindows))
 }
 
-/** The full grants of the active leases per resource (a read, no reclaim). */
-async function activeGrants(c: Ctx, $: EngineInterface, v: V2, caps: Readonly<Record<string, Capacity>>, now: number): Promise<Usage> {
+/** The full grants of the active leases per resource and their ids (a read, no reclaim). */
+async function activeGrants(c: Ctx, $: EngineInterface, v: V2, caps: Readonly<Record<string, Capacity>>, now: number): Promise<{ grants: Usage; ids: string[] }> {
   const scan = await scanLeases(c, $, v, now, false)
-  if (scan.kind === 'failed') return {}
-  return scan.active.map(e => leaseUsage(e.lease, caps)).reduce<Usage>((sum, u) => {
+  if (scan.kind === 'failed') return { grants: {}, ids: [] }
+  const grants = scan.active.map(e => leaseUsage(e.lease, caps)).reduce<Usage>((sum, u) => {
     const out = { ...sum }
     for (const [id, n] of Object.entries(u)) out[id] = (out[id] ?? 0) + n
     return out
   }, {})
+  return { grants, ids: scan.active.map(e => e.lease.leaseId) }
 }
 
 /** The probes a measurement answered, from what it found. */
@@ -118,9 +119,10 @@ export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: Read
   const answered = answeredOf(m.derived)
   for (const p of answered) c.s.probesWorked.add(p)
   for (const id of [...Object.keys(m.derived.mem), ...Object.keys(m.derived.load)]) c.s.measuredIds.add(id)
-  const grants = await activeGrants(c, $, v, caps, now)
+  const active = await activeGrants(c, $, v, caps, now)
+  const released = (prev?.leaseIds ?? []).filter(id => !active.ids.includes(id))
   const fresh: Samples = {
-    at: now, derived: m.derived, baseline: baselinesAfter(prev?.baseline ?? {}, m.derived, grants), probes: answered,
+    at: now, derived: m.derived, baseline: baselinesAfter(prev?.baseline ?? {}, m.derived, active.grants), probes: answered, leaseIds: active.ids, released,
     ...(prev ? { prevAt: prev.at } : {}), ...(Object.keys(m.raw).length > 0 ? { raw: m.raw, rawAt: m.rawAt } : prev?.raw ? { raw: prev.raw, rawAt: prev.rawAt } : {}),
     ...(m.peaks ? { peaks: m.peaks } : {}),
   }
@@ -163,6 +165,14 @@ export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly s
     else out.ledgerOnly.push(id)
   }
   return out
+}
+
+/** Clears the outside baselines in the samples file (no guard: last writer wins); false when there is no file. Never throws. */
+export async function resetBaseline($: EngineInterface, v: V2): Promise<boolean> {
+  const s = await readSamples($, v)
+  if (!s) return false
+  await writeSamples($, v, { ...s, baseline: {} })
+  return true
 }
 
 /** How often the sampler looks, and how old the file must be before it samples. */

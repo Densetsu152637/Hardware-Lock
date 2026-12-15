@@ -1,0 +1,102 @@
+import { expect, test } from 'claude-code/testing'
+
+import { bash, lock, rig, shell } from './harness'
+import type { World } from './harness'
+import { LEASES, leasesOn, machineIs, v2Dir } from './leaserig'
+import { MAX_ENTRIES, attribute, emptyProfiles, factorOf, learned, p90, parseProfiles, resetProfiles, runOf } from './profiles'
+
+// Lease mode (S7): learned profiles. Solo intervals give full samples, shared ones only raise; a run is the p90 of its
+// samples over its prior; after 3 runs the estimate follows the measurement with 20 % headroom, never below the floor.
+
+const run = (factor: number, raiseOnly = false) => ({ key: 'bulk io|disk-1', factor, raiseOnly })
+
+test('A7 pure: three solo runs move the estimate; before them the prior applies; the floor holds', () => {
+  const one = learned(emptyProfiles(), run(0.25), 1)
+  expect(factorOf(one, 'bulk io', 'disk-1')).toBe(1)
+  const three = [run(0.25), run(0.25)].reduce((p, r) => learned(p, r, 2), one)
+  expect(three.entries['bulk io|disk-1']).toMatchObject({ n: 3 })
+  expect(factorOf(three, 'bulk io', 'disk-1')).toBeLessThan(0.31)
+  expect(factorOf(three, 'bulk io', 'disk-1')).toBeGreaterThan(0.29)
+  const tiny = [run(0.01), run(0.01), run(0.01)].reduce((p, r) => learned(p, r, 3), emptyProfiles())
+  expect(factorOf(tiny, 'bulk io', 'disk-1')).toBe(0.25)
+})
+
+test('A7 pure: shared samples only raise an estimate, never lower it', () => {
+  const base = learned(emptyProfiles(), run(0.5), 1)
+  expect(learned(base, run(0.3, true), 2)).toEqual(base)
+  expect(learned(base, run(0.9, true), 2).entries['bulk io|disk-1']?.f).toBeGreaterThan(0.5)
+  expect(attribute({ measured: 50, baseline: 10, estimate: 30, sumEstimates: 60, solo: false })).toBeNull()
+  expect(attribute({ measured: 90, baseline: 10, estimate: 30, sumEstimates: 60, solo: false })).toEqual({ value: 40, raiseOnly: true })
+  expect(attribute({ measured: 30, baseline: 10, estimate: 80, sumEstimates: 80, solo: true })).toEqual({ value: 20, raiseOnly: false })
+})
+
+test('A7 pure: a run is the p90 of at least two samples over its prior', () => {
+  expect(p90([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).toBe(9)
+  expect(runOf('c', 'disk-1', { values: [20], raiseOnly: [false] }, 80)).toBeNull()
+  expect(runOf('c', 'disk-1', { values: [20, 24], raiseOnly: [false, false] }, 80)).toMatchObject({ factor: 0.3, raiseOnly: false })
+})
+
+test('S7: the store keeps at most 256 entries (the least recently updated go); a corrupt file reads as empty; reset by class', () => {
+  const many = Array.from({ length: MAX_ENTRIES + 5 }, (_, i) => i).reduce((p, i) => learned(p, { key: `c${i}|disk-1`, factor: 1, raiseOnly: false }, i), emptyProfiles())
+  expect(Object.keys(many.entries)).toHaveLength(MAX_ENTRIES)
+  expect(many.entries['c0|disk-1']).toBeUndefined()
+  expect(parseProfiles('{ not json')).toEqual(emptyProfiles())
+  expect(parseProfiles('{"v":7,"entries":{}}')).toEqual(emptyProfiles())
+  const two = learned(learned(emptyProfiles(), { key: 'a|cpu', factor: 1, raiseOnly: false }, 1), { key: 'b|cpu', factor: 1, raiseOnly: false }, 1)
+  expect(Object.keys(resetProfiles(two, 'a').entries)).toEqual(['b|cpu'])
+})
+
+/** Disk counters integrated over time from a busy share that changes as the test sets it. */
+const diskModel = (w: World) => {
+  const state = { busy: 0, t: 1000, idle: 0, last: w.clock.now() }
+  w.perfAt = now => {
+    const dt = (now - state.last) / 1000
+    state.idle += dt * (1 - state.busy)
+    state.t += dt
+    state.last = now
+    const disk = (n: number) => ({ name: `${n} X:`, idle: state.idle * 1e7, read: 0, write: 0, sys: state.t * 1e7, perf: state.t * 1e7, freq: 1e7 })
+    return JSON.stringify({ ramFreeKb: 30 * 1024 * 1024, ramTotalKb: 32 * 1024 * 1024, cpu: 5, disks: [disk(0), disk(1)] })
+  }
+  return state
+}
+
+/** One run of a bulk copy on disk-1 that keeps it `busy` (0-1) for about two minutes, then is released. */
+async function copyRun($: Parameters<typeof lock>[0], w: World, model: { busy: number }, busy: number): Promise<number> {
+  const started = bash($, 'robocopy D:\\src E:\\dst /e', 'Bash', { run_in_background: true })
+  await w.clock.advance(3_000)
+  await started
+  const granted = Number(leasesOn(w)[0]?.lease.amounts['disk-1'])
+  model.busy = busy
+  for (let i = 0; i < 5; i++) await w.clock.advance(30_000)
+  model.busy = 0
+  await lock($, { action: 'release' })
+  await w.clock.advance(20_000)
+  return granted
+}
+
+test('A7: after three solo runs of a disk-heavy class its estimate follows the measurement, shared by the lock folder', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  const model = diskModel(w)
+  await w.clock.advance(10_000)
+  const grants = []
+  for (let i = 0; i < 4; i++) grants.push(await copyRun($, w, model, 0.2))
+  expect(grants.slice(0, 3)).toEqual([80, 80, 80])
+  // Measured about 20 of the prior 80: factor about 0.25, estimate about 80 × 0.25 × 1.2 = 24 (sample edges add a little).
+  expect(grants[3]).toBeGreaterThanOrEqual(24)
+  expect(grants[3]).toBeLessThanOrEqual(27)
+  const store = JSON.parse(w.files.get(`${v2Dir(w)}/profiles.json`) ?? '{}')
+  expect(store.entries['bulk io|disk-1']).toMatchObject({ n: 4 })
+})
+
+test('A7: with learning off nothing is learned and the priors apply', { options: { lockModel: 'leases', learn: 'off' } }, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  const model = diskModel(w)
+  await w.clock.advance(10_000)
+  for (let i = 0; i < 3; i++) await copyRun($, w, model, 0.2)
+  expect(await copyRun($, w, model, 0.2)).toBe(80)
+  expect(w.files.has(`${v2Dir(w)}/profiles.json`)).toBe(false)
+})

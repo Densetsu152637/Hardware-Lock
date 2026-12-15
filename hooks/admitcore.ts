@@ -16,7 +16,7 @@ import type { Ctx } from './state'
 // the lease before its command runs. Readings and other slow probes are taken by the caller, before this step.
 
 /** What a decision grants: amounts per id, the exclusive ids, and the parallelism an elastic job was sized for. */
-export type Granted = { amounts: Usage; exclusive: string[]; jobs?: number }
+export type Granted = { amounts: Usage; exclusive: string[]; jobs?: number; /** The unscaled priors the amounts came from. */ priors?: Usage; /** Memory used at admission, per memory resource. */ baselines?: Usage }
 
 /** What a decision found: a grant, or the resources that refused it. */
 export type Decided = { ok: true; grant: Granted } | { ok: false; short: Shortfall[] }
@@ -56,7 +56,8 @@ const leaseOf = (info: LeaseInfo, grant: Granted, now: number): Lease => ({
   hardware: info.hardware, reason: info.reason, class: info.class, amounts: grant.amounts, exclusive: grant.exclusive,
   ...(grant.jobs !== undefined ? { jobs: grant.jobs } : {}), kind: info.kind, reservedUntil: info.reserveMs > 0 ? now + info.reserveMs : 0,
   shared: info.shared, acquiredAt: now, expectedEndAt: now + info.minutes * MINUTE_MS, heartbeatAt: now,
-  ...(info.baselines ? { baselines: info.baselines } : {}),
+  ...(grant.baselines ?? info.baselines ? { baselines: grant.baselines ?? info.baselines } : {}),
+  ...(grant.priors ? { priors: grant.priors } : {}),
 })
 
 /** Bridges every lock of the lease inside the guard; on a refusal the bridges made here are removed again. */

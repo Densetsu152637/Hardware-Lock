@@ -9,7 +9,7 @@ import type { Lease } from './records'
 export type Usage = Record<string, number>
 
 /** What a request asks: an amount per resource id, and the ids it wants whole. */
-export type Request = { amounts: Usage; exclusive: readonly string[] }
+export type Request = { amounts: Usage; exclusive: readonly string[]; /** The unscaled priors of learned amounts, kept on the lease. */ priors?: Usage }
 
 /** One measured resource as the live clause sees it: its total (physical or ceiling), what is used now, the outside baseline and the margin kept free. */
 export type LiveReading = { total: number; used: number; baseline: number; margin: number }

@@ -32,9 +32,14 @@ export type Samples = {
   prevAt?: number
   /** Lease ids released in the interval: attribution skips it. */
   released?: string[]
+  /** The lease ids active at `at`, to tell the next sample which were released. */
+  leaseIds?: string[]
 }
 
 const PROBES: readonly string[] = ['ram', 'vram', 'gpu', 'disk']
+
+/** The strings of an array. */
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
 
 /** The finite numbers of an object, by key. */
 const numbers = (v: unknown): Record<string, number> =>
@@ -85,6 +90,7 @@ export const parseSamples = (text: string): Samples | null => {
       peaks: peaksOf(f.get('peaks')),
       ...(typeof prevAt === 'number' ? { prevAt } : {}),
       ...(Array.isArray(released) ? { released: released.filter((x): x is string => typeof x === 'string') } : {}),
+      ...(Array.isArray(f.get('leaseIds')) ? { leaseIds: strings(f.get('leaseIds')) } : {}),
     }
   } catch { return null }
 }

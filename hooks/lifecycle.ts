@@ -132,7 +132,7 @@ export async function onSessionStart(c: Ctx, $: EngineInterface, e: Args<'sessio
     await $.command.register({
       name: COMMAND,
       description: 'Hardware Lock: status shows every resource lock, its holder and waiters, the disks and the load; pane opens a live pane of who holds and waits for each lock, subagents included; release [resources] frees this session\'s locks; break [resources] force-clears locks held by OTHER sessions (user-only escape hatch)',
-      argumentHint: '[status | pane | release [resources] | break [resources]]',
+      argumentHint: '[status | pane | release [resources] | break [resources] | profiles [reset [class|baseline]]]',
       immediate: true,
     })
   })

@@ -11,6 +11,8 @@ import type { V2 } from './ledgerguard'
 import { removeLeaseDir, scanLeases, writeLeaseRecord } from './leasefs'
 import { beatBridge, bridgeIdsFor, removeBridge, renewBridge } from './bridge'
 import { setStatus } from './panelive'
+import { attributeLeases, learnRuns, runsOf } from './profilesio'
+import type { Run } from './profiles'
 import { serial } from './state'
 import type { Ctx, LeaseHold } from './state'
 
@@ -57,11 +59,13 @@ async function lostLeases(c: Ctx, $: EngineInterface, holds: readonly LeaseHold[
  * in time they stay, to be adopted by the next admission or to go stale for 0.3 sessions). The guard token is checked
  * right before each removal. Never throws.
  */
-export async function tidyBridges(c: Ctx, $: EngineInterface, v: V2, ids: readonly string[]): Promise<void> {
-  if (ids.length === 0) return
+export async function tidyBridges(c: Ctx, $: EngineInterface, v: V2, ids: readonly string[], runs: readonly Run[] = []): Promise<void> {
+  if (ids.length === 0 && runs.length === 0) return
   const t = await takeGuard(c, $, v, (await $.clock.now()) + TIDY_GUARD_MS)
   if (!t) return
   try {
+    // A released lease's runs update the shared profiles here, under the guard; without the guard they are dropped.
+    if (runs.length > 0 && (await guardIsOurs($, v, t))) await learnRuns($, v, runs)
     const scan = await scanLeases(c, $, v, await $.clock.now(), true)
     if (scan.kind === 'failed' || scan.busy) return
     const needed = new Set(scan.active.flatMap(e => bridgeIdsFor(Object.keys(e.lease.amounts))))
@@ -77,6 +81,7 @@ export async function tidyBridges(c: Ctx, $: EngineInterface, v: V2, ids: readon
 /** Frees a lease now: forgotten, its directory renamed away (no guard: this only frees capacity), then its bridges tidied. */
 async function releaseLeaseNow(c: Ctx, $: EngineInterface, h: LeaseHold): Promise<boolean> {
   if (c.s.leases.get(h.lease.leaseId) !== h) return true
+  const runs = runsOf(c, h)
   c.s.leases.delete(h.lease.leaseId)
   stopLeaseBeatIfIdle(c)
   const v = v2Of(await layout(c, $))
@@ -84,7 +89,7 @@ async function releaseLeaseNow(c: Ctx, $: EngineInterface, h: LeaseHold): Promis
     if (!c.s.ended) { c.s.leases.set(h.lease.leaseId, h); ensureLeaseBeat(c, $) }
     return false
   }
-  await tidyBridges(c, $, v, leaseIds(h))
+  await tidyBridges(c, $, v, leaseIds(h), runs)
   return true
 }
 
@@ -157,6 +162,7 @@ async function beatLeases(c: Ctx, $: EngineInterface) {
     const v = v2Of(await layout(c, $))
     // A reservation nobody used by its time is released.
     for (const h of [...c.s.leases.values()].filter(x => x.lease.kind === 'reservation' && x.refs === 0 && now > x.lease.reservedUntil)) await releaseLeaseNow(c, $, h)
+    await attributeLeases(c, $, v)
     const gone = await beatRecords(c, $, v, now)
     const bridgeLost = await beatBridges(c, $, v)
     for (const h of bridgeLost) await removeLeaseDir($, v, h.name, 'lost')

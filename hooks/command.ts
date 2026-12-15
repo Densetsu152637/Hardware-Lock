@@ -7,6 +7,11 @@ import { exists, messageOf } from './io'
 import { layout, readOwner, releaseLock, resLayout } from './lockfs'
 import { isBridge } from './bridge'
 import { breakLeases } from './leasetool'
+import { releaseGuard, takeGuard, v2Of } from './ledgerguard'
+import { readProfiles, writeProfiles } from './profilesio'
+import { MIN_RUNS, resetProfiles } from './profiles'
+import type { Entry } from './profiles'
+import { resetBaseline } from './sampler'
 import { detectDisks, sessionCwd, validIds } from './probes'
 import { openPane, setStatus } from './panelive'
 import { stopHeartbeatIfIdle } from './holds'
@@ -21,6 +26,10 @@ import type { Ctx } from './state'
 const TYPED_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
 /** The width of the resource id column in the status report. */
 const ID_COLUMN = 9
+/** The width of the class|resource column of the profiles list. */
+const PROFILE_COLUMN = 28
+/** How long a profiles reset waits for the guard. */
+const RESET_GUARD_MS = 2_000
 
 /** What a /hwlock verb is handed: this session's main loop, the words after the verb, the whole text, its origin and the lock folder. */
 export type VerbInput = { who: Who; rest: string[]; args: string; origin: string; l: Layout }
@@ -54,6 +63,27 @@ async function breakVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<stri
   return cleared.length > 0 ? `Cleared ${cleared.join(', ')}. Their holders learn on their next heartbeat that they lost them; a run already started is not stopped.` : 'Nothing was held; nothing to clear.'
 }
 
+/** One profile entry for people: its class and resource, factor, runs and read share. */
+const entryLine = (key: string, e: Entry): string =>
+  `${key.padEnd(PROFILE_COLUMN)} factor ${e.f.toFixed(2)} after ${e.n} run${e.n === 1 ? '' : 's'}${e.n < MIN_RUNS ? ' (priors apply until 3)' : ''}${e.r !== undefined ? `, ${Math.round(e.r * 100)} % reads` : ''}`
+
+async function profilesVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<string> {
+  const v2 = v2Of(v.l)
+  const [sub = '', target = ''] = v.rest
+  if (sub.toLowerCase() !== 'reset') {
+    const p = await readProfiles($, v2)
+    const lines = Object.entries(p.entries).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, e]) => entryLine(k, e))
+    return [`Hardware Lock profiles (learning ${c.cfg.learn ? 'on' : 'off'})`, ...(lines.length > 0 ? lines : ['none learned yet'])].join('\n')
+  }
+  if (target === 'baseline') return (await resetBaseline($, v2)) ? 'Cleared the outside baselines; the next samples measure them again.' : 'No samples to clear.'
+  const t = await takeGuard(c, $, v2, (await $.clock.now()) + RESET_GUARD_MS)
+  if (!t) return 'The ledger guard was busy; nothing was reset. Try again.'
+  try {
+    await writeProfiles($, v2, resetProfiles(await readProfiles($, v2), target || undefined))
+  } finally { await releaseGuard($, v2, t) }
+  return target ? `Reset the profiles of ${target}.` : 'Reset every profile.'
+}
+
 async function paneVerb(c: Ctx, $: EngineInterface): Promise<string> {
   return openPane(c, $)
 }
@@ -83,7 +113,7 @@ async function statusVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<str
 
 /** The answer to a word that is no /hwlock verb. */
 const unknownVerb = (v: VerbInput): string =>
-  `"${v.args.trim()}" is not a Hardware Lock command: use status, pane, release [resources] or break [resources].`
+  `"${v.args.trim()}" is not a Hardware Lock command: use status, pane, release [resources], break [resources] or profiles [reset [class|baseline]].`
 
 /** Runs the verb the first word names (any case; none means status). */
 function runVerb(c: Ctx, $: EngineInterface, word: string, v: VerbInput): Promise<string> {
@@ -93,6 +123,7 @@ function runVerb(c: Ctx, $: EngineInterface, word: string, v: VerbInput): Promis
     case 'release': return releaseVerb(c, $, v)
     case 'break': return breakVerb(c, $, v)
     case 'pane': return paneVerb(c, $)
+    case 'profiles': return profilesVerb(c, $, v)
     case '':
     case 'status': return statusVerb(c, $, v)
     default: return Promise.resolve(unknownVerb(v))

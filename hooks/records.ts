@@ -79,6 +79,8 @@ export type Lease = {
   token: string
   /** Memory readings (MiB used) per resource at admission: the baseline its own attribution measures from. */
   baselines?: Record<string, number>
+  /** The static prior per resource the grant was scaled from: learning divides by it. */
+  priors?: Record<string, number>
 }
 
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
@@ -184,6 +186,7 @@ export const parseLease = (text: string): Lease | null => {
   const kind = o.get('kind'), cls = o.get('class'), hardware = o.get('hardware'), reason = o.get('reason'), agentId = o.get('agentId')
   const reservedUntil = o.get('reservedUntil'), expectedEndAt = o.get('expectedEndAt'), jobs = o.get('jobs')
   const baselines = numberMap(o.get('baselines'))
+  const priors = numberMap(o.get('priors'))
   return {
     v: 2, leaseId, sessionId, token, heartbeatAt, acquiredAt, amounts,
     agentId: str(agentId) ? agentId : '',
@@ -198,6 +201,7 @@ export const parseLease = (text: string): Lease | null => {
     shared: o.get('shared') === true,
     expectedEndAt: num(expectedEndAt) ? expectedEndAt : acquiredAt,
     ...(baselines ? { baselines } : {}),
+    ...(priors ? { priors } : {}),
   }
 }
 
