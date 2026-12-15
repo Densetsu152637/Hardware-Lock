@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 import { STALE_MS, isStale, mkdirArgv, moveArgv, removeDirArgv } from './logic'
 import type { Layout } from './logic'
 import type { Owner } from './records'
-import { exists, mtimeOf, rand, run } from './io'
+import { exists, listDir, mtimeOf, rand, run } from './io'
 import { freeOwnLock, moveLock, placeOwner, readOwnerSettled, resLayout, snapshot } from './lockfs'
 import { canJudge } from './judge'
 import { newToken } from './ledgerguard'
@@ -199,4 +199,20 @@ export async function removeBridge($: EngineInterface, l: Layout, id: string): P
   const read = await readOwnerSettled($, resLayout(l, id).owner)
   if (read.kind !== 'owner' || !isBridge(read.owner)) return false
   return freeOwnLock($, l, id, read.owner.token)
+}
+
+/**
+ * Removes every bridge in `locks/` that no active lease relies on: the last lease on its resource ended (released,
+ * expired, or its owner gone) and the bridge stayed. Call only inside the guard, after a full scan of the leases;
+ * `stillOurs` is asked before each removal, and each removal checks the bridge's own token. The ids removed. Never throws.
+ */
+export async function sweepBridges($: EngineInterface, l: Layout, needed: ReadonlySet<string>, stillOurs: () => Promise<boolean>): Promise<string[]> {
+  const listed = await listDir($, l.locks)
+  const ids = (listed ?? []).filter(e => e.kind === 'dir' && !needed.has(e.name)).map(e => e.name).sort()
+  const removed: string[] = []
+  for (const id of ids) {
+    if (!(await stillOurs())) break
+    if (await removeBridge($, l, id)) removed.push(id)
+  }
+  return removed
 }

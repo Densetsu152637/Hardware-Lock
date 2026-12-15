@@ -13,7 +13,7 @@ import { scanLeases } from './leasefs'
 import type { V2 } from './ledgerguard'
 import { READ_SAMPLE_WINDOWS, diskLoads, parseDiskstats, parseWindowsSample } from './diskload'
 import type { RawDisks } from './diskload'
-import { baselinesAfter, isFresh, liveReading, parseSamples, probeOf } from './samples'
+import { baselinesAfter, floorsAfter, isFresh, liveReading, parseSamples, probeOf } from './samples'
 import type { Derived, Probe, Samples } from './samples'
 import type { Ctx } from './state'
 
@@ -143,7 +143,7 @@ export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: Read
   const active = await activeGrants(c, $, v, caps, now)
   const released = (prev?.leaseIds ?? []).filter(id => !active.ids.includes(id))
   const fresh: Samples = {
-    at: now, derived: m.derived, baseline: baselinesAfter(prev?.baseline ?? {}, m.derived, active.grants), probes: answered, leaseIds: active.ids, released,
+    at: now, derived: m.derived, baseline: baselinesAfter(prev?.baseline ?? {}, m.derived, active.grants, prev?.floor ?? {}), floor: floorsAfter(prev?.floor ?? {}, m.derived, active.grants), probes: answered, leaseIds: active.ids, released,
     ...(prev ? { prevAt: prev.at } : {}), ...(Object.keys(m.raw).length > 0 ? { raw: m.raw, rawAt: m.rawAt } : prev?.raw ? { raw: prev.raw, rawAt: prev.rawAt } : {}),
     ...(m.peaks ? { peaks: m.peaks } : {}), ...(m.listed ?? prev?.listed ? { listed: m.listed ?? prev?.listed } : {}), ...(m.cpuRaw ? { cpuRaw: m.cpuRaw } : {}),
   }
@@ -211,7 +211,7 @@ export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly s
 export async function resetBaseline($: EngineInterface, v: V2): Promise<boolean> {
   const s = await readSamples($, v)
   if (!s) return false
-  await writeSamples($, v, { ...s, baseline: {} })
+  await writeSamples($, v, { ...s, baseline: {}, floor: {} })
   return true
 }
 

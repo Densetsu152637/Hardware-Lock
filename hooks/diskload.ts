@@ -16,7 +16,7 @@ export type Peak = { bps: number; at: number }
 
 /** Windows: memory, CPU load and every physical disk's raw perf counters in one PowerShell call (one start-up). */
 export const READ_SAMPLE_WINDOWS =
-  '$o = Get-CimInstance Win32_OperatingSystem; $c = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; ' +
+  '$o = Get-CimInstance Win32_OperatingSystem; $c = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor | Where-Object { $_.Name -eq \'_Total\' }).PercentProcessorTime; ' +
   '$d = @(Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk | Where-Object { $_.Name -ne \'_Total\' } | ForEach-Object { [pscustomobject]@{ ' +
   'name = [string]$_.Name; idle = [double]$_.PercentIdleTime; read = [double]$_.DiskReadBytesPersec; write = [double]$_.DiskWriteBytesPersec; ' +
   'sys = [double]$_.Timestamp_Sys100NS; perf = [double]$_.Timestamp_PerfTime; freq = [double]$_.Frequency_PerfTime } }); ' +

@@ -92,9 +92,15 @@ The user's principle: "the allocation should be serial, but the share of the res
   - For utilizations, `total` is the ceiling (`diskMaxUtil`, `gpuMaxUtil`) and `margin` is 0.
   - For cpu (0.4.1), `total` is cores × `cpuMaxUtil`/100, `margin` is 0, and outside busy cores up to `cpuMarginCores` count as noise (see 0.4.1 below).
   - `outside[r] = used[r] − realized[r]`, where `used = total − free` (or the measured load).
-  - `realized[r] = clamp(used[r] − baseline[r], 0, Σ grants[r])` estimates what the active leases use now, so
-    `outside[r] = max(baseline[r], used[r] − Σ grants[r])`. `baseline[r]` is outside use measured exactly over sample
-    intervals with no active lease on `r` (an EWMA), raised at once whenever `used − Σ grants` exceeds it.
+  - Memory: `realized[r] = clamp(used[r] − baseline[r], 0, Σ grants[r])` estimates what the active leases use now, so
+    `outside[r] = max(baseline[r], used[r] − Σ grants[r])`. `baseline[r]` is raised at once whenever `used − Σ grants`
+    exceeds it, and otherwise moves toward `max(used − Σ grants, floor[r])` by EWMA at every sample, also while leases
+    are active (0.4.2). `floor[r]` is outside use measured over sample intervals with no active lease on `r` (an EWMA),
+    so a lease using less than its grant never pulls the baseline under it, and a lease that once used far beyond its
+    grant does not keep the baseline up for as long as any lease runs.
+  - Loads (cpu, disk, GPU compute; 0.4.2): `outside[r] = max(used[r] − Σ grants[r], 0)` from the fresh reading, with no
+    sticky baseline. A lease's past overuse must not hold waiters out (it starved them for hours in 0.4.1), and
+    overcommitting a load only slows jobs.
   - This is **not** a guaranteed upper bound on outside use. Outside growth during a lease is booked to the leases until
     `used − Σ grants` exceeds the baseline. Example: baseline 10 GiB; A is granted 8 GiB and uses 2 GiB; outside use
     actually grows to 20 GiB; B (6 GiB) passes, and 34 GiB is needed of 32 GiB.
@@ -241,8 +247,9 @@ outside the guard, and the 60 s cache stays for the advisory note only.
   the file's (≤ 120 s old), or the tool and the poll take a 1 s two-shot sample. If no fresh reading can be had within the
   hook budget, ram and vram requests queue ('waiting for a reading') per section 2a. Only a resource with no probe on
   this machine is admitted on the ledger, as reported in status.
-- `baseline` is outside use per resource as defined in section 2a: an EWMA over intervals with no active lease on it,
-  raised at once to `used − Σ grants` when that is higher.
+- `baseline` is outside use per resource as defined in section 2a: raised at once to `used − Σ grants` when that is
+  higher, else an EWMA toward it at every sample (memory never under `floor`); `floor` is the memory outside use
+  measured with no active lease (an EWMA). The live clause reads the baseline for memory only.
 
 ## 5. Learning profiles (all resources)
 
@@ -394,7 +401,10 @@ take the guard to update profiles and remove bridges (N4):
 
 - A bridge is removed **only inside the guard**, and only when this tenure's listing shows no active v2 lease on `r`.
 - The guard token is re-read immediately before each removal, and the bridge's own token is checked.
-- If the guard cannot be had, the bridge stays, to be adopted by the next admission or to go stale for 0.3 sessions.
+- Every tenure that lists the leases in full (release, shrink, `break`, and each admission's serial step) sweeps every
+  bridge in `locks/` that no active lease needs (0.4.2), so the bridges of a lease that expired or whose owner went
+  away go too, not only those of the lease being released; an admission keeps the bridges it is about to make.
+- If the guard cannot be had, the bridge stays, to be swept by the next tenure or to go stale for 0.3 sessions.
 
 **`/hwlock break`** in lease mode renames the chosen leases away without the guard. Bridges follow the release rule.
 
@@ -487,8 +497,9 @@ S4-S10 sit behind `lockModel` (default `mutex`) until S11.
 - **Risks** *(est.)*:
   - Priors, the HDD seek penalty and NVMe peaks are unmeasured, and NVMe random I/O is under-measured.
   - Learning is slow when jobs rarely run solo; shared samples can only raise estimates.
-  - `baseline` only falls in intervals with no active lease, so a brief outside spike can keep admissions conservative
-    until then (status shows it; `/hwlock profiles reset baseline` clears it).
+  - A memory baseline falls back after a spike within a few samples, but never under the outside use last measured
+    with no lease (its floor), so a lasting outside drop during leases keeps admissions conservative until an interval
+    with no lease (`/hwlock profiles reset baseline` clears both).
   - A tool holder can grow past its share after others are admitted.
   - Windows sampling costs about 1 s of PowerShell per 8 s while leases or waiters exist.
   - The macOS probes are untested.
@@ -519,16 +530,28 @@ Readings the implementation chose where the design left room:
 
 ### 0.4.1: CPU in the live clause
 
-CPU is a measured resource like the others. Busy cores come from the Windows CPU load (percent × logical cores) or
+CPU is a measured resource like the others. Busy cores come from the Windows `\Processor(_Total)\% Processor Time`
+counter (`Win32_PerfFormattedData_PerfOS_Processor`, percent × logical cores; 0.4.2, replacing `Win32_Processor`
+LoadPercentage, which read 38 % against the counter's 21 %) or
 Linux `/proc/stat`: busy cores = Δ(non-idle jiffies, idle and iowait excluded) / Δ(total jiffies) × cores between
 consecutive samples. The load average is never used: it lags by a minute, so a lease ending while another runs would
 leave its load in `busy − Σ grants`, ratchet the baseline up and serialize overlapping builds. A first sample, before a
 delta exists, is no fresh reading. The clause for cpu is
 `max(0, outside − cpuMarginCores) + Σ grants + request ≤ cores × cpuMaxUtil / 100`, with `outside` estimated as for
-memory (`max(baseline, busy − Σ grants)`). The margin is applied as a noise allowance on measured outside use rather
+a load (`max(busy − Σ grants, 0)` from the fresh reading, since 0.4.2). The margin is applied as a noise allowance on measured outside use rather
 than as headroom added to the sum: added to the sum, it would refuse two `cargo build -j 8` on 16 idle cores (A1). The
 fresh-reading rule applies, re-checked inside the guard. Ledger-only only where no CPU probe can exist: an OS without
 one, or a POSIX system without `/proc/stat`. A failed sample (no answer, unparsable JSON, a null CPU load under load)
 is never a missing probe and never marks one: cpu requests (and, on an unparsable answer, disk requests) queue until a
 fresh reading. A job that demands no cpu never waits on CPU readings; an exclusive request skips the live clause.
 Learned cpu profiles use the same busy-core readings.
+
+### 0.4.2: waiter starvation
+
+Live data showed waiters refused for minutes to hours while capacity was free. A cargo lease granted 6 cores ran its
+default `-j` on all 24, so its overuse was booked as outside use: the cpu baseline rose to 15 busy cores and, decaying
+only over intervals with no active lease, stayed there while any cpu lease ran (15 + 6 granted + 6 asked > 24, with 5 to
+9 cores busy). The fix (section 2a): loads take outside use from the fresh reading alone; the baseline always decays,
+memory never under its idle floor (the A4 late-growth case still refuses); every guard tenure that lists the leases
+sweeps orphaned bridges (section 7, release); the Windows CPU reading is the `% Processor Time` counter.
+

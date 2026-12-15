@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import { HEARTBEAT_MS, TAG, holderText, moveArgv, ownerKeyOf } from './logic'
+import { HEARTBEAT_MS, TAG, holderText, moveArgv, ownerKeyOf, safeId } from './logic'
 import type { Layout, Who } from './logic'
 import { sortIds } from './resources'
 import { TOAST_WARN_MS, note, rand, run, toast } from './io'
@@ -9,7 +9,7 @@ import { tick } from './judge'
 import { guardIsOurs, releaseGuard, takeGuard, v2Of } from './ledgerguard'
 import type { V2 } from './ledgerguard'
 import { removeLeaseDir, scanLeases, writeLeaseRecord } from './leasefs'
-import { beatBridge, bridgeIdsFor, ensureBridge, isBridge, removeBridge, renewBridge } from './bridge'
+import { beatBridge, bridgeIdsFor, ensureBridge, isBridge, renewBridge, sweepBridges } from './bridge'
 import type { Owner } from './records'
 import { setStatus } from './panelive'
 import { attributeLeases, learnRuns, runsOf } from './profilesio'
@@ -69,11 +69,9 @@ export async function tidyBridges(c: Ctx, $: EngineInterface, v: V2, ids: readon
     if (runs.length > 0 && (await guardIsOurs($, v, t))) await learnRuns($, v, runs)
     const scan = await scanLeases(c, $, v, await $.clock.now(), true)
     if (scan.kind === 'failed' || scan.busy) return
-    const needed = new Set(scan.active.flatMap(e => bridgeIdsFor(Object.keys(e.lease.amounts))))
-    for (const id of bridgeIdsFor(ids)) {
-      if (needed.has(id) || !(await guardIsOurs($, v, t))) continue
-      if (await removeBridge($, v.base, id)) c.s.bridgeTokens.delete(id)
-    }
+    // Every bridge no active lease needs goes, not only `ids`'s: an expired or abandoned lease leaves its bridges behind.
+    const needed = new Set(scan.active.flatMap(e => bridgeIdsFor(Object.keys(e.lease.amounts)).map(safeId)))
+    for (const id of await sweepBridges($, v.base, needed, () => guardIsOurs($, v, t))) c.s.bridgeTokens.delete(id)
   } finally {
     await releaseGuard($, v, t)
   }

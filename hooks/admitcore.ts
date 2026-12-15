@@ -1,5 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
+import { safeId } from './logic'
 import type { Layout, Who } from './logic'
 import type { Lease, Owner } from './records'
 import { GUARD_MAX_MS, guardIsOurs, newToken, releaseGuard, takeGuard } from './ledgerguard'
@@ -7,7 +8,7 @@ import type { Tenure, V2 } from './ledgerguard'
 import { commitLease, leaseDirName, removeLeaseDir, scanLeases } from './leasefs'
 import type { LeaseEntry } from './leasefs'
 import type { Shortfall, Usage } from './ledger'
-import { dropBridges, ensureBridge, verifyBridges } from './bridge'
+import { bridgeIdsFor, dropBridges, ensureBridge, sweepBridges, verifyBridges } from './bridge'
 import type { BridgeRef } from './bridge'
 import type { Ctx } from './state'
 
@@ -88,6 +89,9 @@ async function inTenure(c: Ctx, $: EngineInterface, v: V2, t: Tenure, ask: StepA
   if (scan.kind === 'failed') return { ok: false, kind: 'busy', why: 'the leases could not be listed' }
   if (scan.busy) return { ok: false, kind: 'busy', why: 'a lease record could not be read' }
   const others = scan.active.filter(e => e.name !== ask.replaces)
+  // The bridges of leases that ended (released, expired, owner gone) go here, under the guard; this admission's stay.
+  const needed = new Set([...scan.active.flatMap(e => bridgeIdsFor(Object.keys(e.lease.amounts))), ...ask.bridgeIds].map(safeId))
+  for (const id of await sweepBridges($, v.base, needed, () => guardIsOurs($, v, t))) c.s.bridgeTokens.delete(id)
   const decided = decide(others.map(e => e.lease), await $.clock.now())
   if (!decided.ok) {
     if ('stale' in decided) return { ok: false, kind: 'busy', why: STALE_READING }

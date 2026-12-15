@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { fits, largestFit, ledgerUsed, nextBaseline, outsideOf, realizedOf } from './ledger'
+import { fits, largestFit, ledgerUsed, nextBaseline, nextFloor, outsideOf, realizedOf } from './ledger'
 import type { Capacity } from './capacity'
 import type { Lease } from './records'
 
@@ -41,6 +41,12 @@ test('ledger: the live clause counts every active grant in full: late growth and
   expect(at(12_000).ok).toBe(false)
   // The baseline rises at once when use beyond the grants exceeds it, and falls only with no lease active.
   expect(nextBaseline(10_000, 15_000, 2_000)).toBe(13_000)
-  expect(nextBaseline(10_000, 4_000, 2_000)).toBe(10_000)
+  expect(nextBaseline(10_000, 4_000, 2_000)).toBe(7_600)
+  // Memory: never decays under its idle floor. A load's outside use is the fresh reading beyond the grants alone.
+  expect(nextBaseline(10_000, 4_000, 2_000, 9_000)).toBe(9_700)
+  expect(nextFloor(9_000, 4_000, 2_000)).toBe(9_000)
+  expect(nextFloor(9_000, 4_000, 0)).toBe(7_500)
+  expect(outsideOf({ total: 24, used: 9, baseline: 18, margin: 0, load: true }, 6)).toBe(3)
+  expect(outsideOf({ total: 24, used: 9, baseline: 18, margin: 0 }, 6)).toBe(18)
   expect(nextBaseline(10_000, 5_000, 0)).toBe(8_500)
 })
