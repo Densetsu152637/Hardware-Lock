@@ -131,13 +131,18 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `holds.ts` | Holds: heartbeat, release policy, counting the commands that use them. |
 | `acquire-set.ts` | Taking a whole set, all or none, behind whoever is first in line. |
 | `waiting.ts` | Queueing, polling, reserving a freed set and waking its owner. |
-| `tool.ts` | The `hardware_lock` tool. |
+| `tool.ts` | The `hardware_lock` tool's actions. |
+| `toolviews.ts` | The tool's input, schema, description, answers and status views. |
 | `command.ts` | `/hwlock`. |
 | `guard.ts` | The shell guard on Bash and PowerShell calls. |
 | `lifecycle.ts` | Register reset and options, session start and end, turns, the pane's buttons. |
 | `pane.tsx` | Drawing the locks pane. |
 | `resources.ts` | Public boundary of `rules.ts` (command classification), `disks.ts` (paths, disks, resource names) and `readings.ts` (load readings and the load check). |
-| `logic.ts` | Owner and waiter records, paths and commands of the lock folder, staleness, queue order, the texts the model reads. |
+| `logic.ts` | Paths and commands of the lock folder, staleness, queue order, the texts the model reads. |
+| `records.ts` | Owner, waiter and lease records and their parsers. |
+| `demand.ts` | Lease mode: priors per workload class, default shares, checking a tool call's amounts. |
+| `jobs.ts` | The parallelism a build command gives in its own flags. |
+| `capacity.ts` | Lease mode: the capacity of each resource and reading the machine's cores and memory. |
 
 ### Manual two-session smoke check (Windows)
 

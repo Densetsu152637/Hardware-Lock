@@ -1,7 +1,9 @@
 import type { EngineInterface } from 'claude-code'
 
-import { AGING_MS, QUEUE_SCAN, ownerKeyOf, queueOf, unknownOwner } from './logic'
-import type { HeldView, Waiter, Who } from './logic'
+import { unknownOwner } from './records'
+import type { Waiter } from './records'
+import { AGING_MS, QUEUE_SCAN, ownerKeyOf, queueOf } from './logic'
+import type { HeldView, Who } from './logic'
 import { sortIds } from './resources'
 import { layout, freeOwnLock, resLayout, snapshot, sweepTombs } from './lockfs'
 import { coveringHold, holderOf, legacyHolder, sameOwner, tick } from './judge'

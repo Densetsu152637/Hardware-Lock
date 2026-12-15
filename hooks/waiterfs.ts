@@ -1,7 +1,9 @@
 import type { EngineInterface } from 'claude-code'
 
-import { RENAME_RETRY_MS, STALE_MS, TOMB_SWEEP_MS, moveArgv, ownerKeyOf, parseWaiter, removeFileArgv, safeId, waiterPath } from './logic'
-import type { Layout, Waiter, Who } from './logic'
+import { parseWaiter } from './records'
+import type { Waiter } from './records'
+import { RENAME_RETRY_MS, STALE_MS, TOMB_SWEEP_MS, moveArgv, ownerKeyOf, removeFileArgv, safeId, waiterPath } from './logic'
+import type { Layout, Who } from './logic'
 import { exists, listDir, pause, presence, rand, readText, retry, run } from './io'
 import { WAITERS_UNREADABLE, waiterSerial } from './state'
 import type { Ctx, Wait } from './state'

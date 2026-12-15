@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, On } from 'claude-code'
 
-import { UNREADABLE_SESSION } from './logic'
+import { UNREADABLE_SESSION } from './records'
 import type { LockView, PaneHolder, PaneMode, PaneOwner, PaneRow, PaneWaiter } from '../types'
 
 // The locks pane: every resource lock on the machine, who holds it (session and subagent) and who waits for it.

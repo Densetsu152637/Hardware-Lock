@@ -1,6 +1,7 @@
 import type { EngineInterface, EventName, EventResult, Hook, PluginOptions } from 'claude-code'
 
-import { POLL_MS, ownerKeyOf, parseWaiter, waiterPath } from './logic'
+import { parseWaiter } from './records'
+import { POLL_MS, ownerKeyOf, waiterPath } from './logic'
 import type { Who } from './logic'
 import { compileRules, parseUserRules } from './resources'
 import { PANE, REFRESH_KEY, RELEASE_PREFIX } from './pane'
@@ -12,7 +13,7 @@ import { detectDisks } from './probes'
 import { refreshPane, setStatus, startPane, stopPane } from './panelive'
 import { ensureHeartbeat, releaseHold } from './holds'
 import { releaseAgent, startPoll, stopPoll } from './waiting'
-import { TOOL_DESCRIPTION, TOOL_SCHEMA } from './tool'
+import { TOOL_DESCRIPTION, TOOL_SCHEMA } from './toolviews'
 import { COMMAND, DEFAULT_THRESHOLDS, freshState, holdKey } from './state'
 import type { Ctx, Look } from './state'
 

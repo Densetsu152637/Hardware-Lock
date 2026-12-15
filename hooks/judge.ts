@@ -1,7 +1,9 @@
 import type { EngineInterface } from 'claude-code'
 
-import { STALE_MS, TICK_GAP_MS, isStale, unknownOwner } from './logic'
-import type { Layout, Owner, Who } from './logic'
+import { unknownOwner } from './records'
+import type { Owner } from './records'
+import { STALE_MS, TICK_GAP_MS, isStale } from './logic'
+import type { Layout, Who } from './logic'
 import { snapshot } from './lockfs'
 import type { Snapshot } from './lockfs'
 import { holdKey } from './state'

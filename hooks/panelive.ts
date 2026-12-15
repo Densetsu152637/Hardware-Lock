@@ -1,10 +1,10 @@
 import type { EngineInterface } from 'claude-code'
 
+import type { Owner } from './records'
 import { holderText, queueOf } from './logic'
 import { sortIds } from './resources'
 import { PANE, PANE_TITLE, showLocks } from './pane'
 import type { LockView, PaneOwner } from '../types'
-import type { Owner } from './logic'
 import { agentNameOf } from './agents'
 import { messageOf } from './io'
 import { layout, resLayout, snapshot } from './lockfs'

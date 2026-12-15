@@ -1,7 +1,8 @@
 import type { EngineInterface } from 'claude-code'
 
+import type { Owner, Waiter } from './records'
 import { DEFAULT_EXPECTED_MIN, POLL_MS, QUEUE_SCAN, STALE_MS, freedNote, freedPrompt, ownerKeyOf, queueOf } from './logic'
-import type { Owner, Waiter, Who } from './logic'
+import type { Who } from './logic'
 import { agentNameOf, agentRunning } from './agents'
 import { TOAST_MS, note, settleWithin, toast } from './io'
 import { layout, resLayout, snapshot, sweepTombs } from './lockfs'

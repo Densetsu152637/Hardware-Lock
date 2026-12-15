@@ -15,7 +15,7 @@ import type { Claim, RunKind } from './holds'
 import { busy, claimOnChain } from './acquire-set'
 import type { ClaimAsk, ClaimResult, Refused } from './acquire-set'
 import { queueWithin } from './waiting'
-import { whoOf } from './tool'
+import { whoOf } from './toolviews'
 import type { Config, Ctx } from './state'
 
 // The shell guard: a heavy-looking Bash or PowerShell command takes the locks it needs around its run, or is refused.
