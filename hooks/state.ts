@@ -145,6 +145,10 @@ export type Config = {
   diskMaxUtil: number
   /** The GPU compute ceiling, percent. */
   gpuMaxUtil: number
+  /** The CPU ceiling, percent of the logical cores. */
+  cpuMaxUtil: number
+  /** Busy cores of outside use counted as noise by the CPU live clause. */
+  cpuMarginCores: number
   /** Learn per-workload profiles from measurements. */
   learn: boolean
 }
@@ -153,7 +157,7 @@ export type Config = {
 export type LockModel = 'mutex' | 'leases'
 
 /** The lease-mode options when the options do not set them (the user's decisions). */
-export const LEASE_DEFAULTS = { lockModel: 'leases' as LockModel, diskMaxUtil: 95, gpuMaxUtil: 100, adjustJobs: false, learn: true }
+export const LEASE_DEFAULTS = { lockModel: 'leases' as LockModel, diskMaxUtil: 95, gpuMaxUtil: 100, cpuMaxUtil: 100, cpuMarginCores: 0.5, adjustJobs: false, learn: true }
 
 /** The live locks pane: its refresh timer, and whether a refresh runs now or is asked for again. */
 export type PaneState = { timer: Timer | null; busy: boolean; again: boolean }
@@ -190,6 +194,8 @@ export const newCtx = (): Ctx => ({
     adjustJobs: LEASE_DEFAULTS.adjustJobs,
     diskMaxUtil: LEASE_DEFAULTS.diskMaxUtil,
     gpuMaxUtil: LEASE_DEFAULTS.gpuMaxUtil,
+    cpuMaxUtil: LEASE_DEFAULTS.cpuMaxUtil,
+    cpuMarginCores: LEASE_DEFAULTS.cpuMarginCores,
     learn: LEASE_DEFAULTS.learn,
   },
   layoutCache: null,

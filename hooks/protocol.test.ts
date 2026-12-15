@@ -73,7 +73,7 @@ test('F4: a holder whose guard a successor took over withdraws its lease before 
   shell(on)
   const w = await rig($, on)
   machineIs(w, CAP, 32_768, 2_048)
-  w.onWrite = { match: '/v2/tmp/', run: () => guardAs(w, 'successor', 0) }
+  w.onWrite = { match: '/lease.json', run: () => guardAs(w, 'successor', 0) }
   const got = await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'x' })
   expect(got).toMatchObject({ acquired: false, error: 'busy' })
   expect(leasesOn(w)).toEqual([])

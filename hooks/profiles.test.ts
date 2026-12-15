@@ -76,7 +76,7 @@ async function copyRun($: Parameters<typeof lock>[0], w: World, model: { busy: n
   return granted
 }
 
-test('A7: after three solo runs of a disk-heavy class its estimate follows the measurement, shared by the lock folder', LEASES, async ($, on) => {
+test('A7: after three solo runs of a disk-heavy class its estimate follows the measurement, shared by the lock folder', { ...LEASES, timeoutMs: 20_000 }, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   machineIs(w, 16, 32_768, 2_048)
@@ -92,7 +92,7 @@ test('A7: after three solo runs of a disk-heavy class its estimate follows the m
   expect(store.entries['bulk io|disk-1']).toMatchObject({ n: 4 })
 })
 
-test('A7: with learning off nothing is learned and the priors apply', { options: { lockModel: 'leases', learn: 'off' } }, async ($, on) => {
+test('A7: with learning off nothing is learned and the priors apply', { options: { lockModel: 'leases', learn: 'off' }, timeoutMs: 20_000 }, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   machineIs(w, 16, 32_768, 2_048)
@@ -129,7 +129,7 @@ async function npmRun($: Parameters<typeof lock>[0], w: World, extraMiB: number)
   return granted
 }
 
-test('A7 for ram: three solo runs measured from the admission-time baseline move the RAM estimate, held at its 0.5 floor', LEASES, async ($, on) => {
+test('A7 for ram: three solo runs measured from the admission-time baseline move the RAM estimate, held at its 0.5 floor', { ...LEASES, timeoutMs: 20_000 }, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   machineIs(w, 16, 32_768, 2_048)

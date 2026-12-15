@@ -1,4 +1,4 @@
-import type { Memory } from './resources'
+import type { Jiffies, Memory } from './resources'
 import type { Peak, RawDisks } from './diskload'
 import { nextBaseline } from './ledger'
 import type { LiveReading, Usage } from './ledger'
@@ -10,8 +10,8 @@ import { kindOfId } from './demand'
 /** A reading for the live clause must be at most this old where a probe works. */
 export const READING_GATE_MS = 10_000
 
-/** The probes a sample may carry: RAM, GPU memory, GPU compute, disk load. */
-export type Probe = 'ram' | 'vram' | 'gpu' | 'disk'
+/** The probes a sample may carry: busy cores, RAM, GPU memory, GPU compute, disk load. */
+export type Probe = 'cpu' | 'ram' | 'vram' | 'gpu' | 'disk'
 
 /** What one sample measured, per resource id: memory (MiB used and total) and load (0-100 units). */
 export type Derived = { mem: Record<string, Memory>; load: Record<string, number>; /** Disks: the share of bytes read in the interval. */ readShare?: Record<string, number> }
@@ -26,6 +26,8 @@ export type Samples = {
   raw?: RawDisks
   /** When `raw` was read. */
   rawAt?: number
+  /** Linux: /proc/stat jiffies at `at`, for the next sample's busy cores. */
+  cpuRaw?: Jiffies
   /** Each disk's peak throughput, for the NVMe throughput share. */
   peaks?: Record<string, Peak>
   /** The previous sample's time, for the attribution interval. */
@@ -38,7 +40,7 @@ export type Samples = {
   listed?: string[]
 }
 
-const PROBES: readonly string[] = ['ram', 'vram', 'gpu', 'disk']
+const PROBES: readonly string[] = ['cpu', 'ram', 'vram', 'gpu', 'disk']
 
 /** The strings of an array. */
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
@@ -67,6 +69,12 @@ const rawOf = (v: unknown): RawDisks | undefined => {
   return Object.keys(out).length > 0 ? out : undefined
 }
 
+/** Jiffies of an object, or undefined. */
+const jiffiesOf = (v: unknown): Jiffies | undefined => {
+  const n = numbers(v)
+  return n.busy !== undefined && n.total !== undefined ? { busy: n.busy, total: n.total } : undefined
+}
+
 /** The disk peaks of an object. */
 const peaksOf = (v: unknown): Record<string, Peak> => {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return {}
@@ -89,6 +97,7 @@ export const parseSamples = (text: string): Samples | null => {
       probes: Array.isArray(probes) ? probes.filter((p): p is Probe => typeof p === 'string' && PROBES.includes(p)) : [],
       ...(rawOf(f.get('raw')) ? { raw: rawOf(f.get('raw')) } : {}),
       ...(typeof rawAt === 'number' ? { rawAt } : {}),
+      ...(jiffiesOf(f.get('cpuRaw')) ? { cpuRaw: jiffiesOf(f.get('cpuRaw')) } : {}),
       peaks: peaksOf(f.get('peaks')),
       ...(typeof prevAt === 'number' ? { prevAt } : {}),
       ...(Array.isArray(released) ? { released: released.filter((x): x is string => typeof x === 'string') } : {}),
@@ -98,10 +107,10 @@ export const parseSamples = (text: string): Samples | null => {
   } catch { return null }
 }
 
-/** The probe that measures resource `id`, or undefined for one nothing measures (cpu, device). */
+/** The probe that measures resource `id`, or undefined for one nothing measures (device). */
 export const probeOf = (id: string): Probe | undefined => {
   const kind = kindOfId(id)
-  return kind === 'ram' || kind === 'vram' || kind === 'gpu' || kind === 'disk' ? kind : undefined
+  return kind === 'cpu' || kind === 'ram' || kind === 'vram' || kind === 'gpu' || kind === 'disk' ? kind : undefined
 }
 
 /** The measured use of `id` in a sample: memory used (MiB) or load (units); undefined when not measured. */
@@ -117,13 +126,13 @@ export const baselinesAfter = (prev: Readonly<Record<string, number>>, d: Derive
 }
 
 /** What the live clause needs of one resource beyond the sample: its total (memory) or ceiling (load) and its margin. */
-export type Bound = { total: number; margin: number }
+export type Bound = { total: number; margin: number; /** CPU: outside use up to this counts as none (noisy readings). */ noise?: number }
 
 /** The live reading of `id` from a sample, or undefined when it holds none. */
 export const liveReading = (s: Samples, id: string, bound: Bound): LiveReading | undefined => {
   const used = usedIn(s.derived, id)
   if (used === undefined) return undefined
-  return { total: bound.total, used, baseline: s.baseline[id] ?? Math.max(used, 0), margin: bound.margin }
+  return { total: bound.total, used, baseline: s.baseline[id] ?? Math.max(used, 0), margin: bound.margin, ...(bound.noise !== undefined ? { noise: bound.noise } : {}) }
 }
 
 /** Whether a sample taken at `at` is fresh enough for the live clause at `now`. */

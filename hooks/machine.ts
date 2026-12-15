@@ -48,6 +48,6 @@ export async function capacitiesFor(c: Ctx, $: EngineInterface, l: Layout, extra
   const disks = [...new Set([...c.s.disks.map(d => d.id), ...extraIds.filter(id => id === 'disk' || id.startsWith('disk-'))])]
   return capacitiesOf(info, disks, {
     minFreeRamPercent: c.cfg.th.minFreeRamPercent, minFreeVramMiB: c.cfg.th.minFreeVramMiB,
-    diskMaxUtil: c.cfg.diskMaxUtil, gpuMaxUtil: c.cfg.gpuMaxUtil, overrides: c.cfg.capacity,
+    diskMaxUtil: c.cfg.diskMaxUtil, gpuMaxUtil: c.cfg.gpuMaxUtil, cpuMaxUtil: c.cfg.cpuMaxUtil, overrides: c.cfg.capacity,
   })
 }

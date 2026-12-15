@@ -39,10 +39,13 @@ export const guardAs = (w: World, token: string, ageMs = 0): void => {
 /** The tests' options for a lease-mode session. */
 export const LEASES = { options: { lockModel: 'leases' } }
 
-/** The machine as the probes answer: `cores` logical cores and `ramMiB` of RAM, `usedMiB` of it in use (null: the RAM probe fails). */
-export const machineIs = (w: World, cores: number, ramMiB: number, usedMiB: number | null): void => {
+/**
+ * The machine as the probes answer: `cores` logical cores and `ramMiB` of RAM, `usedMiB` of it in use (null: the probe
+ * fails), and a realistic idle CPU (`cpuPercent`, default 2 %: a third of a core of 16, under the CPU noise margin).
+ */
+export const machineIs = (w: World, cores: number, ramMiB: number, usedMiB: number | null, cpuPercent = 2): void => {
   w.answers.machine = JSON.stringify({ cores, ramTotalKb: ramMiB * 1024 })
-  w.answers.readings = usedMiB === null ? null : JSON.stringify({ ramFreeKb: (ramMiB - usedMiB) * 1024, ramTotalKb: ramMiB * 1024, cpu: 10 })
+  w.answers.readings = usedMiB === null ? null : JSON.stringify({ ramFreeKb: (ramMiB - usedMiB) * 1024, ramTotalKb: ramMiB * 1024, cpu: cpuPercent })
 }
 
 /** A bridge record in `locks/<id>`, as lease mode writes it, its heartbeat `ageMs` ago. */
