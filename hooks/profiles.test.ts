@@ -3,6 +3,8 @@ import { expect, test } from 'claude-code/testing'
 import { bash, lock, rig, shell } from './harness'
 import type { World } from './harness'
 import { LEASES, leasesOn, machineIs, v2Dir } from './leaserig'
+import { classify, compileRules } from './resources'
+import { planOf } from './plan'
 import { MAX_ENTRIES, attribute, emptyProfiles, factorOf, learned, p90, parseProfiles, resetProfiles, runOf } from './profiles'
 
 // Lease mode (S7): learned profiles. Solo intervals give full samples, shared ones only raise; a run is the p90 of its
@@ -99,4 +101,41 @@ test('A7: with learning off nothing is learned and the priors apply', { options:
   for (let i = 0; i < 3; i++) await copyRun($, w, model, 0.2)
   expect(await copyRun($, w, model, 0.2)).toBe(80)
   expect(w.files.has(`${v2Dir(w)}/profiles.json`)).toBe(false)
+})
+
+test('S8 pure: memory floors at 0.5 and cpu at 0.25; an elastic class learns one factor across j', () => {
+  const learnt = (key: string, f: number) => [1, 2, 3].reduce(p => learned(p, { key, factor: f, raiseOnly: false }, 1), emptyProfiles())
+  expect(factorOf(learnt('cargo|ram', 0.1), 'cargo', 'ram')).toBe(0.5)
+  expect(factorOf(learnt('cargo|cpu', 0.1), 'cargo', 'cpu')).toBe(0.25)
+  const p = learnt('cargo|ram', 0.5)
+  const caps = { cpu: { cap: 16, unit: 'core', mutex: false }, ram: { cap: 29_000, unit: 'MiB', total: 32_768, mutex: false } }
+  const demand = classify('cargo build -j 8', compileRules([]), { builds: true }).demands
+  const at8 = planOf({ kind: 'rules', demands: demand, adjustJobs: false }, ['cpu', 'ram'], caps, p)
+  expect(at8.fixed?.amounts.ram).toBe(Math.ceil((1024 + 768 * 8) * 0.6))
+  expect(at8.fixed?.priors?.ram).toBe(1024 + 768 * 8)
+})
+
+/** One background npm build that uses `extraMiB` of RAM above the outside use for about two minutes, then is released. */
+async function npmRun($: Parameters<typeof lock>[0], w: World, extraMiB: number): Promise<number> {
+  const started = bash($, 'npm run build', 'Bash', { run_in_background: true })
+  await w.clock.advance(3_000)
+  await started
+  const granted = Number(leasesOn(w)[0]?.lease.amounts.ram)
+  machineIs(w, 16, 32_768, 2_048 + extraMiB)
+  for (let i = 0; i < 5; i++) await w.clock.advance(30_000)
+  machineIs(w, 16, 32_768, 2_048)
+  await lock($, { action: 'release' })
+  await w.clock.advance(20_000)
+  return granted
+}
+
+test('A7 for ram: three solo runs measured from the admission-time baseline move the RAM estimate, held at its 0.5 floor', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  const grants = []
+  for (let i = 0; i < 4; i++) grants.push(await npmRun($, w, 512))
+  expect(grants.slice(0, 3)).toEqual([2_048, 2_048, 2_048])
+  // 512 of 2048 is a factor of 0.25: the memory floor of 0.5 holds the estimate at 1024.
+  expect(grants[3]).toBe(1_024)
 })

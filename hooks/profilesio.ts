@@ -22,7 +22,7 @@ import type { Ctx, LeaseHold } from './state'
 const JSON_INDENT = 2
 
 /** The resource kinds whose use is learned. */
-export const LEARNED_KINDS: readonly Kind[] = ['disk', 'gpu']
+export const LEARNED_KINDS: readonly Kind[] = ['disk', 'gpu', 'cpu', 'ram', 'vram']
 
 /** Reads the profiles store; none or a corrupt one reads as empty. Never throws. */
 export async function readProfiles($: EngineInterface, v: V2): Promise<Profiles> {

@@ -35,17 +35,24 @@ export async function readSamples($: EngineInterface, v: V2): Promise<Samples | 
   return text === null ? null : parseSamples(text)
 }
 
-/** RAM and the raw disk counters: one PowerShell call on Windows, /proc/meminfo and /proc/diskstats elsewhere. */
-async function readHost(c: Ctx, $: EngineInterface, l: Layout, wantDisks: boolean): Promise<{ mem?: Memory; disks: RawDisks }> {
+/** What the host measured: RAM, busy cores, and the raw disk counters. */
+type Host = { mem?: Memory; busyCores?: number; disks: RawDisks }
+
+/** RAM, busy cores and the raw disk counters: one PowerShell call on Windows (CPU load × cores), /proc elsewhere (loadavg). */
+async function readHost(c: Ctx, $: EngineInterface, l: Layout, wantDisks: boolean): Promise<Host> {
+  const cores = c.s.machine?.info.cores
   if (l.isWindows) {
     const text = await runOut($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', READ_SAMPLE_WINDOWS], READ_TIMEOUT_MS)
-    return text === null ? { disks: {} } : parseWindowsSample(text)
+    if (text === null) return { disks: {} }
+    const got = parseWindowsSample(text)
+    return { ...(got.mem ? { mem: got.mem } : {}), disks: got.disks, ...(got.cpuPercent !== undefined && cores ? { busyCores: (got.cpuPercent * cores) / PERCENT } : {}) }
   }
   const meminfo = await readText($, '/proc/meminfo')
   const mem = meminfo === null ? undefined : parseMeminfo(meminfo)
+  const load = Number(((await readText($, '/proc/loadavg')) ?? '').trim().split(/\s+/)[0])
   const stats = wantDisks ? await readText($, '/proc/diskstats') : null
   const disks = stats === null ? {} : parseDiskstats(stats, await $.clock.now(), c.s.disks.map(d => d.id))
-  return { ...(mem ? { mem } : {}), disks }
+  return { ...(mem ? { mem } : {}), disks, ...(Number.isFinite(load) && load > 0 ? { busyCores: load } : {}) }
 }
 
 /** The GPUs' memory and compute now. */
@@ -67,7 +74,7 @@ type Measured = { derived: Derived; raw: RawDisks; rawAt: number; peaks: Samples
  */
 async function measure(c: Ctx, $: EngineInterface, l: Layout, probes: ReadonlySet<Probe>, prev: Samples | null): Promise<Measured> {
   const wantDisks = probes.has('disk')
-  const first = probes.has('ram') || wantDisks ? await readHost(c, $, l, wantDisks) : { disks: {} }
+  const first: Host = probes.has('ram') || wantDisks ? await readHost(c, $, l, wantDisks) : { disks: {} }
   const firstAt = await $.clock.now()
   const usable = prev?.raw && prev.rawAt !== undefined && firstAt - prev.rawAt <= RAW_MAX_AGE_MS && firstAt - prev.rawAt >= TWO_SHOT_MS ? prev.raw : undefined
   let raw = first.disks
@@ -81,7 +88,8 @@ async function measure(c: Ctx, $: EngineInterface, l: Layout, probes: ReadonlySe
   const loads = wantDisks && base ? diskLoads(base, raw, c.s.disks, prev?.peaks ?? {}, now) : { load: {}, readShare: {}, peaks: prev?.peaks ?? {} }
   const gpus = probes.has('vram') || probes.has('gpu') ? await readGpus($) : { mem: {}, load: {} }
   const mem: Record<string, Memory> = { ...(first.mem ? { ram: first.mem } : {}), ...gpus.mem }
-  return { derived: { mem, load: { ...loads.load, ...gpus.load }, readShare: loads.readShare }, raw, rawAt: now, peaks: loads.peaks }
+  const cpu: Record<string, number> = first.busyCores !== undefined ? { cpu: first.busyCores } : {}
+  return { derived: { mem, load: { ...loads.load, ...gpus.load, ...cpu }, readShare: loads.readShare }, raw, rawAt: now, peaks: loads.peaks }
 }
 
 /** Writes the samples file whole: a temp file in `v2/tmp` renamed over it. Never throws. */

@@ -46,11 +46,13 @@ const windowsDiskId = (name: string): string | undefined => {
   return n === undefined ? undefined : `disk-${n}`
 }
 
-/** Parses READ_SAMPLE_WINDOWS output: memory and the raw counters of each disk. Never throws. */
-export const parseWindowsSample = (stdout: string): { mem?: Memory; disks: RawDisks } => {
+/** Parses READ_SAMPLE_WINDOWS output: memory, CPU load (percent) and the raw counters of each disk. Never throws. */
+export const parseWindowsSample = (stdout: string): { mem?: Memory; disks: RawDisks; cpuPercent?: number } => {
   const mem = parseWindowsMemory(stdout)
   try {
     const o: unknown = JSON.parse(stdout.trim())
+    const cpu = o !== null && typeof o === 'object' ? new Map(Object.entries(o)).get('cpu') : undefined
+    const cpuPercent = typeof cpu === 'number' && Number.isFinite(cpu) ? { cpuPercent: cpu } : {}
     const list = o !== null && typeof o === 'object' ? new Map(Object.entries(o)).get('disks') : undefined
     const items = Array.isArray(list) ? list : list !== null && typeof list === 'object' ? [list] : []
     const disks: RawDisks = Object.fromEntries(items.flatMap((item: unknown) => {
@@ -62,7 +64,7 @@ export const parseWindowsSample = (stdout: string): { mem?: Memory; disks: RawDi
       if (!id || idle === undefined || read === undefined || write === undefined || sys === undefined || perf === undefined || !freq) return []
       return [[id, { ti: sys / HUNDRED_NS_PER_S, idle: idle / HUNDRED_NS_PER_S, tb: perf / freq, read, write }]]
     }))
-    return { ...(mem ? { mem } : {}), disks }
+    return { ...(mem ? { mem } : {}), disks, ...cpuPercent }
   } catch { return { ...(mem ? { mem } : {}), disks: {} } }
 }
 
