@@ -114,6 +114,8 @@ export const freshState = () => ({
   measuredIds: new Set<string>(),
   /** Lease mode: what this session has attributed to each of its leases, by lease id. */
   tracks: new Map<string, LeaseTracks>(),
+  /** Lease mode: measured use beyond a tool lease's share, by lease id: told in the holder's next tool answer and in status. */
+  overruns: new Map<string, string>(),
   /** Lease mode: the machine-wide sampler timer. */
   sampler: null as Timer | null,
 })

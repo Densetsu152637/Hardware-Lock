@@ -9,6 +9,10 @@ import { layout, resLayout, snapshot } from './lockfs'
 import { holderOf, legacyHolder, sameOwner, staleNow, tick } from './judge'
 import { readWaiters } from './waiterfs'
 import { labelOf, readNow, validIds } from './probes'
+import { leaseRows } from './leasestatus'
+import type { LeaseRow } from './leasestatus'
+import { ownerOfLease } from './leaseviews'
+import { isBridge } from './bridge'
 import { holdKey, minutesOf } from './state'
 import type { Ctx, Look } from './state'
 
@@ -75,7 +79,7 @@ export async function heldAnswer($: EngineInterface, look: Look, who: Who, ids: 
 }
 
 /** One resource as status shows it: its holder (null when free), whether a stale holder is present, and its queue. */
-export type ResourceRow = { id: string; label: string; holder: Owner | null; isStale: boolean; waiters: Waiter[] }
+export type ResourceRow = { id: string; label: string; holder: Owner | null; isStale: boolean; waiters: Waiter[]; /** Lease mode: holders, ledger use and measurements. */ lease?: LeaseRow }
 
 /**
  * Reads every resource lock, the queue, the 0.1.x lock and the load, for `who`.
@@ -88,9 +92,16 @@ export async function statusOf(c: Ctx, $: EngineInterface, who: Who) {
   const all = await readWaiters($, l, now)
   const legacy = await legacyHolder(c, $, l)
   const rows: ResourceRow[] = []
-  for (const id of validIds(c)) {
+  const ids = validIds(c)
+  const leases = c.cfg.lockModel === 'leases' ? await leaseRows(c, $, l, ids) : new Map<string, LeaseRow>()
+  for (const id of ids) {
     const snap = await snapshot($, resLayout(l, id))
-    rows.push({ id, label: labelOf(c, id), holder: holderOf(c, snap, now), isStale: staleNow(c, snap, now), waiters: queueOf(all.filter(w => w.resources.includes(id)), now) })
+    const lease = leases.get(id)
+    const old = holderOf(c, snap, now)
+    // In lease mode a bridge stands for the leases: the largest lease holder is named instead.
+    const top = lease?.holders[0]
+    const holder = isBridge(old) ? (top ? ownerOfLease(top.lease) : null) : old ?? (top ? ownerOfLease(top.lease) : null)
+    rows.push({ id, label: labelOf(c, id), holder, isStale: staleNow(c, snap, now), waiters: queueOf(all.filter(w => w.resources.includes(id)), now), ...(lease ? { lease } : {}) })
   }
   const readings = await readNow(c, $, l, ['cpu', 'ram', 'gpu', 'vram'])
   return { l, now, rows, legacy, readings, who }
@@ -99,8 +110,14 @@ export async function statusOf(c: Ctx, $: EngineInterface, who: Who) {
 /** One resource row of the status answer. */
 const rowView = (c: Ctx, r: ResourceRow, who: Who, now: number) => ({
   resource: r.id, label: r.label !== r.id ? r.label : undefined,
-  held: Boolean(r.holder), heldByYou: Boolean(r.holder && sameOwner(r.holder, who) && c.s.holds.has(holdKey(who, r.id))),
+  held: Boolean(r.holder),
+  heldByYou: Boolean(r.holder && sameOwner(r.holder, who) && c.s.holds.has(holdKey(who, r.id))) || [...c.s.leases.values()].some(h => sameOwner(h.who, who) && r.id in h.lease.amounts),
   holder: r.holder ? holderView(r.id, r.holder, now) : undefined,
+  ...(r.lease ? {
+    capacity: r.lease.capacity, used: r.lease.used, unit: r.lease.unit, measured: r.lease.measured !== undefined ? Math.round(r.lease.measured) : undefined,
+    ledgerOnly: r.lease.ledgerOnly || undefined, overuse: r.lease.overuse || undefined,
+    holders: r.lease.holders.map(h => ({ ...holderView(r.id, ownerOfLease(h.lease), now), amount: h.amount, exclusive: h.lease.exclusive.includes(r.id) || undefined })),
+  } : {}),
   waiters: r.waiters.map(w => ({ sessionId: w.sessionId, agentId: w.agentId || undefined, resources: w.resources, reason: w.reason, waitingMinutes: minutesOf(now - w.registeredAt) })),
 })
 
@@ -111,6 +128,15 @@ export const TOOL_DESCRIPTION =
   'Call this tool with action "acquire" (resources, reason, expectedMinutes) for a long run that spans several commands, or to queue for resources that are held: all of the resources are taken or none, and when none are taken the session is queued and told when all are free (do other ready work, do not poll). ' +
   'Action "release" (optional resources) frees what you took; locks are also released when the session ends and taken over if the holder stops responding. Action "status" shows every resource, its holder and waiters, the disks found and live load readings. ' +
   'Each agent owns its own locks; acquire with shareWithSubagents: true for a main-loop run that subagents carry out. The old "hardware" label still works and maps to resources.'
+
+/** The tool's description in lease mode (lockModel leases), as the model reads it. */
+export const TOOL_DESCRIPTION_LEASES =
+  'Machine-wide weighted leases for the hardware heavy local jobs compete for, shared by every Claude Code session on this computer. Resources: cpu (cores), ram (MiB), gpu and vram (GPU 0 compute in load units of 100, and memory in MiB; gpu-<i>/vram-<i> for others), device, and one per physical disk (disk-<id>, load units of 100; aliases "disk:D:", "disk:/mnt/x", "disk", "disks", "all"). Jobs share a resource while their amounts fit its capacity and the measured use. ' +
+  'Benchmarks, GPU jobs, stress tests, emulators, flashing, disk-heavy copies, builds and full test suites take a lease sized for them automatically around Bash and PowerShell: a foreground command releases it when it ends, a background command keeps it until you release it, and a command that does not fit waits a few seconds, then is refused with the holders named (and, for a build, a -j that fits) and its owner queued; retry later. ' +
+  'Call this tool with action "acquire" for a run that spans several commands, or to queue: with resource names only it takes the default share (cpu 1 core, ram and vram 25 %, gpu compute 50 %, disk 25 %, a device whole), with "amounts" exact figures, with "exclusive": true every named resource whole (as 0.3 did). All or none; when it does not fit the session is queued and told when it is reserved (do other ready work, do not poll). ' +
+  'Only the granted amounts are yours: other jobs may be admitted beside them, so a job that grows beyond its share after that can run short; acquire with amounts or exclusive when it needs more (an answer notes measured use beyond your share). ' +
+  'Action "release" (optional resources) frees what you took; leases are also released when the session ends and reclaimed if the holder stops responding. Action "status" shows each resource\'s capacity, what is granted and measured, its holders with their amounts, and its waiters. ' +
+  'Each agent owns its own leases; acquire with shareWithSubagents: true for a main-loop run that subagents carry out.'
 
 /** The tool's input schema. */
 export const TOOL_SCHEMA = {

@@ -7,6 +7,8 @@ import { exists, messageOf } from './io'
 import { layout, readOwner, releaseLock, resLayout } from './lockfs'
 import { isBridge } from './bridge'
 import { breakLeases } from './leasetool'
+import { useText } from './leasestatus'
+import { ownerOfLease } from './leaseviews'
 import { releaseGuard, takeGuard, v2Of } from './ledgerguard'
 import { readProfiles, writeProfiles } from './profilesio'
 import { MIN_RUNS, resetProfiles } from './profiles'
@@ -95,8 +97,11 @@ async function statusVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<str
   const resourceLines = st.rows.flatMap(r => {
     const mineHere = r.holder ? c.s.holds.has(holdKey({ sessionId: r.holder.sessionId, agentId: r.holder.agentId }, r.id)) && r.holder.sessionId === who.sessionId : false
     const holder = r.holder ? `${mineHere ? 'held by THIS session' : 'held'}: ${holderText(r.holder, st.now)}` : r.isStale ? 'free (a stale holder is present and will be taken over)' : 'free'
+    const lease = r.lease
+    const leaseLines = lease ? [`  ${useText(lease)}`, ...lease.holders.map(h => `  ${h.amount} ${lease.unit}${h.lease.exclusive.includes(r.id) ? ' (whole)' : ''}: ${holderText(ownerOfLease(h.lease), st.now)}`)] : []
     return [
       `${r.id.padEnd(ID_COLUMN)} ${holder}`,
+      ...leaseLines,
       ...r.waiters.map((w, i) => `  waiter ${i + 1}: session ${w.sessionId}${w.agentId ? ` (agent ${w.agentId})` : ''} for ${w.resources.join(', ')}${w.reason ? ` (${w.reason})` : ''}${w.notifiedAt ? ', woken' : ''}`),
     ]
   })
@@ -106,7 +111,8 @@ async function statusVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<str
     ...(st.legacy ? [`0.1.x lock held by ${holderText(st.legacy, st.now)}: it stands for every resource`] : []),
     `disks     ${c.s.disks.map(d => `${d.id} = ${d.label}`).join('; ')}${c.s.disksFailed ? ' (detection failed)' : ''}`,
     `load      ${readingsLine(st.readings)} (advisory; notes appear below ${c.cfg.th.minFreeRamPercent}% free RAM, ${c.cfg.th.minFreeVramMiB} MiB free VRAM, above ${c.cfg.th.maxCpuPercent}% CPU)`,
-    `options   enforce=${c.cfg.enforce} lockBuilds=${c.cfg.builds ? 'on' : 'off'} rules=${c.cfg.rules.compiled.length}${c.cfg.invalid.length ? ` (${c.cfg.invalid.length} invalid ignored)` : ''}`,
+    ...[...c.s.overruns.values()].map(o => `overrun   ${o}`),
+    `options   lockModel=${c.cfg.lockModel} enforce=${c.cfg.enforce} lockBuilds=${c.cfg.builds ? 'on' : 'off'} rules=${c.cfg.rules.compiled.length}${c.cfg.invalid.length ? ` (${c.cfg.invalid.length} invalid ignored)` : ''}`,
     `root      ${l.root}`,
   ].join('\n')
 }

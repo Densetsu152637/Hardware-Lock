@@ -88,6 +88,7 @@ export async function attributeLeases(c: Ctx, $: EngineInterface, v: V2): Promis
       const solo = on.length === 1 && on[0]?.lease.leaseId === h.lease.leaseId && on.every(e => e.lease.acquiredAt <= prevAt) && !(await oldLockOn(c, $, v, id, s.at))
       const got = attribute({ measured, baseline, estimate, sumEstimates: on.reduce((sum, e) => sum + (e.lease.amounts[id] ?? 0), 0), solo })
       if (!got) continue
+      if (solo && h.lease.kind === 'tool' && got.value > estimate) c.s.overruns.set(h.lease.leaseId, `measured ${Math.round(got.value)} exceeds your share ${estimate} of ${id}; acquire again with amounts or exclusive`)
       const tr = t.tracks[id] ?? { values: [], raiseOnly: [] }
       t.tracks[id] = { values: [...tr.values, got.value], raiseOnly: [...tr.raiseOnly, got.raiseOnly] }
       const share = s.derived.readShare?.[id]

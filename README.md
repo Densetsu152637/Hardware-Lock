@@ -163,6 +163,7 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `profiles.ts` | Lease mode: learned profiles: attribution rules, p90 runs, EWMA factor, floor, bounded store (pure). |
 | `profilesio.ts` | Lease mode: attribution at the heartbeat and learning at release, under the guard. |
 | `seek.ts` | Lease mode: the HDD seek penalty for mixed jobs (pure). |
+| `leasestatus.ts` | Lease mode: holders, grants of capacity, measured use and notes per resource, for status, the pane and the tool. |
 | `capacity.ts` | Lease mode: the capacity of each resource and reading the machine's cores and memory. |
 
 ### Manual two-session smoke check (Windows)

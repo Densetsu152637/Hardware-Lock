@@ -15,12 +15,12 @@ import { detectDisks } from './probes'
 import { refreshPane, setStatus, startPane, stopPane } from './panelive'
 import { ensureHeartbeat, releaseHold } from './holds'
 import { releaseAgent, startPoll, stopPoll } from './waiting'
-import { endLeases, ensureLeaseBeat } from './leasehold'
+import { endLeases, ensureLeaseBeat, shrinkLease } from './leasehold'
 import { stopSampler } from './sampler'
 import { scanLeases } from './leasefs'
 import { v2Of } from './ledgerguard'
 import { bridgeIdsFor } from './bridge'
-import { TOOL_DESCRIPTION, TOOL_SCHEMA } from './toolviews'
+import { TOOL_DESCRIPTION, TOOL_DESCRIPTION_LEASES, TOOL_SCHEMA } from './toolviews'
 import { COMMAND, DEFAULT_THRESHOLDS, LEASE_DEFAULTS, freshState, holdKey } from './state'
 import type { Ctx, Look } from './state'
 
@@ -125,7 +125,8 @@ export async function onSessionStart(c: Ctx, $: EngineInterface, e: Args<'sessio
   c.s.ended = false
   c.s.cwd = e.cwd
   await step($, 'register its tool', async () => {
-    const registered = await $.tool.register({ name: 'hardware_lock', description: TOOL_DESCRIPTION, inputSchema: TOOL_SCHEMA, isDeferred: false })
+    const description = c.cfg.lockModel === 'leases' ? TOOL_DESCRIPTION_LEASES : TOOL_DESCRIPTION
+    const registered = await $.tool.register({ name: 'hardware_lock', description, inputSchema: TOOL_SCHEMA, isDeferred: false })
     if (registered && typeof registered.tool === 'string' && registered.tool) c.s.toolName = registered.tool
   })
   await step($, 'register /hwlock', async () => {
@@ -208,7 +209,15 @@ export async function onPress(c: Ctx, $: EngineInterface, e: Args<'ui.press'>[1]
   if (e.element === REFRESH_KEY) { void refreshPane(c, $); return { element: e.element } }
   if (!e.element.startsWith(RELEASE_PREFIX)) return next(e)
   const [agentId = '', id = ''] = e.element.slice(RELEASE_PREFIX.length).split('|')
-  const h = c.s.holds.get(holdKey({ sessionId: await $.session.id(), agentId }, id))
+  const who = { sessionId: await $.session.id(), agentId }
+  const lease = [...c.s.leases.values()].find(x => x.pinned && x.refs === 0 && x.who.agentId === agentId && id in x.lease.amounts)
+  if (lease) {
+    const ok = await shrinkLease(c, $, lease, [id])
+    toast($, ok ? `Released ${id} (Hardware Lock).` : `Could not release ${id} (Hardware Lock).`, TOAST_BRIEF_MS)
+    setStatus(c, $)
+    return { element: e.element }
+  }
+  const h = c.s.holds.get(holdKey(who, id))
   if (h && h.pinned) {
     const outcome = await releaseHold(c, $, h, { kind: 'on-purpose' })
     const text = outcome === 'released' ? `Released ${id} (Hardware Lock).` : outcome === 'deferred' ? `${id} is in use by a running command: it is released when that command ends (Hardware Lock).` : `Could not release ${id} (Hardware Lock).`

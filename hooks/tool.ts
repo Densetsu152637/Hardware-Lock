@@ -198,6 +198,18 @@ function runAction(c: Ctx, $: EngineInterface, action: unknown, a: ActionInput):
 
 type ToolCallArgs = Parameters<Hook<'tool.call'>>
 
+/** An answer with the overrun notes of the caller's leases added (once each): measured use beyond a share. */
+const withOverruns = (c: Ctx, who: Who, out: ToolAnswer): ToolAnswer => {
+  const mine = [...c.s.leases.values()].filter(h => ownerKeyOf(h.who) === ownerKeyOf(who) && c.s.overruns.has(h.lease.leaseId))
+  if (mine.length === 0) return out
+  const notes = mine.map(h => c.s.overruns.get(h.lease.leaseId) ?? '')
+  for (const h of mine) c.s.overruns.delete(h.lease.leaseId)
+  try {
+    const parsed: unknown = JSON.parse(out.result)
+    return parsed !== null && typeof parsed === 'object' ? answer({ ...Object.fromEntries(Object.entries(parsed)), overrun: notes }) : out
+  } catch { return out }
+}
+
 /**
  * Answers a call of the model's hardware_lock tool (acquire, release or status). Never throws: a failure is answered as
  * an error. Takes or frees locks as the action says, queues the owner, and updates the status line.
@@ -206,7 +218,7 @@ export async function toolCall(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], n
   const input = toolInputOf(e)
   try {
     const who = await whoOf($, e.agentId)
-    return await runAction(c, $, input.action, { who, input, remainingMs: () => next.budget?.remainingMs ?? DEFAULT_BUDGET_MS })
+    return withOverruns(c, who, await runAction(c, $, input.action, { who, input, remainingMs: () => next.budget?.remainingMs ?? DEFAULT_BUDGET_MS }))
   } catch (err) {
     return answer({ error: `hardware lock failed: ${messageOf(err)}` })
   }
