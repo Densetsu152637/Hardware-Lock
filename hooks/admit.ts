@@ -16,7 +16,7 @@ import type { Decided, LeaseInfo, LockHeld, StepResult } from './admitcore'
 import { BRIDGE_SESSION, bridgeIdsFor, ensureBridge } from './bridge'
 import type { BridgeRef } from './bridge'
 import { capacitiesFor } from './machine'
-import { liveFor } from './sampler'
+import { liveFor, startSampler } from './sampler'
 import { planOf } from './plan'
 import type { Plan, Want } from './plan'
 import type { Capacity } from './capacity'
@@ -108,6 +108,7 @@ export async function admit(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk
   const now = await $.clock.now()
   await sweepV2($, v, now)
   const caps = await capacitiesFor(c, $, l, ask.ids)
+  startSampler(c, $, v, caps)
   const plan = planOf(ask.want, ask.ids, caps)
   const legacy = await legacyHolder(c, $, l)
   if (legacy) return { ok: false, kind: 'refused', short: [], active: [], locks: plan.ids.map(id => ({ id, holder: legacy })), caps, asked: askedOf(plan) }

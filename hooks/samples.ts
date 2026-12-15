@@ -1,4 +1,5 @@
 import type { Memory } from './resources'
+import type { Peak, RawDisks } from './diskload'
 import { nextBaseline } from './ledger'
 import type { LiveReading, Usage } from './ledger'
 import { kindOfId } from './demand'
@@ -13,7 +14,7 @@ export const READING_GATE_MS = 10_000
 export type Probe = 'ram' | 'vram' | 'gpu' | 'disk'
 
 /** What one sample measured, per resource id: memory (MiB used and total) and load (0-100 units). */
-export type Derived = { mem: Record<string, Memory>; load: Record<string, number> }
+export type Derived = { mem: Record<string, Memory>; load: Record<string, number>; /** Disks: the share of bytes read in the interval. */ readShare?: Record<string, number> }
 
 /** The samples file: when it was taken, what it measured, the outside baselines, the probes that answered, and raw counters for deltas. */
 export type Samples = {
@@ -21,8 +22,12 @@ export type Samples = {
   derived: Derived
   baseline: Record<string, number>
   probes: Probe[]
-  /** Raw disk counters for the next delta (sampler.ts). */
-  raw?: unknown
+  /** Raw disk counters for the next delta. */
+  raw?: RawDisks
+  /** When `raw` was read. */
+  rawAt?: number
+  /** Each disk's peak throughput, for the NVMe throughput share. */
+  peaks?: Record<string, Peak>
   /** The previous sample's time, for the attribution interval. */
   prevAt?: number
   /** Lease ids released in the interval: attribution skips it. */
@@ -44,21 +49,40 @@ const memories = (v: unknown): Record<string, Memory> => {
   }))
 }
 
+/** The raw disk counters of an object: each entry with numeric time bases and byte counts. */
+const rawOf = (v: unknown): RawDisks | undefined => {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return undefined
+  const out: RawDisks = Object.fromEntries(Object.entries(v).flatMap(([k, r]) => {
+    const n = numbers(r)
+    if (n.ti === undefined || n.tb === undefined || n.read === undefined || n.write === undefined || (n.idle === undefined && n.busy === undefined)) return []
+    return [[k, { ti: n.ti, tb: n.tb, read: n.read, write: n.write, ...(n.idle !== undefined ? { idle: n.idle } : {}), ...(n.busy !== undefined ? { busy: n.busy } : {}) }]]
+  }))
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+/** The disk peaks of an object. */
+const peaksOf = (v: unknown): Record<string, Peak> => {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return {}
+  return Object.fromEntries(Object.entries(v).flatMap(([k, p]) => { const n = numbers(p); return n.bps !== undefined && n.at !== undefined ? [[k, { bps: n.bps, at: n.at }]] : [] }))
+}
+
 /** Reads the samples file's text; null when it is not one. Never throws. */
 export const parseSamples = (text: string): Samples | null => {
   try {
     const o: unknown = JSON.parse(text)
     if (o === null || typeof o !== 'object' || Array.isArray(o)) return null
     const f = new Map(Object.entries(o))
-    const at = f.get('at'), derived = f.get('derived'), probes = f.get('probes'), released = f.get('released'), prevAt = f.get('prevAt')
+    const at = f.get('at'), derived = f.get('derived'), probes = f.get('probes'), released = f.get('released'), prevAt = f.get('prevAt'), rawAt = f.get('rawAt')
     if (typeof at !== 'number') return null
     const d = derived !== null && typeof derived === 'object' ? new Map(Object.entries(derived)) : new Map<string, unknown>()
     return {
       at,
-      derived: { mem: memories(d.get('mem')), load: numbers(d.get('load')) },
+      derived: { mem: memories(d.get('mem')), load: numbers(d.get('load')), readShare: numbers(d.get('readShare')) },
       baseline: numbers(f.get('baseline')),
       probes: Array.isArray(probes) ? probes.filter((p): p is Probe => typeof p === 'string' && PROBES.includes(p)) : [],
-      ...(f.has('raw') ? { raw: f.get('raw') } : {}),
+      ...(rawOf(f.get('raw')) ? { raw: rawOf(f.get('raw')) } : {}),
+      ...(typeof rawAt === 'number' ? { rawAt } : {}),
+      peaks: peaksOf(f.get('peaks')),
       ...(typeof prevAt === 'number' ? { prevAt } : {}),
       ...(Array.isArray(released) ? { released: released.filter((x): x is string => typeof x === 'string') } : {}),
     }

@@ -1,6 +1,6 @@
 import { amountsAt, defaultJobs, kindOfId, maxAmount, shareOf } from './demand'
 import type { Kind, RuleDemand, Shares } from './demand'
-import { capacityIn } from './capacity'
+import { capacityIn, gpuId, vramId } from './capacity'
 import type { Capacity } from './capacity'
 import type { Amount } from './records'
 import type { Request } from './ledger'
@@ -10,7 +10,7 @@ import type { Request } from './ledger'
 
 /** What a job wants: the demands of its matched rules, or a tool call's amounts (the rest of its ids at the default share, or all exclusive). */
 export type Want =
-  | { kind: 'rules'; demands: readonly RuleDemand[]; adjustJobs: boolean }
+  | { kind: 'rules'; demands: readonly RuleDemand[]; adjustJobs: boolean; /** The GPU the command names with CUDA_VISIBLE_DEVICES (else GPU 0). */ gpu?: number }
   | { kind: 'tool'; amounts: Readonly<Record<string, Amount>>; exclusive: boolean; shares: Readonly<Shares> }
 
 /** A request ready for the ledger: fixed, or elastic in the parallelism `j` from `lo` to `hi` (the largest that fits wins). */
@@ -58,7 +58,9 @@ const rulesAt = (demands: readonly RuleDemand[], ids: readonly string[], cores: 
  * elastic in [max(2, cores/4), cores]. A tool call: its amounts, the rest of its ids at the default share (or whole
  * when exclusive). Undetected resources (mutexes) are taken whole, as in 0.3.
  */
-export const planOf = (want: Want, ids: readonly string[], caps: Readonly<Record<string, Capacity>>): Plan => {
+export const planOf = (want: Want, asked: readonly string[], caps: Readonly<Record<string, Capacity>>): Plan => {
+  const gpu = want.kind === 'rules' ? want.gpu ?? 0 : 0
+  const ids = gpu === 0 ? asked : asked.map(id => (id === 'gpu' ? gpuId(gpu) : id === 'vram' ? vramId(gpu) : id))
   const cpu = capacityIn(caps, 'cpu')
   const cores = cpu.mutex ? 1 : cpu.cap
   if (want.kind === 'tool') {

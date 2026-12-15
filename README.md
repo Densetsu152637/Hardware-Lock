@@ -149,7 +149,7 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `bridge.ts` | Lease mode: bridge records in the 0.3 lock directories while leases hold a resource. |
 | `machine.ts` | Lease mode: reading the machine's cores, RAM and GPUs once per session; the session's capacities. |
 | `samples.ts` | Lease mode: the machine-wide samples file, freshness, baselines and live readings (pure). |
-| `sampler.ts` | Lease mode: taking samples outside the guard (RAM, GPU memory and compute) and the live inputs of a request. |
+| `sampler.ts` | Lease mode: taking samples outside the guard (RAM, GPU memory and compute, disk load), the 8 s machine-wide sampler, and the live inputs of a request. |
 | `plan.ts` | Lease mode: a job's demand or a tool call's amounts as a ledger request (elastic, shares, exclusive). |
 | `admit.ts` | Lease mode: one admission (0.1 lock, readings, 0.3 locks, bridges, the serial step). |
 | `leasehold.ts` | Lease mode: this session's leases: cover, heartbeat (records and bridges), release and shrink. |
@@ -159,6 +159,7 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `leaseviews.ts` | Lease mode: refusals and holders as the texts and answers show them. |
 | `shelljob.ts` | What both shell guard paths share: the job, refusal text and queueing, advisory notes. |
 | `queueclaims.ts` | Lease mode: what waiters ahead claim (servable or aged; a 0.3 waiter wants its resources whole). |
+| `diskload.ts` | Lease mode: disk load from raw counters (Windows perf data, /proc/diskstats), deltas, NVMe peaks (pure). |
 | `capacity.ts` | Lease mode: the capacity of each resource and reading the machine's cores and memory. |
 
 ### Manual two-session smoke check (Windows)

@@ -16,6 +16,7 @@ import { refreshPane, setStatus, startPane, stopPane } from './panelive'
 import { ensureHeartbeat, releaseHold } from './holds'
 import { releaseAgent, startPoll, stopPoll } from './waiting'
 import { endLeases, ensureLeaseBeat } from './leasehold'
+import { stopSampler } from './sampler'
 import { scanLeases } from './leasefs'
 import { v2Of } from './ledgerguard'
 import { bridgeIdsFor } from './bridge'
@@ -32,7 +33,7 @@ type Args<E extends EventName> = Parameters<Hook<E>>
  * lock work still running gives back what it takes (the generation moves on). The pane's timer stops too.
  */
 export const resetCtx = (c: Ctx) => {
-  c.s.heartbeat?.cancel(); c.s.poll?.cancel(); c.s.ticker?.cancel(); c.s.leaseBeat?.cancel()
+  c.s.heartbeat?.cancel(); c.s.poll?.cancel(); c.s.ticker?.cancel(); c.s.leaseBeat?.cancel(); c.s.sampler?.cancel()
   c.generation++
   c.s = freshState()
   c.layoutCache = null
@@ -174,6 +175,7 @@ export async function onSessionEnd(c: Ctx, $: EngineInterface, e: Args<'session.
   c.s.ended = true
   c.s.heartbeat?.cancel(); c.s.heartbeat = null
   c.s.leaseBeat?.cancel(); c.s.leaseBeat = null
+  stopSampler(c)
   stopPoll(c)
   c.s.holds.clear()
   c.s.leases.clear()

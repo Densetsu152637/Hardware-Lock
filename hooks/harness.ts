@@ -45,6 +45,8 @@ export type World = {
   stall: boolean
   /** Runs after the mod writes a file whose path contains the text (a heartbeat already in flight). */
   onWrite?: { match: string; run: () => void }
+  /** Lease mode: the raw disk sample answer at a moment (mock ms); set, it is used instead of `answers.perf`. */
+  perfAt?: (nowMs: number) => string
   /** The next `count` reads of a file whose path contains `match` fail, as during a replace on Windows. */
   failReads?: { match: string; count: number }
   root: string
@@ -56,7 +58,7 @@ export type World = {
   /** The session's directory. */
   cwd: string
   /** What the commands that read the machine answer; null is a failed command. */
-  answers: { disks: string | null; readings: string | null; nvidia: string | null; lsblk: string | null; nproc: string; machine: string | null; gpus: string | null }
+  answers: { disks: string | null; readings: string | null; nvidia: string | null; lsblk: string | null; nproc: string; machine: string | null; gpus: string | null; /** Lease mode: the raw disk sample answers, used in turn (the last one stays); null: memory only. */ perf: string[] | null }
 }
 
 export const DISKS_JSON = JSON.stringify([
@@ -97,7 +99,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
     clock, session, files: new Map(), dirs: new Map(), ran: [], sent: [], agents: [], slowProcess: 0, submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
     root, locks: `${root}/locks`, lock: `${root}/locks/cpu`, owner: `${root}/locks/cpu/owner.json`, waiters: `${root}/waiters`,
     cwd: opts.cwd ?? (home.includes('\\') ? 'C:/Projects/app' : '/home/me/app'),
-    answers: { disks: DISKS_JSON, readings: READINGS_OK, nvidia: null, lsblk: null, nproc: '8', machine: MACHINE_OK, gpus: null },
+    answers: { disks: DISKS_JSON, readings: READINGS_OK, nvidia: null, lsblk: null, nproc: '8', machine: MACHINE_OK, gpus: null, perf: null },
   }
   const mkdirs = (p: string) => { for (const d of [p, ...parentsOf(p)]) if (!w.dirs.has(d)) w.dirs.set(d, clock.now()) }
   const touch = (d: string | undefined) => { if (d && w.dirs.has(d)) w.dirs.set(d, clock.now()) }
@@ -162,7 +164,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
     const res = (exitCode: number) => ({ value: { exitCode, stdout: '', stderr: exitCode ? 'failed' : '' } }) as never
     const answered = (text: string | null) => ({ value: { exitCode: text === null ? 1 : 0, stdout: text ?? '', stderr: '' } }) as never
     const joined = argv.join(' ')
-    if (argv[0] === 'powershell') return answered(joined.includes('Get-PhysicalDisk') ? w.answers.disks : joined.includes('NumberOfLogicalProcessors') ? w.answers.machine : joined.includes('Win32_OperatingSystem') ? w.answers.readings : null)
+    if (argv[0] === 'powershell') return answered(joined.includes('Get-PhysicalDisk') ? w.answers.disks : joined.includes('NumberOfLogicalProcessors') ? w.answers.machine : joined.includes('PerfDisk') ? (w.perfAt ? w.perfAt(clock.now()) : w.answers.perf ? (w.answers.perf.length > 1 ? w.answers.perf.shift() ?? null : w.answers.perf[0] ?? null) : w.answers.readings) : joined.includes('Win32_OperatingSystem') ? w.answers.readings : null)
     if (argv[0] === 'nvidia-smi') return answered(joined.includes('index,utilization.gpu') ? w.answers.gpus : w.answers.nvidia)
     if (argv[0] === 'lsblk') return answered(w.answers.lsblk)
     if (argv[0] === 'nproc') return answered(w.answers.nproc)
