@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4
+
+- Releasing (the tool's `release` or `/hwlock release`) also takes the owner out of the queue, so a session that gave up waiting is no longer woken and reserved hardware later. With resources named, it leaves only when they cover everything it waits for. The answer reports `leftQueue`.
+- Internal: TSDoc on `logic.ts` and the type contract.
+
 ## 0.3.3
 
 Internal: the code is reorganised to the coding guides, with no change in behaviour.
