@@ -112,6 +112,7 @@ async function statusVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<str
     `disks     ${c.s.disks.map(d => `${d.id} = ${d.label}`).join('; ')}${c.s.disksFailed ? ' (detection failed)' : ''}`,
     `load      ${readingsLine(st.readings)} (advisory; notes appear below ${c.cfg.th.minFreeRamPercent}% free RAM, ${c.cfg.th.minFreeVramMiB} MiB free VRAM, above ${c.cfg.th.maxCpuPercent}% CPU)`,
     ...[...c.s.overruns.values()].map(o => `overrun   ${o}`),
+    ...[...c.s.overlaps].map(([id, h]) => `overlap   ${id}: a 0.3 session took its bridge while this session's lease runs (${h}); the jobs overlap`),
     `options   lockModel=${c.cfg.lockModel} enforce=${c.cfg.enforce} lockBuilds=${c.cfg.builds ? 'on' : 'off'} rules=${c.cfg.rules.compiled.length}${c.cfg.invalid.length ? ` (${c.cfg.invalid.length} invalid ignored)` : ''}`,
     `root      ${l.root}`,
   ].join('\n')

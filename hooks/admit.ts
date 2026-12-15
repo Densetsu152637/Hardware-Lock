@@ -13,6 +13,8 @@ import { fits, largestFit, ledgerUsed } from './ledger'
 import type { Fit, LiveReading, Request, Shortfall, Usage } from './ledger'
 import { admitStep } from './admitcore'
 import type { Decided, LeaseInfo, LockHeld, StepResult } from './admitcore'
+import { STALE_READING } from './admitcore'
+import { READING_GATE_MS } from './samples'
 import { BRIDGE_SESSION, bridgeIdsFor, ensureBridge } from './bridge'
 import type { BridgeRef } from './bridge'
 import { capacitiesFor } from './machine'
@@ -109,9 +111,19 @@ const answerOf = (step: StepResult, plan: Plan, caps: Record<string, Capacity>, 
 
 /**
  * Admits a lease for `ask` (docs/semaphores.md section 7, steps 1-9): a live 0.1.x lock refuses everything; the ledger
- * and live clauses decide inside the guard; the 0.3 locks of its resources are bridged. Never throws.
+ * and live clauses decide inside the guard, where the readings' age is judged again at decision time: one older than
+ * READING_GATE_MS grants nothing, and the admission resamples outside the guard and tries again while the deadline
+ * allows. The 0.3 locks of its resources are bridged. Never throws.
  */
 export async function admit(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk): Promise<AdmitResult> {
+  for (;;) {
+    const res = await admitOnce(c, $, l, ask)
+    if (res.ok || res.kind !== 'busy' || res.why !== STALE_READING || res.waiting || (await $.clock.now()) >= ask.deadline) return res
+  }
+}
+
+/** One attempt of `admit`: readings, locks and bridges outside the guard, then the serial step. */
+async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk): Promise<AdmitResult> {
   const v = v2Of(l)
   const now = await $.clock.now()
   await sweepV2($, v, now)
@@ -131,7 +143,8 @@ export async function admit(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk
   const holders = holdersText(ask.who, ask.info.hardware)
   const precreated = await precreate(c, $, l, bridgeIds, holders)
   let claimants: Record<string, Waiter> = {}
-  const decide = (active: readonly Lease[]): Decided => {
+  const decide = (active: readonly Lease[], at: number): Decided => {
+    if (inputs.at !== undefined && at - inputs.at > READING_GATE_MS) return { ok: false, stale: true }
     const used = ledgerUsed(active, caps, old.map(o => o.id))
     const claims = claimsOf({ waiters: list.waiters, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps, exempt: ask.exempt ?? [] })
     claimants = claims.by

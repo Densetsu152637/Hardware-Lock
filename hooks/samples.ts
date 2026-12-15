@@ -34,6 +34,8 @@ export type Samples = {
   released?: string[]
   /** The lease ids active at `at`, to tell the next sample which were released. */
   leaseIds?: string[]
+  /** The disks the last host query that answered listed (carried forward): a disk it did not list has no probe. */
+  listed?: string[]
 }
 
 const PROBES: readonly string[] = ['ram', 'vram', 'gpu', 'disk']
@@ -91,6 +93,7 @@ export const parseSamples = (text: string): Samples | null => {
       ...(typeof prevAt === 'number' ? { prevAt } : {}),
       ...(Array.isArray(released) ? { released: released.filter((x): x is string => typeof x === 'string') } : {}),
       ...(Array.isArray(f.get('leaseIds')) ? { leaseIds: strings(f.get('leaseIds')) } : {}),
+      ...(Array.isArray(f.get('listed')) ? { listed: strings(f.get('listed')) } : {}),
     }
   } catch { return null }
 }

@@ -15,9 +15,11 @@ import type { Ctx } from './state'
 // What the shell guard's two lock models share: the job a command is, its refusal text (and queueing), the advisory
 // notes it runs with, and adding them to its result.
 
-/** The hook waits this long at most for busy resources, polling this often, and only while this much of its 10 s budget is left. */
+/** The hook waits this long at most for busy resources. */
 export const IN_HOOK_WAIT_MS = 6_000
+/** How often the hook tries again while it waits. */
 export const IN_HOOK_POLL_MS = 500
+/** The hook waits only while this much of its 10 s budget is left. */
 export const IN_HOOK_SAFE_MS = 2_500
 /** What a take or a release leaves of the hook's budget for the hook's own answer. */
 export const BUDGET_MARGIN_MS = 1_500

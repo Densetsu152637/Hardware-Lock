@@ -18,8 +18,14 @@ import type { Ctx } from './state'
 /** What a decision grants: amounts per id, the exclusive ids, and the parallelism an elastic job was sized for. */
 export type Granted = { amounts: Usage; exclusive: string[]; jobs?: number; /** The unscaled priors the amounts came from. */ priors?: Usage; /** Memory used at admission, per memory resource. */ baselines?: Usage }
 
-/** What a decision found: a grant, or the resources that refused it. */
-export type Decided = { ok: true; grant: Granted } | { ok: false; short: Shortfall[] }
+/** What a decision found: a grant, the resources that refused it, or that a reading it needs is too old to decide on now. */
+export type Decided = { ok: true; grant: Granted } | { ok: false; short: Shortfall[] } | { ok: false; stale: true }
+
+/** A decision, made inside the guard at `now` (the time the freshness of its readings is judged at). */
+export type Decide = (active: readonly Lease[], now: number) => Decided
+
+/** The `why` of a step that found a reading too old at decision time: the caller resamples outside the guard. */
+export const STALE_READING = 'waiting for a reading'
 
 /** The lease's descriptive fields; the step fills in its id, token, times and the grant. */
 export type LeaseInfo = Pick<Lease, 'sessionId' | 'agentId' | 'agentName' | 'hardware' | 'reason' | 'class' | 'kind' | 'shared' | 'baselines'> & {
@@ -77,13 +83,14 @@ async function bridgeAll(c: Ctx, $: EngineInterface, l: Layout, ask: StepAsk): P
 }
 
 /** The rest of a step once the guard is held: scan, decide, bridge, commit, recheck. The guard is released by the caller. */
-async function inTenure(c: Ctx, $: EngineInterface, v: V2, t: Tenure, ask: StepAsk, decide: (active: readonly Lease[]) => Decided): Promise<StepResult> {
+async function inTenure(c: Ctx, $: EngineInterface, v: V2, t: Tenure, ask: StepAsk, decide: Decide): Promise<StepResult> {
   const scan = await scanLeases(c, $, v, await $.clock.now(), true)
   if (scan.kind === 'failed') return { ok: false, kind: 'busy', why: 'the leases could not be listed' }
   if (scan.busy) return { ok: false, kind: 'busy', why: 'a lease record could not be read' }
   const others = scan.active.filter(e => e.name !== ask.replaces)
-  const decided = decide(others.map(e => e.lease))
+  const decided = decide(others.map(e => e.lease), await $.clock.now())
   if (!decided.ok) {
+    if ('stale' in decided) return { ok: false, kind: 'busy', why: STALE_READING }
     await dropBridges($, v.base, ask.precreated)
     return { ok: false, kind: 'refused', short: decided.short, active: scan.active }
   }
@@ -113,15 +120,19 @@ async function inTenure(c: Ctx, $: EngineInterface, v: V2, t: Tenure, ask: StepA
 
 /**
  * Runs one admission's serial step: takes the guard by `ask.deadline`, scans the leases (reclaiming dead ones), asks
- * `decide` (pure) with every active lease but the one `ask.replaces`, commits the grant as a new lease, and confirms the
+ * `decide` (pure, given the time of the decision) with every active lease but the one `ask.replaces`, commits the grant as a new lease, and confirms the
  * guard is still this tenure's (else the lease is withdrawn). Releases the guard. Never throws.
  */
-export async function admitStep(c: Ctx, $: EngineInterface, v: V2, ask: StepAsk, decide: (active: readonly Lease[]) => Decided): Promise<StepResult> {
+export async function admitStep(c: Ctx, $: EngineInterface, v: V2, ask: StepAsk, decide: Decide): Promise<StepResult> {
   const t = await takeGuard(c, $, v, ask.deadline)
   if (!t) return { ok: false, kind: 'busy', why: 'the ledger guard could not be had in time' }
   try {
-    return await inTenure(c, $, v, t, ask, decide)
+    const step = await inTenure(c, $, v, t, ask, decide)
+    // Bridges this admission made before the guard go again on every exit that grants nothing, inside the guard.
+    if (step.ok === false && step.kind === 'busy' && (await guardIsOurs($, v, t))) await dropBridges($, v.base, ask.precreated)
+    return step
   } catch {
+    if (await guardIsOurs($, v, t)) await dropBridges($, v.base, ask.precreated)
     return { ok: false, kind: 'busy', why: 'the ledger step failed' }
   } finally {
     await releaseGuard($, v, t)

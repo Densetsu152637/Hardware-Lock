@@ -4,7 +4,7 @@ import { moveArgv, removeFileArgv } from './logic'
 import type { Layout } from './logic'
 import { GPU_QUERY, parseGpuQuery, parseMeminfo } from './resources'
 import type { Memory } from './resources'
-import { listDir, pause, rand, readText, run, runOut } from './io'
+import { listDir, pause, presence, rand, readText, run, runOut } from './io'
 import { gpuId, vramId } from './capacity'
 import type { Capacity } from './capacity'
 import { leaseUsage } from './ledger'
@@ -36,7 +36,7 @@ export async function readSamples($: EngineInterface, v: V2): Promise<Samples | 
 }
 
 /** What the host measured: RAM, busy cores, and the raw disk counters. */
-type Host = { mem?: Memory; busyCores?: number; disks: RawDisks }
+type Host = { mem?: Memory; busyCores?: number; disks: RawDisks; /** The disks the host query listed, when it answered at all. */ listed?: string[] }
 
 /** RAM, busy cores and the raw disk counters: one PowerShell call on Windows (CPU load × cores), /proc elsewhere (loadavg). */
 async function readHost(c: Ctx, $: EngineInterface, l: Layout, wantDisks: boolean): Promise<Host> {
@@ -45,14 +45,14 @@ async function readHost(c: Ctx, $: EngineInterface, l: Layout, wantDisks: boolea
     const text = await runOut($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', READ_SAMPLE_WINDOWS], READ_TIMEOUT_MS)
     if (text === null) return { disks: {} }
     const got = parseWindowsSample(text)
-    return { ...(got.mem ? { mem: got.mem } : {}), disks: got.disks, ...(got.cpuPercent !== undefined && cores ? { busyCores: (got.cpuPercent * cores) / PERCENT } : {}) }
+    return { ...(got.mem ? { mem: got.mem } : {}), disks: got.disks, listed: Object.keys(got.disks), ...(got.cpuPercent !== undefined && cores ? { busyCores: (got.cpuPercent * cores) / PERCENT } : {}) }
   }
   const meminfo = await readText($, '/proc/meminfo')
   const mem = meminfo === null ? undefined : parseMeminfo(meminfo)
   const load = Number(((await readText($, '/proc/loadavg')) ?? '').trim().split(/\s+/)[0])
   const stats = wantDisks ? await readText($, '/proc/diskstats') : null
   const disks = stats === null ? {} : parseDiskstats(stats, await $.clock.now(), c.s.disks.map(d => d.id))
-  return { ...(mem ? { mem } : {}), disks, ...(Number.isFinite(load) && load > 0 ? { busyCores: load } : {}) }
+  return { ...(mem ? { mem } : {}), disks, ...(stats !== null ? { listed: Object.keys(disks) } : {}), ...(Number.isFinite(load) && load > 0 ? { busyCores: load } : {}) }
 }
 
 /** The GPUs' memory and compute now. */
@@ -66,7 +66,7 @@ async function readGpus($: EngineInterface): Promise<Pick<Derived, 'mem' | 'load
 }
 
 /** What a measurement found: the derived values, the raw disk counters read last, and when. */
-type Measured = { derived: Derived; raw: RawDisks; rawAt: number; peaks: Samples['peaks'] }
+type Measured = { derived: Derived; raw: RawDisks; rawAt: number; peaks: Samples['peaks']; listed?: string[] }
 
 /**
  * Measures what `probes` cover now. Disk load comes from the delta of a raw reading against the file's (at most
@@ -89,7 +89,7 @@ async function measure(c: Ctx, $: EngineInterface, l: Layout, probes: ReadonlySe
   const gpus = probes.has('vram') || probes.has('gpu') ? await readGpus($) : { mem: {}, load: {} }
   const mem: Record<string, Memory> = { ...(first.mem ? { ram: first.mem } : {}), ...gpus.mem }
   const cpu: Record<string, number> = first.busyCores !== undefined ? { cpu: first.busyCores } : {}
-  return { derived: { mem, load: { ...loads.load, ...gpus.load, ...cpu }, readShare: loads.readShare }, raw, rawAt: now, peaks: loads.peaks }
+  return { derived: { mem, load: { ...loads.load, ...gpus.load, ...cpu }, readShare: loads.readShare }, raw, rawAt: now, peaks: loads.peaks, ...(first.listed ? { listed: first.listed } : {}) }
 }
 
 /** Writes the samples file whole: a temp file in `v2/tmp` renamed over it. Never throws. */
@@ -132,14 +132,14 @@ export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: Read
   const fresh: Samples = {
     at: now, derived: m.derived, baseline: baselinesAfter(prev?.baseline ?? {}, m.derived, active.grants), probes: answered, leaseIds: active.ids, released,
     ...(prev ? { prevAt: prev.at } : {}), ...(Object.keys(m.raw).length > 0 ? { raw: m.raw, rawAt: m.rawAt } : prev?.raw ? { raw: prev.raw, rawAt: prev.rawAt } : {}),
-    ...(m.peaks ? { peaks: m.peaks } : {}),
+    ...(m.peaks ? { peaks: m.peaks } : {}), ...(m.listed ?? prev?.listed ? { listed: m.listed ?? prev?.listed } : {}),
   }
   await writeSamples($, v, fresh)
   return fresh
 }
 
 /** The live clause's inputs for a request: a fresh reading per measured resource, those waiting for one, and those judged on the ledger alone (no probe). */
-export type LiveInputs = { live: Record<string, LiveReading>; waiting: string[]; ledgerOnly: string[] }
+export type LiveInputs = { live: Record<string, LiveReading>; waiting: string[]; ledgerOnly: string[]; /** When the readings in `live` were taken: the decision judges their age again inside the guard. */ at?: number }
 
 /** The live clause's total and margin of a measured resource. */
 const boundOf = (c: Ctx, id: string, cap: Capacity, mem: Memory | undefined) => {
@@ -150,9 +150,24 @@ const boundOf = (c: Ctx, id: string, cap: Capacity, mem: Memory | undefined) => 
 }
 
 /**
+ * Whether no probe can measure `id` on this machine, so it is judged on the ledger alone: RAM on a system with neither
+ * PowerShell nor /proc/meminfo; a disk that is no detected physical disk, that a host query that answered did not list,
+ * or on a system without /proc/diskstats. A GPU with a capacity was listed by nvidia-smi, so its probe exists. A failed
+ * or slow sample never makes a probe unavailable: the job waits for a reading. Never throws.
+ */
+export async function probeUnavailable(c: Ctx, $: EngineInterface, l: Layout, id: string, s: Samples | null): Promise<boolean> {
+  const kind = probeOf(id)
+  if (kind === 'ram') return !l.isWindows && (await presence($, '/proc/meminfo')) === false
+  if (kind !== 'disk') return false
+  if (!c.s.disks.some(d => d.id === id && d.media !== 'network')) return true
+  if (s?.listed && !s.listed.includes(id)) return true
+  return !l.isWindows && (await presence($, '/proc/diskstats')) === false
+}
+
+/**
  * The live readings for the measured resources of a request: from the samples file when it is at most READING_GATE_MS
- * old, else from a sample taken now (outside the guard). A resource this machine has measured before but has no fresh
- * reading for waits ('waiting for a reading'); one never measured here (no probe) is judged on the ledger alone. Never throws.
+ * old, else from a sample taken now (outside the guard). A resource whose probe exists but has no fresh reading waits
+ * ('waiting for a reading'); one no probe can measure here is judged on the ledger alone. Never throws.
  */
 export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly string[], caps: Readonly<Record<string, Capacity>>): Promise<LiveInputs> {
   const measured = ids.filter(id => probeOf(id) !== undefined && !(caps[id]?.mutex ?? true))
@@ -160,17 +175,19 @@ export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly s
   const probes = new Set(measured.flatMap(id => probeOf(id) ?? []))
   const now = await $.clock.now()
   const known = await readSamples($, v)
-  for (const id of known ? [...Object.keys(known.derived.mem), ...Object.keys(known.derived.load)] : []) c.s.measuredIds.add(id)
-  const covered = (s: Samples | null) => s !== null && isFresh(s.at, now) && measured.every(id => s.derived.mem[id] !== undefined || s.derived.load[id] !== undefined || !c.s.measuredIds.has(id))
+  const none = new Set<string>()
+  for (const id of measured) if (await probeUnavailable(c, $, v.base, id, known)) none.add(id)
+  const covered = (s: Samples | null) => s !== null && isFresh(s.at, now) && measured.every(id => s.derived.mem[id] !== undefined || s.derived.load[id] !== undefined || none.has(id))
   const s = covered(known) ? known : await takeSample(c, $, v, probes, caps).catch(() => null)
-  const out: LiveInputs = { live: {}, waiting: [], ledgerOnly: [] }
+  for (const id of measured) if (!none.has(id) && s && (await probeUnavailable(c, $, v.base, id, s))) none.add(id)
+  const out: LiveInputs = { live: {}, waiting: [], ledgerOnly: [], ...(s ? { at: s.at } : {}) }
   const at = await $.clock.now()
   for (const id of measured) {
     const cap = caps[id]
     const reading = s && cap && isFresh(s.at, at) ? liveReading(s, id, boundOf(c, id, cap, s.derived.mem[id])) : undefined
     if (reading) out.live[id] = reading
-    else if (c.s.measuredIds.has(id)) out.waiting.push(id)
-    else out.ledgerOnly.push(id)
+    else if (none.has(id)) out.ledgerOnly.push(id)
+    else out.waiting.push(id)
   }
   return out
 }

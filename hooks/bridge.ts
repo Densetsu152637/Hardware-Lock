@@ -19,6 +19,13 @@ export const BRIDGE_SESSION = 'hardware-lock-v2'
 export const BRIDGE_HARDWARE = 'shared leases (0.4)'
 /** A bridge younger than this is adopted in place; 0.3 never judges it stale, so no 0.3 takeover can race the write. */
 export const BRIDGE_YOUNG_MS = STALE_MS / 2
+/**
+ * An aging bridge is renamed and made afresh only while it is younger than STALE_MS by this margin: closer to STALE_MS
+ * a 0.3 session may judge it stale and take it between the check and the rename, so lease mode takes the 0.3 path instead.
+ */
+export const RENEW_MARGIN_MS = 30_000
+/** The age below which an aging bridge may still be renewed in place. */
+const RENEW_BEFORE_MS = STALE_MS - RENEW_MARGIN_MS
 const MINUTE_MS = 60_000
 
 /** One bridge as this session knows it: the resource and the token it last saw on its record. */
@@ -110,7 +117,7 @@ export async function ensureBridge(c: Ctx, $: EngineInterface, l: Layout, id: st
       if (kept) return { ok: true, ref: kept, created: false }
       continue
     }
-    if (isBridge(o) && ageOf(o, now) < STALE_MS) {
+    if (isBridge(o) && ageOf(o, now) < RENEW_BEFORE_MS) {
       if (!(await tombstone($, rl, 'bridge', now))) continue
       const made = await createBridge($, rl, id, holders, now)
       return made ? { ok: true, ref: made, created: true } : { ok: false, id, holder: (await snapshot($, rl)).owner }
@@ -142,29 +149,33 @@ export async function verifyBridges($: EngineInterface, l: Layout, refs: readonl
   return true
 }
 
-/** What a heartbeat found on one bridge: refreshed, due for renewal under the guard (aging or absent), or lost to a 0.3 owner or staleness. */
-export type BridgeBeat = { kind: 'kept'; ref: BridgeRef } | { kind: 'renew'; id: string; token: string } | { kind: 'lost'; id: string }
+/**
+ * What a heartbeat found on one bridge: refreshed (or nothing to do now), due for renewal under the guard (aging or
+ * absent), due to be restored under the guard as at admission (too close to or past STALE_MS), or taken by a 0.3 owner.
+ */
+export type BridgeBeat = { kind: 'kept'; ref: BridgeRef } | { kind: 'renew'; id: string; token: string } | { kind: 'restore'; id: string } | { kind: 'taken'; id: string; holder: Owner }
 
 /**
  * The heartbeat of one bridge this session holds a lease on. A bridge under BRIDGE_YOUNG_MS old is refreshed (its token
  * kept, read back). An aging one with the token this session last saw, or an absent one, is due for renewal under the
- * guard. One already at STALE_MS, or a 0.3 owner, means the leases on it are lost: lease mode never renames a lock 0.3
- * may own by now. Never throws.
+ * guard. One within RENEW_MARGIN_MS of STALE_MS or past it is restored under the guard with the admission's create-only
+ * rules (the 0.3 protocol once it is stale), never renamed in place. A 0.3 owner is reported. Never throws.
  */
 export async function beatBridge($: EngineInterface, l: Layout, id: string, lastToken: string, holders: string): Promise<BridgeBeat> {
   const rl = resLayout(l, id)
   const now = await $.clock.now()
   const read = await readOwnerSettled($, rl.owner)
-  if (read.kind === 'absent') return (await exists($, rl.lock)) ? { kind: 'lost', id } : { kind: 'renew', id, token: '' }
-  if (read.kind === 'unreadable' || !isBridge(read.owner)) return read.kind === 'unreadable' ? { kind: 'kept', ref: { id, token: lastToken } } : { kind: 'lost', id }
+  if (read.kind === 'absent') return (await exists($, rl.lock)) ? { kind: 'kept', ref: { id, token: lastToken } } : { kind: 'renew', id, token: '' }
+  if (read.kind === 'unreadable') return { kind: 'kept', ref: { id, token: lastToken } }
+  if (!isBridge(read.owner)) return { kind: 'taken', id, holder: read.owner }
   const o = read.owner
   const age = ageOf(o, now)
   if (age < BRIDGE_YOUNG_MS) {
     const kept = await adopt($, rl, id, o, holders, now)
     return kept ? { kind: 'kept', ref: kept } : { kind: 'kept', ref: { id, token: o.token } }
   }
-  if (age < STALE_MS && (o.token === lastToken || lastToken === '')) return { kind: 'renew', id, token: o.token }
-  return age < STALE_MS ? { kind: 'kept', ref: { id, token: o.token } } : { kind: 'lost', id }
+  if (age >= RENEW_BEFORE_MS) return { kind: 'restore', id }
+  return o.token === lastToken || lastToken === '' ? { kind: 'renew', id, token: o.token } : { kind: 'kept', ref: { id, token: o.token } }
 }
 
 /**
@@ -177,7 +188,7 @@ export async function renewBridge($: EngineInterface, l: Layout, id: string, tok
   const now = await $.clock.now()
   const read = await readOwnerSettled($, rl.owner)
   if (read.kind === 'absent' && !(await exists($, rl.lock))) return createBridge($, rl, id, holders, now)
-  if (read.kind !== 'owner' || !isBridge(read.owner) || ageOf(read.owner, now) >= STALE_MS || (token !== '' && read.owner.token !== token)) return null
+  if (read.kind !== 'owner' || !isBridge(read.owner) || ageOf(read.owner, now) >= RENEW_BEFORE_MS || (token !== '' && read.owner.token !== token)) return null
   if (ageOf(read.owner, now) < BRIDGE_YOUNG_MS) return { id, token: read.owner.token }
   if (!(await tombstone($, rl, 'bridge', now))) return null
   return createBridge($, rl, id, holders, now)

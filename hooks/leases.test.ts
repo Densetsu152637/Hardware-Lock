@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { SID, bash, bashLater, holdAs, legacyLock, lock, ownerOf, rig, shell, waiterFile } from './harness'
-import { LEASES, leaseAs, leasesOn, machineIs, v2Dir } from './leaserig'
+import { HOME_POSIX, SID, bash, bashLater, holdAs, legacyLock, lock, ownerOf, rig, shell, waiterFile } from './harness'
+import { LEASES, guardAs, leaseAs, leasesOn, machineIs, v2Dir } from './leaserig'
 
 // Lease mode (S4): commands and the tool take weighted leases sized from priors or amounts; the ledger and the live
 // memory clause decide; 0.3 and 0.1 locks refuse. A1, A2, A4, A9 and contract tests 1, 2 and 5.
@@ -144,13 +144,60 @@ test('A4 freshness: with a working probe a stale reading queues the request; wit
   expect((await lock($, { action: 'acquire', amounts: { ram: 1_024 }, reason: 'b' })).acquired).toBe(true)
 })
 
-test('A4 freshness: a machine with no RAM probe admits on the ledger alone and says so', LEASES, async ($, on) => {
+test('F3: a machine with no RAM probe (no PowerShell, no /proc/meminfo) admits on the ledger alone and says so', { options: { lockModel: 'leases', capacity: '{"ram": 16384}' } }, async ($, on) => {
   shell(on)
-  const w = await rig($, on)
-  machineIs(w, 16, 32_768, null)
+  await rig($, on, { home: HOME_POSIX })
   const got = await lock($, { action: 'acquire', amounts: { ram: 1_024 }, reason: 'a' })
   expect(got).toMatchObject({ acquired: true, ledgerOnly: ['ram'] })
 })
+
+test('F3: on a machine with a RAM probe, a failed sample never means ledger only: a fresh session waits for a reading', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, null)
+  // An older sample of another session measured RAM; this session's own sample fails.
+  w.dirs.set(`${v2Dir(w)}`, w.clock.now())
+  w.files.set(`${v2Dir(w)}/samples.json`, JSON.stringify({ at: w.clock.now() - 30_000, derived: { mem: { ram: { used: 2_048, total: 32_768 } }, load: {} }, baseline: { ram: 2_048 }, probes: ['ram'] }))
+  const got = await lock($, { action: 'acquire', amounts: { ram: 1_024 }, reason: 'a' })
+  expect(got).toMatchObject({ acquired: false, queued: true, error: 'waiting for a reading' })
+  expect(leasesOn(w)).toEqual([])
+})
+
+test('F1: the reading\'s age is judged again inside the guard: one too old at decision time grants nothing and is taken again', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  expect((await lock($, { action: 'acquire', amounts: { ram: 1_024 }, reason: 'first' })).acquired).toBe(true)
+  await lock($, { action: 'release' })
+  // 6 s later the reading is still fresh when the admission starts, but a rival holds the guard for 5 s more.
+  await w.clock.advance(6_000)
+  guardAs(w, 'rival', 0)
+  // Meanwhile memory fills: a decision on the old reading (2 GiB used) would grant 20 GiB.
+  machineIs(w, 16, 32_768, 20_480)
+  const p = lock($, { action: 'acquire', amounts: { ram: 20_480 }, reason: 'late' })
+  await w.clock.advance(5_000)
+  w.dirs.delete(`${v2Dir(w)}/guard`)
+  w.files.delete(`${v2Dir(w)}/guard/owner.json`)
+  await w.clock.advance(5_000)
+  const got = await p
+  expect(got.acquired).toBe(false)
+  expect(leasesOn(w)).toEqual([])
+  const samples = JSON.parse(w.files.get(`${v2Dir(w)}/samples.json`) ?? '{}')
+  expect(samples.derived.mem.ram.used).toBe(20_480)
+})
+
+test('F5: a bridge made before the guard is removed again when the step inside the guard grants nothing', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  const name = leaseAs(w, 'other', { ram: 1 })
+  w.files.set(`${v2Dir(w)}/leases/${name}/lease.json`, '{ half')
+  const p = lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'x' })
+  await w.clock.advance(3_000)
+  expect(await p).toMatchObject({ acquired: false, error: 'busy' })
+  expect(w.dirs.has(`${w.locks}/cpu`)).toBe(false)
+})
+
 
 test('lease mode: release frees the lease and its bridges; a partial release shrinks it', LEASES, async ($, on) => {
   shell(on)

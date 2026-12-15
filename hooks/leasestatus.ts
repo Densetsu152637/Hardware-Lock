@@ -7,7 +7,7 @@ import { scanLeases } from './leasefs'
 import { leaseUsage } from './ledger'
 import { capacityIn } from './capacity'
 import { capacitiesFor } from './machine'
-import { readSamples } from './sampler'
+import { probeUnavailable, readSamples } from './sampler'
 import { isFresh, probeOf, usedIn } from './samples'
 import type { Ctx } from './state'
 
@@ -39,6 +39,8 @@ export async function leaseRows(c: Ctx, $: EngineInterface, l: Layout, ids: read
   const caps = await capacitiesFor(c, $, l, ids)
   const s = await readSamples($, v)
   const active = scan.kind === 'read' ? scan.active.map(e => e.lease) : []
+  const none = new Set<string>()
+  for (const id of ids) if (probeOf(id) !== undefined && !capacityIn(caps, id).mutex && (await probeUnavailable(c, $, l, id, s))) none.add(id)
   return new Map(ids.map((id): [string, LeaseRow] => {
     const cap = capacityIn(caps, id)
     const holders = active.filter(x => id in x.amounts).map(lease => ({ lease, amount: leaseUsage(lease, caps)[id] ?? 0 })).sort((a, b) => b.amount - a.amount)
@@ -48,7 +50,7 @@ export async function leaseRows(c: Ctx, $: EngineInterface, l: Layout, ids: read
     const isMem = probeOf(id) === 'ram' || probeOf(id) === 'vram'
     return [id, {
       holders, used, capacity: cap.cap, unit: cap.unit, ...(measured !== undefined ? { measured } : {}),
-      ledgerOnly: probeOf(id) !== undefined && !c.s.measuredIds.has(id),
+      ledgerOnly: none.has(id),
       overuse: isMem && measured !== undefined && baseline !== undefined && measured > baseline + used + 1,
     }]
   }))

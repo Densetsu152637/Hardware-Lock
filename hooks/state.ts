@@ -116,6 +116,8 @@ export const freshState = () => ({
   tracks: new Map<string, LeaseTracks>(),
   /** Lease mode: measured use beyond a tool lease's share, by lease id: told in the holder's next tool answer and in status. */
   overruns: new Map<string, string>(),
+  /** Lease mode: resources a 0.3 session took from a bridge while this session's leases on them run (the jobs overlap), with the holder's text. */
+  overlaps: new Map<string, string>(),
   /** Lease mode: the machine-wide sampler timer. */
   sampler: null as Timer | null,
 })

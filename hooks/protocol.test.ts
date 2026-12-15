@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { SID, holdAs, lock, notes, ownerOf, rig, shell } from './harness'
+import { SID, holdAs, lock, notes, ownerOf, rig, runCommand, shell } from './harness'
 import type { World } from './harness'
 import { LEASES, bridgeAs, guardAs, leaseAs, leasesOn, machineIs, v2Dir } from './leaserig'
 
@@ -142,7 +142,7 @@ test('S3: an aging bridge (missed heartbeats) is renewed under the guard with a 
   machineIs(w, CAP, 32_768, 2_048)
   await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'long' })
   const token = String(ownerOf(w, 'cpu')?.token)
-  bridgeAs(w, 'cpu', token, 70_000)
+  bridgeAs(w, 'cpu', token, 45_000)
   await w.clock.advance(30_000)
   const renewed = ownerOf(w, 'cpu')
   expect(renewed?.sessionId).toBe('hardware-lock-v2')
@@ -150,16 +150,81 @@ test('S3: an aging bridge (missed heartbeats) is renewed under the guard with a 
   expect(w.clock.now() - Number(renewed?.heartbeatAt)).toBeLessThan(31_000)
 })
 
-test('N3: a heartbeat that finds a 0.3 owner in a bridge reports the lease lost', LEASES, async ($, on) => {
+test('N3/F2: a heartbeat that finds a 0.3 owner in a bridge keeps the lease counted, reports the overlap, and removes nothing of 0.3', LEASES, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   machineIs(w, CAP, 32_768, 2_048)
   await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'long' })
   holdAs(w, 'old', 0, {}, 'cpu')
   await w.clock.advance(30_000)
-  expect(leasesOn(w)).toEqual([])
-  expect(notes(w).some(n => n.includes('no longer holds its lease on cpu'))).toBe(true)
+  expect(leasesOn(w)).toHaveLength(1)
+  expect(notes(w).some(n => n.includes('took cpu') && n.includes('overlap'))).toBe(true)
   expect(ownerOf(w, 'cpu')?.sessionId).toBe('old')
+  expect(await runCommand($, 'hwlock', 'status')).toContain('overlap   cpu')
+})
+
+test('F2: a heartbeat that finds its bridge past STALE_MS restores it under the guard and keeps the lease', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, CAP, 32_768, 2_048)
+  await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'long' })
+  bridgeAs(w, 'cpu', 'old-token', 125_000)
+  await w.clock.advance(30_000)
+  expect(leasesOn(w)).toHaveLength(1)
+  expect(ownerOf(w, 'cpu')).toMatchObject({ sessionId: 'hardware-lock-v2' })
+  expect(ownerOf(w, 'cpu')?.token).not.toBe('old-token')
+  expect(notes(w).some(n => n.includes('no longer holds'))).toBe(false)
+})
+
+test('F4: a bridge within the safety margin of STALE_MS is not renamed in place; once stale it is taken with the 0.3 protocol', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, CAP, 32_768, 2_048)
+  await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'long' })
+  const token = String(ownerOf(w, 'cpu')?.token)
+  bridgeAs(w, 'cpu', token, 70_000)
+  await w.clock.advance(30_000)
+  // 100 s old at the beat: inside the margin, left alone.
+  expect(ownerOf(w, 'cpu')?.token).toBe(token)
+  expect(leasesOn(w)).toHaveLength(1)
+  await w.clock.advance(30_000)
+  // 130 s old: stale, taken over and made afresh.
+  expect(ownerOf(w, 'cpu')?.token).not.toBe(token)
+  expect(ownerOf(w, 'cpu')?.sessionId).toBe('hardware-lock-v2')
+})
+
+test('design test 6: no probe runs in guard tenure: between taking and releasing the guard only mkdir, move, rmdir and del run', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, CAP, 32_768, 2_048)
+  w.answers.gpus = '0, 5 %, 1024 MiB, 24576 MiB'
+  const from = w.ran.length
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 2, ram: 1_024, vram: 1_024 }, reason: 'x' })).acquired).toBe(true)
+  const ran = w.ran.slice(from)
+  const take = ran.findIndex(r => /mkdir \S*v2\\guard$/.test(r))
+  const release = ran.findIndex((r, i) => i > take && /move \S*v2\\guard \S*stale-release-/.test(r))
+  expect(take).toBeGreaterThanOrEqual(0)
+  expect(release).toBeGreaterThan(take)
+  const inside = ran.slice(take, release + 1)
+  expect(inside.every(r => /^cmd \/c (mkdir|move|rmdir|del) /.test(r))).toBe(true)
+  expect(ran.slice(0, take).some(r => r.startsWith('powershell') || r.startsWith('nvidia-smi'))).toBe(true)
+})
+
+test('interleaved admitters: a rival that commits through the guard while this session waits for it is seen by the decision', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, CAP, 32_768, 2_048)
+  // When this session first finds the ledger, 16 cores are free; a rival holds the guard and commits 12 of them.
+  guardAs(w, 'rival', 0)
+  const p = lock($, { action: 'acquire', amounts: { cpu: 8 }, reason: 'mine' })
+  await w.clock.advance(2_000)
+  leaseAs(w, 'rival', { cpu: 12 })
+  w.dirs.delete(`${v2Dir(w)}/guard`)
+  w.files.delete(`${v2Dir(w)}/guard/owner.json`)
+  await w.clock.advance(8_000)
+  const got = await p
+  expect(got.acquired).toBe(false)
+  expect(cpuOnDisk(w)).toBe(12)
 })
 
 test('N4: a releaser does not remove a bridge another session\'s lease still relies on', LEASES, async ($, on) => {

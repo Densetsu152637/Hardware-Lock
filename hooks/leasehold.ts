@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import { HEARTBEAT_MS, TAG, moveArgv, ownerKeyOf } from './logic'
+import { HEARTBEAT_MS, TAG, holderText, moveArgv, ownerKeyOf } from './logic'
 import type { Layout, Who } from './logic'
 import { sortIds } from './resources'
 import { TOAST_WARN_MS, note, rand, run, toast } from './io'
@@ -9,7 +9,8 @@ import { tick } from './judge'
 import { guardIsOurs, releaseGuard, takeGuard, v2Of } from './ledgerguard'
 import type { V2 } from './ledgerguard'
 import { removeLeaseDir, scanLeases, writeLeaseRecord } from './leasefs'
-import { beatBridge, bridgeIdsFor, removeBridge, renewBridge } from './bridge'
+import { beatBridge, bridgeIdsFor, ensureBridge, isBridge, removeBridge, renewBridge } from './bridge'
+import type { Owner } from './records'
 import { setStatus } from './panelive'
 import { attributeLeases, learnRuns, runsOf } from './profilesio'
 import type { Run } from './profiles'
@@ -128,29 +129,53 @@ async function beatRecords(c: Ctx, $: EngineInterface, v: V2, now: number): Prom
   return gone
 }
 
-/** Beats the bridges this session's leases rely on; renews aging ones under the guard. Returns the leases lost with a bridge. */
-async function beatBridges(c: Ctx, $: EngineInterface, v: V2): Promise<LeaseHold[]> {
+/** Renews and restores bridges under the guard (best effort: without it in time they wait for the next beat). Returns the ids a 0.3 owner holds now. */
+async function fixBridges(c: Ctx, $: EngineInterface, v: V2, renew: readonly { id: string; token: string }[], restore: readonly string[]): Promise<{ id: string; holder: Owner }[]> {
+  if (renew.length === 0 && restore.length === 0) return []
+  const t = await takeGuard(c, $, v, (await $.clock.now()) + TIDY_GUARD_MS)
+  if (!t) return []
+  const taken: { id: string; holder: Owner }[] = []
+  try {
+    for (const r of renew) {
+      const fresh = (await guardIsOurs($, v, t)) ? await renewBridge($, v.base, r.id, r.token, holdersOf(c, r.id)) : null
+      if (fresh) { c.s.bridgeTokens.set(r.id, fresh.token); c.s.overlaps.delete(r.id) }
+    }
+    for (const id of restore) {
+      if (!(await guardIsOurs($, v, t))) break
+      const step = await ensureBridge(c, $, v.base, id, holdersOf(c, id), true)
+      if (step.ok) { c.s.bridgeTokens.set(id, step.ref.token); c.s.overlaps.delete(id) }
+      else if (step.holder && !isBridge(step.holder)) taken.push({ id, holder: step.holder })
+    }
+  } finally { await releaseGuard($, v, t) }
+  return taken
+}
+
+/** Tells the model once per resource that a 0.3 session holds it while this session's lease on it still runs (and is still counted). */
+async function reportOverlaps(c: Ctx, $: EngineInterface, taken: readonly { id: string; holder: Owner }[]) {
+  const now = await $.clock.now()
+  const fresh = taken.filter(x => !c.s.overlaps.has(x.id))
+  for (const x of taken) c.s.overlaps.set(x.id, holderText(x.holder, now))
+  if (fresh.length === 0) return
+  const names = sortIds(fresh.map(x => x.id)).join(', ')
+  toast($, `Hardware Lock: a 0.3 session took ${names} while your lease runs; the jobs overlap (Hardware Lock).`, TOAST_WARN_MS)
+  await note($, `${TAG} A Hardware Lock 0.3 session took ${names} (its bridge was lost) while this session's lease on it is still running; the lease stays counted, and the two jobs overlap until one ends (one of the races that remain). Nothing of the 0.3 session's was removed.`)
+}
+
+/** Beats the bridges this session's leases rely on: refreshes young ones, renews aging ones and restores late ones under the guard, and reports 0.3 owners. Leases are never dropped here. */
+async function beatBridges(c: Ctx, $: EngineInterface, v: V2): Promise<void> {
   const ids = [...new Set([...c.s.leases.values()].flatMap(h => bridgeIdsFor(leaseIds(h))))].sort()
   const renew: { id: string; token: string }[] = []
-  const lostIds: string[] = []
+  const restore: string[] = []
+  const taken: { id: string; holder: Owner }[] = []
   for (const id of ids) {
     const b = await beatBridge($, v.base, id, c.s.bridgeTokens.get(id) ?? '', holdersOf(c, id))
-    if (b.kind === 'kept') c.s.bridgeTokens.set(id, b.ref.token)
+    if (b.kind === 'kept') { c.s.bridgeTokens.set(id, b.ref.token); c.s.overlaps.delete(id) }
     else if (b.kind === 'renew') renew.push({ id, token: b.token })
-    else lostIds.push(id)
+    else if (b.kind === 'restore') restore.push(b.id)
+    else taken.push({ id: b.id, holder: b.holder })
   }
-  if (renew.length > 0) {
-    const t = await takeGuard(c, $, v, (await $.clock.now()) + TIDY_GUARD_MS)
-    if (t) {
-      try {
-        for (const r of renew) {
-          const fresh = (await guardIsOurs($, v, t)) ? await renewBridge($, v.base, r.id, r.token, holdersOf(c, r.id)) : null
-          if (fresh) c.s.bridgeTokens.set(r.id, fresh.token)
-        }
-      } finally { await releaseGuard($, v, t) }
-    }
-  }
-  return [...c.s.leases.values()].filter(h => bridgeIdsFor(leaseIds(h)).some(id => lostIds.includes(id)))
+  const late = await fixBridges(c, $, v, renew, restore)
+  await reportOverlaps(c, $, [...taken, ...late])
 }
 
 /** One lease heartbeat: records, then bridges; lost leases are forgotten (their directories released) and reported. */
@@ -164,10 +189,8 @@ async function beatLeases(c: Ctx, $: EngineInterface) {
     for (const h of [...c.s.leases.values()].filter(x => x.lease.kind === 'reservation' && x.refs === 0 && now > x.lease.reservedUntil)) await releaseLeaseNow(c, $, h)
     await attributeLeases(c, $, v)
     const gone = await beatRecords(c, $, v, now)
-    const bridgeLost = await beatBridges(c, $, v)
-    for (const h of bridgeLost) await removeLeaseDir($, v, h.name, 'lost')
-    const lost = [...new Set([...gone, ...bridgeLost])]
-    if (lost.length > 0) await lostLeases(c, $, lost)
+    await beatBridges(c, $, v)
+    if (gone.length > 0) await lostLeases(c, $, gone)
   } catch { /* the next beat tries again; a lease stale for 2 minutes is reclaimed by others */ }
 }
 
