@@ -85,16 +85,21 @@ The user's principle: "the allocation should be serial, but the share of the res
 **Invariant**, evaluated in one serial step per admission, for every resource `r` in the request:
 
 - Ledger: `Σ amounts of all active leases[r] + request[r] ≤ capacity[r]` (an exclusive lease counts as capacity).
-- Live, for measured `r` (ram, each GPU's vram, each disk, each GPU's compute):
+- Live, for measured `r` (ram, each GPU's vram, each disk, each GPU's compute), with `outside` as estimated below. The
+  clause therefore holds against the *estimated* outside use, not a proven bound:
   `outside[r] + Σ amounts of all active leases[r] + request[r] + margin[r] ≤ total[r]`.
   - For memory, `total` is physical RAM or the GPU's VRAM, and `margin` is `minFreeRamPercent` or `minFreeVramMiB`.
   - For utilizations, `total` is the ceiling (`diskMaxUtil`, `gpuMaxUtil`) and `margin` is 0.
   - `outside[r] = used[r] − realized[r]`, where `used = total − free` (or the measured load).
-  - `realized[r] = clamp(used[r] − baseline[r], 0, Σ grants[r])` is a conservative, low estimate of what the active
-    leases really use now, so `outside` is estimated high. `baseline[r]` is outside use measured exactly over sample
-    intervals with no active lease on `r` (an EWMA). It is raised at once whenever `used − Σ grants` exceeds it, which is
-    a proven lower bound of outside use, unless a lease is overrunning. A lease that overruns its grant only inflates
-    `outside`, which is safe.
+  - `realized[r] = clamp(used[r] − baseline[r], 0, Σ grants[r])` estimates what the active leases use now, so
+    `outside[r] = max(baseline[r], used[r] − Σ grants[r])`. `baseline[r]` is outside use measured exactly over sample
+    intervals with no active lease on `r` (an EWMA), raised at once whenever `used − Σ grants` exceeds it.
+  - This is **not** a guaranteed upper bound on outside use. Outside growth during a lease is booked to the leases until
+    `used − Σ grants` exceeds the baseline. Example: baseline 10 GiB; A is granted 8 GiB and uses 2 GiB; outside use
+    actually grows to 20 GiB; B (6 GiB) passes, and 34 GiB is needed of 32 GiB.
+  - A strict alternative that ignores realized use (`outside = used`) would count running leases twice and refuse
+    concurrent cargo builds, failing G1. So the formula is kept, and the gap is a residual risk (section 10). A lease
+    that overruns its grant only inflates `outside`.
 - Freshness (N2):
   - **ram and vram**: the reading must be at most `READING_GATE_MS` (10 s) old wherever a working probe exists. Without
     one, the request is refused 'waiting for a reading' and the owner queued; the poll samples and retries.
@@ -373,8 +378,12 @@ kind: command|background|tool|reservation, reservedUntil, shared, acquiredAt, ex
   heartbeat never resurrects it. The holder is told it **lost** the lease, as `holds.ts` reports 'lost' today.
 - Each bridge `r` on which this session holds a lease (N3): read the record. Refresh it, keeping its token, only if it is
   a v2 bridge less than 60 s old, then read the token back. Otherwise write nothing. If the record is a 0.3 owner, the
-  session's leases on `r` are reported lost, and their jobs overlap as in the README's "races that remain". An aging
-  bridge is renewed by the next admission.
+  session's leases on `r` are reported lost, and their jobs overlap as in the README's "races that remain".
+- An **aging** bridge (60 s or older, whatever its age, as long as it is still a v2 bridge with the token this session
+  last saw) is renewed by the holder's own heartbeat: it takes the guard, re-checks the bridge's token, renames the
+  bridge to a unique tombstone, `mkdir`s a fresh one with a new token, and releases the guard. A bridge therefore never
+  goes stale under a running v2 job just because no admission happened. If the guard cannot be had in this heartbeat,
+  the holder retries at the next one, and two misses still leave 60 s before 0.3 judges the bridge stale.
 
 **Release**: rename the lease directory away; no guard is needed, because this only frees capacity. Then, best effort,
 take the guard to update profiles and remove bridges (N4):
@@ -454,7 +463,7 @@ under 400 lines, functions under 100. `$` is passed only to named `function` dec
 | - | - | - |
 | S1 Splits and priors (pure) | Split `logic.ts` → `records.ts` (owner, waiter, lease parsers) and `tool.ts` → `toolviews.ts` (answers, status views) first. New `demand.ts` (priors table, `jobsOf` with the edge cases above, default shares, `amounts` validation) and `capacity.ts` (cores, RAM, VRAM, GPU count, `capacity` option). `rules.classify` returns a demand. No behaviour change | the existing suite unchanged; unit tests for `jobsOf`, priors, shares, overrides, and the fallback to 1 |
 | S2 Guard and ledger | `ledgerguard.ts` (F5), `leasefs.ts` (tmp build, rename commit, post-commit token check, reclaim, heartbeat, lost lease, sweep of `v2/tmp`), `ledger.ts` (pure: sums, fit, elastic, both clauses of section 2a, `outside`/`realized`). Prerequisite harness work: a directory renamed onto an existing one nests; a read can fail once during a replace | the property test (A3); a crash after the tmp `mkdir` blocks for at most 10 s plus a takeover (F3, A8); a successor guard forces withdrawal (F4); no guard put-back, and the sleep rule across two attempts (F5); a failed read during a replace does not reclaim (N5); reclaim at 2 min. **Manual**: A13 without bridges |
-| S3 Bridges and legacy | `bridge.ts`: create-only, young adoption, aging renewal, post-commit re-verify, roll back, token-checked heartbeat, removal only in the guard; the `legacyHolder` check | contract tests 4-5; interleavings against 0.3 `tryAcquire`: adoption racing a takeover, and a heartbeat finding a 0.3 owner (N3); a late releaser cannot remove a successor's bridge (N4); rollback of a partial set; downgrade (F9, A11). **Manual**: A13 with bridges and two builds |
+| S3 Bridges and legacy | `bridge.ts`: create-only, young adoption, aging renewal, post-commit re-verify, roll back, token-checked heartbeat, heartbeat renewal of aging bridges under the guard, removal only in the guard; the `legacyHolder` check | contract tests 4-5; a running v2 job with no admissions keeps its bridge live past 120 s; interleavings against 0.3 `tryAcquire`: adoption racing a takeover, and a heartbeat finding a 0.3 owner (N3); a late releaser cannot remove a successor's bridge (N4); rollback of a partial set; downgrade (F9, A11). **Manual**: A13 with bridges and two builds |
 | S4 Admission wiring | `acquire-set` dispatches on `lockModel`; the hook passes demand; tool `amounts`, `exclusive`, default share; ledger gates for all resources with priors; the live clause for RAM/VRAM with full grants, `outside`, and the freshness rule (F1, F2, N1, N2) | A1, A2, A9; A4 by tests 2-4 of section 2a (late growth, back-to-back, freshness); the old suite passes under `mutex` |
 | S5 Weighted queue | waiter amounts; weighted `servable`/`nextInLine`; aged claims with the narrowed exemption (F7); reservation commit and conversion on the serial chain (F8) | A12, including the streaming-background-builds variant; two concurrent commands converting one reservation; contract test 6 |
 | S6 Sampler and live utilization gates | `sampler.ts`: Windows raw perf, `/proc/diskstats`, `nvidia-smi` per GPU; `samples.json`; baseline; disk and GPU-compute live gates; NVMe peak. **Manual**: counter formulas on Windows | delta math from fixture raw readings; the baseline raise rule; an absent probe gives ledger-only with a status note; a disk near the ceiling queues (A5); GPU compute gate (A6) |
@@ -480,5 +489,9 @@ S4-S10 sit behind `lockModel` (default `mutex`) until S11.
   - Windows sampling costs about 1 s of PowerShell per 8 s while leases or waiters exist.
   - The macOS probes are untested.
   - A holder that freezes between commit and recheck withdraws at the recheck, before its command runs.
+  - The live memory clause uses an *estimate* of outside use (section 2a), so outside growth during a lease can let a
+    later grant overcommit. Mitigations: the margin; the fresh-reading requirement; re-evaluation at every admission; the
+    learned per-workload peaks, which keep grants near real use so that `used − Σ grants` reveals outside growth sooner;
+    and a status warning when measured used memory exceeds the ledger's expectation (`baseline + Σ grants`).
 - **Critique wanted**: the `realized`/`baseline` estimate, the 60 s young-bridge bound against 0.3 heartbeat timing, and
   the guard sleep rule.
