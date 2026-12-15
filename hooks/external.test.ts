@@ -72,8 +72,34 @@ test('external: the liveness check on a posix machine is ps -p', LEASES, async (
   const w = await resident($, on, { home: HOME_POSIX })
   holderAs(w)
   await lock($, { action: 'status' })
-  expect(w.ran.some(r => r === `ps -p ${PID} -o pid=`)).toBe(true)
+  expect(w.ran.some(r => r === `ps -p ${PID} -o comm= -o etime=`)).toBe(true)
 })
+
+test('external: a live pid running another image is not the holder: its record is reclaimed', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  const path = holderAs(w, { image: 'llama-server.exe' })
+  w.pidImages.set(PID, 'chrome.exe')
+  expect((await lock($, { action: 'acquire', amounts: { gpu: 10 }, reason: 'x' })).acquired).toBe(true)
+  expect(w.files.has(path)).toBe(false)
+})
+
+for (const [name, opts] of [['Windows', {}], ['posix', { home: HOME_POSIX }]] as const) {
+  test(`external: the same image with another start time is a reused pid and is reclaimed (${name})`, LEASES, async ($, on) => {
+    const w = await resident($, on, opts)
+    const path = holderAs(w, { image: 'llama-server', procStartedAt: w.clock.now() - 3_600_000 })
+    w.pidStarts.set(PID, w.clock.now() - 60_000)
+    expect((await lock($, { action: 'acquire', amounts: { gpu: 10 }, reason: 'x' })).acquired).toBe(true)
+    expect(w.files.has(path)).toBe(false)
+  })
+
+  test(`external: the same image and start time keeps the holder (${name})`, LEASES, async ($, on) => {
+    const w = await resident($, on, opts)
+    const path = holderAs(w, { image: 'llama-server', procStartedAt: w.clock.now() - 3_600_000 })
+    w.pidStarts.set(PID, w.clock.now() - 3_600_000)
+    expect(JSON.stringify(await lock($, { action: 'status' }))).toContain('imperium runtime')
+    expect(w.files.has(path)).toBe(true)
+  })
+}
 
 test('external: records that are not valid are ignored and never deleted', LEASES, async ($, on) => {
   const w = await resident($, on)
@@ -109,6 +135,7 @@ test('parseExternalHolder: reads a valid record and refuses what could forge mor
   const ok = JSON.stringify(RECORD)
   expect(parseExternalHolder(ok, 'imperium-4242')).toMatchObject({ pid: PID, amounts: { vram: MIB } })
   expect(parseExternalHolder(ok, 'imperium-9')).toBeNull()
+  expect(parseExternalHolder(JSON.stringify({ ...RECORD, image: 'llama-server.exe', procStartedAt: 5 }), 'imperium-4242')).toMatchObject({ image: 'llama-server.exe', procStartedAt: 5 })
   expect(parseExternalHolder(JSON.stringify({ ...RECORD, amounts: {} }), 'imperium-4242')).toBeNull()
   expect(parseExternalHolder(JSON.stringify({ ...RECORD, amounts: { vram: 1e12 } }), 'imperium-4242')).toBeNull()
   expect(parseExternalHolder(JSON.stringify({ ...RECORD, pid: 1.5 }), 'imperium-4242')).toBeNull()

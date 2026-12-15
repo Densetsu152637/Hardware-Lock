@@ -5,6 +5,7 @@ import type { Lease } from './records'
 import { listDir, readText, run } from './io'
 import type { LeaseEntry } from './leasefs'
 import type { Derived } from './samples'
+import type { Ctx } from './state'
 import type { V2 } from './ledgerguard'
 
 // External holders: a program that is not a Claude session (Imperium's model runtime, a training daemon) holds hardware
@@ -25,6 +26,10 @@ export type ExternalHolder = {
   /** Amount held per resource id, in the resource's unit. Every amount is above 0. */
   amounts: Record<string, number>
   acquiredAt: number
+  /** The process's image name (`llama-server.exe`), checked with the pid so a reused pid is not the holder. Absent: the pid alone. */
+  image?: string
+  /** The process's start time, ms since the epoch, checked within START_SLACK_MS. Absent: not checked. */
+  procStartedAt?: number
 }
 
 /** The name of an external lease, which is also what a scan calls its directory. */
@@ -37,6 +42,10 @@ const MAX_RESOURCES = 16
 const MAX_LABEL = 200
 /** What an external lease's `expectedEndAt` is: this long after the scan that read it, so the pane never calls it overdue. */
 const EXPECTED_MS = 60 * 60_000
+/** How far a process's start time may be from the record's. */
+const START_SLACK_MS = 10_000
+/** A verified start time is trusted this long (reading it starts PowerShell on Windows). */
+const VERIFIED_MS = 10 * 60_000
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 const RESOURCE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/
 
@@ -68,7 +77,12 @@ export const parseExternalHolder = (text: string, fileId: string): ExternalHolde
   const { pid, acquiredAt } = o
   const amounts = amountsOf(o.amounts)
   if (!amounts || !isFiniteNumber(pid) || !Number.isInteger(pid) || pid <= 0 || pid >= MAX_PID || !isFiniteNumber(acquiredAt)) return null
-  return { v: 1, id: fileId, pid, hardware: label(o.hardware, `external holder ${fileId}`), reason: label(o.reason, 'held by a program outside Claude Code'), amounts, acquiredAt }
+  const { image, procStartedAt } = o
+  const identity = {
+    ...(typeof image === 'string' && image.trim() && image.length <= MAX_LABEL ? { image: image.trim() } : {}),
+    ...(isFiniteNumber(procStartedAt) && procStartedAt > 0 ? { procStartedAt } : {}),
+  }
+  return { ...identity, v: 1, id: fileId, pid, hardware: label(o.hardware, `external holder ${fileId}`), reason: label(o.reason, 'held by a program outside Claude Code'), amounts, acquiredAt }
 }
 
 /** The lease an external holder counts as: held by no session, so no session can release it, heartbeat it or restore it. */
@@ -78,30 +92,79 @@ export const externalLease = (h: ExternalHolder, now: number): Lease => ({
   acquiredAt: h.acquiredAt, expectedEndAt: now + EXPECTED_MS, heartbeatAt: now, token: `external-pid-${h.pid}`,
 })
 
+/** What the process table says of a pid: its image name and, where known, its start time (ms). */
+type Seen = { image: string; startedAt?: number }
+
+/** The file name of a path, without a trailing `.exe`, lower case: how two image names are compared. */
+const baseName = (image: string): string => (image.split(/[\/]/).pop() ?? '').toLowerCase().replace(/\.exe$/, '')
+
+/** Whether the image of a process is the record's: equal names, or one a prefix of the other (`ps` cuts names to 15 characters). */
+const sameImage = (seen: string, declared: string): boolean => {
+  const a = baseName(seen), b = baseName(declared)
+  return a !== '' && b !== '' && (a.startsWith(b) || b.startsWith(a))
+}
+
+/** `[[dd-]hh:]mm:ss` (ps etime) in seconds, or null. */
+const etimeSeconds = (text: string): number | null => {
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(text.trim())
+  return m ? Number(m[1] ?? 0) * 86_400 + Number(m[2] ?? 0) * 3_600 + Number(m[3]) * 60 + Number(m[4]) : null
+}
+
 /**
- * Whether process `pid` runs: true or false, null when that could not be told (the check did not run), which keeps the
- * holder (a wrong reclaim would admit a job on top of a model that is really there). Never throws.
+ * What `pid` is now: its image and start time; false when no such process; null when that could not be told (the check
+ * did not run), which keeps the holder (a wrong reclaim would admit a job on top of a model that is really there).
+ * Windows reads the image from `tasklist` (cheap); the start time only when `withStart`. Never throws.
  */
-export async function pidAlive($: EngineInterface, pid: number, isWindows: boolean): Promise<boolean | null> {
+export async function seenPid($: EngineInterface, pid: number, isWindows: boolean, withStart: boolean): Promise<Seen | false | null> {
   try {
     if (isWindows) {
       const done = await $.process.run(['tasklist', '/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { timeoutMs: 10_000 })
-      return done.exitCode === 0 ? done.stdout.includes(`"${pid}"`) : null
+      if (done.exitCode !== 0) return null
+      const row = new RegExp(`^"([^"]*)","${pid}"`, 'm').exec(done.stdout)
+      if (!row) return false
+      const image = row[1] ?? ''
+      if (!withStart) return { image }
+      const ps = await $.process.run(['powershell', '-NoProfile', '-Command', `[DateTimeOffset]::new((Get-Process -Id ${pid}).StartTime).ToUnixTimeMilliseconds()`], { timeoutMs: 10_000 })
+      const at = Number(ps.stdout.trim())
+      return ps.exitCode === 0 && Number.isFinite(at) ? { image, startedAt: at } : { image }
     }
-    const done = await $.process.run(['ps', '-p', String(pid), '-o', 'pid='], { timeoutMs: 10_000 })
-    return done.exitCode === 0 ? true : done.exitCode === 1 ? false : null
+    const done = await $.process.run(['ps', '-p', String(pid), '-o', 'comm=', '-o', 'etime='], { timeoutMs: 10_000 })
+    if (done.exitCode === 1) return false
+    if (done.exitCode !== 0) return null
+    const m = /^\s*(.*\S)\s+(\S+)\s*$/.exec(done.stdout.trim().split('\n')[0] ?? '')
+    const secs = m ? etimeSeconds(m[2] ?? '') : null
+    return m ? { image: m[1] ?? '', ...(secs === null ? {} : { startedAt: (await $.clock.now()) - secs * 1000 }) } : null
   } catch { return null }
+}
+
+/**
+ * Whether the holder's process still is the one that declared the holding: false when the pid is gone, runs another image,
+ * or started at another time; null when that could not be told. A start time already verified is not read again for a while.
+ */
+async function holderAlive(c: Ctx, $: EngineInterface, v: V2, h: ExternalHolder, now: number): Promise<boolean | null> {
+  const key = `${h.id}:${h.pid}:${h.procStartedAt ?? 0}`
+  const verified = (c.s.externalChecked.get(key) ?? -VERIFIED_MS) + VERIFIED_MS > now
+  const withStart = h.procStartedAt !== undefined && (!v.isWindows || !verified)
+  const seen = await seenPid($, h.pid, v.isWindows, withStart)
+  if (seen === null) return null
+  if (seen === false) return false
+  if (h.image !== undefined && !sameImage(seen.image, h.image)) return false
+  if (h.procStartedAt !== undefined && seen.startedAt !== undefined) {
+    if (Math.abs(seen.startedAt - h.procStartedAt) > START_SLACK_MS) return false
+    c.s.externalChecked.set(key, now)
+  }
+  return true
 }
 
 /** One record file as a scan found it: the holder, or nothing to count (not a record, or its process is gone: `gone`). */
 type Read = { kind: 'holder'; holder: ExternalHolder } | { kind: 'gone'; id: string } | { kind: 'skip' }
 
-async function readOne($: EngineInterface, v: V2, fileName: string): Promise<Read> {
+async function readOne(c: Ctx, $: EngineInterface, v: V2, fileName: string, now: number): Promise<Read> {
   const fileId = fileName.slice(0, -'.json'.length)
   const text = await readText($, `${v.external}/${fileName}`)
   const holder = text === null ? null : parseExternalHolder(text, fileId)
   if (!holder) return { kind: 'skip' }
-  return (await pidAlive($, holder.pid, v.isWindows)) === false ? { kind: 'gone', id: holder.id } : { kind: 'holder', holder }
+  return (await holderAlive(c, $, v, holder, now)) === false ? { kind: 'gone', id: holder.id } : { kind: 'holder', holder }
 }
 
 /** Deletes the record of external holder `id`. True when it is gone. Never throws. */
@@ -113,12 +176,12 @@ export async function removeExternal($: EngineInterface, v: V2, id: string): Pro
  * The external holders whose process runs, as lease entries named `external-<id>`. A record whose process is gone is
  * deleted when `reclaim` is set (inside the guard only). Records that are not valid are ignored, never deleted. Never throws.
  */
-export async function scanExternal($: EngineInterface, v: V2, now: number, reclaim: boolean): Promise<LeaseEntry[]> {
+export async function scanExternal(c: Ctx, $: EngineInterface, v: V2, now: number, reclaim: boolean): Promise<LeaseEntry[]> {
   const listed = await listDir($, v.external)
   if (!listed) return []
   const files = listed.filter(e => e.kind === 'file' && e.name.endsWith('.json')).map(e => e.name).sort()
   const reads: Read[] = []
-  for (const f of files) reads.push(await readOne($, v, f))
+  for (const f of files) reads.push(await readOne(c, $, v, f, now))
   const gone = reads.flatMap(r => (r.kind === 'gone' ? [r.id] : []))
   if (reclaim) for (const id of gone) await removeExternal($, v, id)
   return reads.flatMap(r => (r.kind === 'holder' ? [{ name: `${EXTERNAL_PREFIX}${r.holder.id}`, lease: externalLease(r.holder, now) }] : []))

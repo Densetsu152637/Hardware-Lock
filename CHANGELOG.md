@@ -4,6 +4,8 @@
 
 - External holders: a program that is not a Claude session (Imperium's model runtime, a training daemon) can hold hardware by writing a record into `v2/external/<id>.json`. Lease mode counts it as a lease for as long as the record's process runs, shows it in the status, the tool's answers and the pane by its label, and deletes the record once that process is gone, so a crashed holder never strands capacity. See "External holders" in the README for the record and the rules.
 - The outside baseline and idle floor are measured without what external holders hold: a model kept resident in VRAM is a grant, not outside use, and is not held out twice.
+- A record may name the process's `image` and `procStartedAt`; a live pid with another image or start time is a reused pid and its record is reclaimed.
+- Learning ignores external holders: a resident model no longer makes every RAM lease non-solo, so peak learning goes on.
 - `/hwlock break` of a resource also clears an external holder's record on it.
 
 ## 0.4.3

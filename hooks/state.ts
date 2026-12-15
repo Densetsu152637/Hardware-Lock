@@ -100,6 +100,8 @@ export const freshState = () => ({
   detection: null as Promise<void> | null,
   /** Lease mode: the ledger guard record this process last saw held by another, and when it first saw it unchanged. */
   guardSeen: null as { key: string; firstSeen: number } | null,
+  /** External holders whose process start time was checked, by `id:pid:start`, and when (a check costs a process start on Windows). */
+  externalChecked: new Map<string, number>(),
   /** Lease mode: this session's leases, by lease id. */
   leases: new Map<string, LeaseHold>(),
   /** Lease mode: the token this session last saw on each bridge it relies on, by resource id. */

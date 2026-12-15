@@ -109,7 +109,7 @@ async function judgeEntry(c: Ctx, $: EngineInterface, v: V2, name: string, now: 
 export async function scanLeases(c: Ctx, $: EngineInterface, v: V2, now: number, reclaim: boolean): Promise<LeaseScan> {
   const own = await scanLeaseDirs(c, $, v, now, reclaim)
   if (own.kind === 'failed') return own
-  return { ...own, active: [...own.active, ...(await scanExternal($, v, now, reclaim))] }
+  return { ...own, active: [...own.active, ...(await scanExternal(c, $, v, now, reclaim))] }
 }
 
 async function scanLeaseDirs(c: Ctx, $: EngineInterface, v: V2, now: number, reclaim: boolean): Promise<LeaseScan> {

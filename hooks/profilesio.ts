@@ -91,7 +91,8 @@ export async function attributeLeases(c: Ctx, $: EngineInterface, v: V2): Promis
       const kind = kindOfId(id)
       const measured = usedIn(s.derived, id)
       if (!kind || !LEARNED_KINDS.includes(kind) || measured === undefined || !isLearned(h.lease, id)) continue
-      const on = scan.active.filter(e => id in e.lease.amounts)
+      // An external holder's memory is in every baseline taken after it began: it is no share of this lease's use.
+      const on = scan.active.filter(e => id in e.lease.amounts && e.lease.kind !== 'external')
       const baseline = kind === 'ram' || kind === 'vram' ? h.lease.baselines?.[id] ?? s.baseline[id] ?? 0 : s.baseline[id] ?? 0
       const solo = on.length === 1 && on[0]?.lease.leaseId === h.lease.leaseId && on.every(e => e.lease.acquiredAt <= prevAt) && !(await oldLockOn(c, $, v, id, s.at))
       const got = attribute({ measured, baseline, estimate, sumEstimates: on.reduce((sum, e) => sum + (e.lease.amounts[id] ?? 0), 0), solo })
