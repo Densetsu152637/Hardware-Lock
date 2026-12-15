@@ -112,6 +112,33 @@ Reload every session after upgrading. A session still running 0.1.x does not see
 
 Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` checks the manifests and type-checks the hooks. Type declarations are laid in `.claude-plugin/types/` by the engine and are not committed. The tests run against an in-memory file system and process runner, so the real `cmd` and file-system behaviour is covered only by the manual check below. The disk and load commands were run once by hand on Windows to confirm the JSON the parsers read.
 
+### Modules
+
+`hooks/hooks.json` loads `hooks/register.ts`, which only wires the hooks; one context object (`state.ts`), reset in place at every register, carries the session's state to every module as the first argument. The engine's loader follows `$` past an import only into a function declaration it can name at the call site, so every function that takes `$` is a `function` declaration (not an arrow), and handlers are dispatched by a `switch`, never looked up in a table.
+
+| Module | What it holds |
+| ------ | ------------- |
+| `register.ts` | Hook wiring: each hook delegates to the module that owns it. |
+| `state.ts` | The context, session state, holds and waits, shared constants, the serial chains. |
+| `io.ts` | Engine call wrappers that never throw; waits bounded by a hook's budget. |
+| `agents.ts` | Subagent names and whether one still runs. |
+| `lockfs.ts` | The lock protocol on disk: layout, owner records, renaming a lock away, the tombstone sweep. |
+| `judge.ts` | Staleness (with the sleep guard), the holder of a lock, which hold covers an owner. |
+| `take.ts` | Taking one resource's lock. |
+| `waiterfs.ts` | The waiting list files. |
+| `probes.ts` | Disk detection and its cache, resource ids, live load readings. |
+| `panelive.ts` | The status line and the live locks pane's readings. |
+| `holds.ts` | Holds: heartbeat, release policy, counting the commands that use them. |
+| `acquire-set.ts` | Taking a whole set, all or none, behind whoever is first in line. |
+| `waiting.ts` | Queueing, polling, reserving a freed set and waking its owner. |
+| `tool.ts` | The `hardware_lock` tool. |
+| `command.ts` | `/hwlock`. |
+| `guard.ts` | The shell guard on Bash and PowerShell calls. |
+| `lifecycle.ts` | Register reset and options, session start and end, turns, the pane's buttons. |
+| `pane.tsx` | Drawing the locks pane. |
+| `resources.ts` | Public boundary of `rules.ts` (command classification), `disks.ts` (paths, disks, resource names) and `readings.ts` (load readings and the load check). |
+| `logic.ts` | Owner and waiter records, paths and commands of the lock folder, staleness, queue order, the texts the model reads. |
+
 ### Manual two-session smoke check (Windows)
 
 Use a scratch lock folder so your real locks are untouched: set the `lockRoot` option to a path with a space, for example `C:\Temp\hw lock test`, in both sessions (the same value in each), then restart or reload them. Without `lockRoot` the folder is `.claude\hardware-lock` under `USERPROFILE`, and the only way to move that is to redirect `USERPROFILE`, which also moves Claude Code's own configuration folder; prefer `lockRoot`.

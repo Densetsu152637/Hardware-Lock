@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.3
+
+Internal: the code is reorganised to the coding guides, with no change in behaviour.
+
+- `register.ts` (1,720 lines) is now hook wiring only; its code lives in modules of one responsibility each (state, io, agents, lockfs, judge, take, waiterfs, probes, panelive, holds, acquire-set, waiting, tool, command, guard, lifecycle), none over 400 lines, all sharing one context object that every register resets in place.
+- `resources.ts` re-exports `rules.ts`, `disks.ts` and `readings.ts`.
+- No function is over 100 lines; the pane's drawing and the `tool.call` hook are split into named steps; the `/hwlock` verbs and the tool's actions are each a function.
+- Named constants for timeouts and limits; unions or records instead of boolean flags and long parameter lists; values built with map, filter and reduce; documentation on every exported function and type.
+- `hooks/*.js` files emitted by test runs are ignored by Git.
+
 ## 0.3.2
 
 A guide-driven audit of every module; fixes for defects that left commands running unlocked or held locks too long:
