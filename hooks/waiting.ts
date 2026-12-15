@@ -178,6 +178,27 @@ export function leaveQueueFor(c: Ctx, $: EngineInterface, look: Look, who: Who, 
   })
 }
 
+/**
+ * After a release: takes `who` out of the queue, so it is not woken and reserved for hardware it gave up. With `named`
+ * null (release everything) the entry always goes; with ids it goes only when every resource it waits for is named,
+ * the same rule as {@link leaveQueueFor}. Stops polling once nothing waits.
+ * @returns whether an entry was removed
+ * @throws when the waiting list cannot be read
+ */
+export function leaveQueueOnRelease(c: Ctx, $: EngineInterface, look: Look, who: Who, named: readonly string[] | null): Promise<boolean> {
+  const { l, now } = look
+  return waiterSerial(c, async () => {
+    const key = ownerKeyOf(who)
+    const local = c.s.waits.get(key)?.resources
+    const resources = local ?? (await readWaiters($, l, now)).find(w => ownerKeyOf(w) === key)?.resources
+    if (!resources || (named !== null && !resources.every(r => named.includes(r)))) return false
+    c.s.waits.delete(key)
+    await dropWaiter($, l, who)
+    if (c.s.waits.size === 0) stopPoll(c)
+    return true
+  })
+}
+
 /** Frees everything a subagent holds and takes it out of the queue: it has ended. Rejects when the lock folder cannot be had. */
 export async function releaseAgent(c: Ctx, $: EngineInterface, agentId: string) {
   const l = await layout(c, $)
