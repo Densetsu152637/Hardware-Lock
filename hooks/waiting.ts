@@ -13,6 +13,7 @@ import { releaseHold } from './holds'
 import { releaseLease } from './leasehold'
 import { reserveLease } from './leaseclaim'
 import { capacitiesFor } from './machine'
+import { liveFor } from './sampler'
 import { scanLeases } from './leasefs'
 import { v2Of } from './ledgerguard'
 import { fits, ledgerUsed } from './ledger'
@@ -148,7 +149,11 @@ async function leaseWaitFits(c: Ctx, $: EngineInterface, round: Round, key: stri
   if (scan.kind === 'failed') return false
   const used = ledgerUsed(scan.active.map(e => e.lease), caps, [])
   const exempt = [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind === 'tool' && ownerKeyOf(h.who) === key).flatMap(h => Object.keys(h.lease.amounts))
-  const claims = claimsOf({ waiters: round.all, me: key, ids: wait.resources, now: round.now, used, caps, exempt })
+  // The readings let the claims tell a head that leases hold back (reserved) from one that outside load refuses (not).
+  const inputs = await liveFor(c, $, v2Of(round.l), wait.resources, caps).catch(() => null)
+  const live = inputs && inputs.waiting.length === 0 ? inputs.live : {}
+  const sampled = ledgerUsed(scan.active.map(e => e.lease).filter(x => (inputs?.leaseIds ?? []).includes(x.leaseId)), caps, [])
+  const claims = claimsOf({ waiters: round.all, me: key, ids: wait.resources, now: round.now, used, caps, exempt, live, sampled, holders: new Set(scan.active.map(e => ownerKeyOf(e.lease))) })
   return fits({ req: waiterRequest(waiterRecord(wait, round.now), caps), used, claimed: claims.claimed, caps, live: {} }).ok
 }
 

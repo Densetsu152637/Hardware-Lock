@@ -146,10 +146,10 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk): 
   const decide = (active: readonly Lease[], at: number): Decided => {
     if (inputs.at !== undefined && at - inputs.at > READING_GATE_MS) return { ok: false, stale: true }
     const used = ledgerUsed(active, caps, old.map(o => o.id))
-    const claims = claimsOf({ waiters: list.waiters, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps, exempt: ask.exempt ?? [] })
-    claimants = claims.by
     // Only the leases the readings already saw are subtracted from a load's reading; later grants count in full.
     const sampled = ledgerUsed(active.filter(x => (inputs.leaseIds ?? []).includes(x.leaseId)), caps, [])
+    const claims = claimsOf({ waiters: list.waiters, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps, exempt: ask.exempt ?? [], live: inputs.live, sampled, holders: new Set(active.map(ownerKeyOf)) })
+    claimants = claims.by
     const d = decideWith(seekPenalized(plan, active, c.s.disks, profiles), { used, claimed: claims.claimed, caps, live: inputs.live, sampled })
     if (!d.fit.ok || !d.req) return { ok: false, short: d.fit.ok ? [] : d.fit.short }
     const req = (plan.fixed ?? (d.jobs !== undefined ? plan.elastic?.at(d.jobs) : undefined)) ?? d.req
