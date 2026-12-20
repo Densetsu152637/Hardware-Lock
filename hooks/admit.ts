@@ -133,10 +133,13 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk): 
   const plan = planOf(ask.want, ask.ids, caps, profiles)
   const legacy = await legacyHolder(c, $, l)
   if (legacy) return { ok: false, kind: 'refused', short: [], active: [], locks: plan.ids.map(id => ({ id, holder: legacy })), caps, asked: askedOf(plan) }
-  const inputs = await liveFor(c, $, v, plan.ids, caps)
-  if (inputs.waiting.length > 0) return { ok: false, kind: 'busy', why: 'waiting for a reading', waiting: inputs.waiting, asked: askedOf(plan) }
   const list = await readWaitersSettled($, l, now)
   if (list.kind === 'failed') return { ok: false, kind: 'busy', why: 'the waiting list could not be read', asked: askedOf(plan) }
+  // The waiters ahead are judged on their own resources too: a head refused on one the asker does not use must not claim.
+  const waiterIds = [...new Set(list.waiters.flatMap(w => [...w.resources, ...Object.keys(w.amounts ?? {})]))].filter(id => !plan.ids.includes(id))
+  const capsAll = waiterIds.length > 0 ? { ...(await capacitiesFor(c, $, l, [...plan.ids, ...waiterIds])), ...caps } : caps
+  const inputs = await liveFor(c, $, v, [...plan.ids, ...waiterIds], capsAll)
+  if (inputs.waiting.some(id => plan.ids.includes(id))) return { ok: false, kind: 'busy', why: 'waiting for a reading', waiting: inputs.waiting.filter(id => plan.ids.includes(id)), asked: askedOf(plan) }
   const old = await lockedByOld(c, $, l, plan.ids, now)
   const locks: LockHeld[] = old.map(o => ({ id: o.id, holder: o.holder }))
   const bridgeIds = bridgeIdsFor(plan.ids)
@@ -148,14 +151,14 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk): 
     const used = ledgerUsed(active, caps, old.map(o => o.id))
     // Only the leases the readings already saw are subtracted from a load's reading; later grants count in full.
     const sampled = ledgerUsed(active.filter(x => (inputs.leaseIds ?? []).includes(x.leaseId)), caps, [])
-    const claims = claimsOf({ waiters: list.waiters, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps, exempt: ask.exempt ?? [], live: inputs.live, sampled, holders: new Set(active.map(ownerKeyOf)) })
+    const claims = claimsOf({ waiters: list.waiters, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps: capsAll, exempt: ask.exempt ?? [], live: inputs.live, sampled, leases: active })
     claimants = claims.by
     const d = decideWith(seekPenalized(plan, active, c.s.disks, profiles), { used, claimed: claims.claimed, caps, live: inputs.live, sampled })
     if (!d.fit.ok || !d.req) return { ok: false, short: d.fit.ok ? [] : d.fit.short }
     const req = (plan.fixed ?? (d.jobs !== undefined ? plan.elastic?.at(d.jobs) : undefined)) ?? d.req
-    return { ok: true, grant: { amounts: req.amounts, exclusive: [...req.exclusive], ...(d.jobs !== undefined ? { jobs: d.jobs } : {}), ...(req.priors ? { priors: req.priors } : {}), ...baselinesOf(inputs.live) } }
+    return { ok: true, grant: { amounts: req.amounts, exclusive: [...req.exclusive], ...(d.jobs !== undefined ? { jobs: d.jobs } : {}), ...(req.priors ? { priors: req.priors } : {}), ...baselinesOf(Object.fromEntries(Object.entries(inputs.live).filter(([id]) => plan.ids.includes(id)))) } }
   }
   const info: LeaseInfo = { ...ask.info, class: ask.info.class ?? plan.cls }
   const step = await admitStep(c, $, v, { who: ask.who, deadline: ask.deadline, info, bridgeIds, holders, precreated, ...(ask.replaces ? { replaces: ask.replaces } : {}) }, decide)
-  return answerOf(step, plan, caps, inputs.ledgerOnly, locks, claimants)
+  return answerOf(step, plan, caps, inputs.ledgerOnly.filter(id => plan.ids.includes(id)), locks, claimants)
 }

@@ -1,8 +1,8 @@
 import { AGING_MS, QUEUE_SCAN, ownerKeyOf, queueOf } from './logic'
-import type { Waiter } from './records'
+import type { Lease, Waiter } from './records'
 import { capacityIn } from './capacity'
 import type { Capacity } from './capacity'
-import { fits, outsideOf } from './ledger'
+import { fits, ledgerUsed, outsideOf } from './ledger'
 import type { LiveReading, Request, Usage } from './ledger'
 
 // Lease mode's weighted queue: what the waiters ahead of an owner claim. A waiter ahead claims its demand when it could
@@ -16,8 +16,10 @@ import type { LiveReading, Request, Usage } from './ledger'
 // would only idle it: (1) a waiter that has not waited AGING_MS and cannot run now (it may be overtaken for up to
 // AGING_MS, the bound on how long backfill can delay it); (2) an aged waiter that would not fit even with every lease
 // gone (measured outside load alone refuses it): nothing the others release helps it, so they run meanwhile; (3) an
-// aged waiter whose owner itself holds a lease: that waiter may be waiting for its own lease, and a claim would block
-// others for nothing (it is still served in its turn, and may itself be backfilled).
+// aged waiter that would not fit even with every lease gone but its owner's own (it may be waiting for its own lease,
+// and a claim would block others for nothing). Owners holding an unrelated lease are still reserved for.
+// Residual risk: a lease running above its grant (a build ignoring -j) shows as outside load, so while such leases keep
+// cycling an aged head may fail the check and not be reserved for; the same overuse also limits the backfilled jobs.
 
 /** A waiter's demand as a ledger request: its amounts ('all' exclusive), or each resource whole for a 0.3 waiter. */
 export const waiterRequest = (w: Waiter, caps: Readonly<Record<string, Capacity>>): Request => {
@@ -49,15 +51,19 @@ export type ClaimsInput = {
   /** Readings of the measured resources (absent: the claims are judged on the ledger alone), and the grants those readings already saw. */
   live?: Readonly<Record<string, LiveReading>>
   sampled?: Readonly<Usage>
-  /** Owner keys that hold an active lease: their aged waiters do not claim. */
-  holders?: ReadonlySet<string>
+  /** The active leases: a waiter's reservation is judged with its own owner's leases kept (it cannot wait them out). */
+  leases?: readonly Lease[]
 }
 
+/** Whether `l` is held by owner `key`: its own, or its main loop's shared lease for a subagent. */
+const ownedBy = (l: Lease, key: string): boolean =>
+  ownerKeyOf(l) === key || (l.shared && l.agentId === '' && key.startsWith(`${l.sessionId}.`))
+
 /** The readings as they would stand with every lease gone: the outside use they show, with no grants under it. */
-const drainedLive = (live: Readonly<Record<string, LiveReading>>, used: Readonly<Usage>, sampled: Readonly<Usage>): Record<string, LiveReading> =>
+const drainedLive = (live: Readonly<Record<string, LiveReading>>, used: Readonly<Usage>, sampled: Readonly<Usage>, own: Readonly<Usage>, ownSampled: Readonly<Usage>): Record<string, LiveReading> =>
   Object.fromEntries(Object.entries(live).map(([id, r]) => {
     const active = used[id] ?? 0
-    return [id, { ...r, used: outsideOf(r, r.load ? Math.min(sampled[id] ?? 0, active) : active) }]
+    return [id, { ...r, used: outsideOf(r, r.load ? Math.min(sampled[id] ?? 0, active) : active) + (r.load ? ownSampled[id] ?? 0 : own[id] ?? 0) }]
   }))
 
 /**
@@ -75,9 +81,13 @@ export const claimsOf = (q: ClaimsInput): Claims => {
     const servable = fits({ req, used: q.used, claimed: out.claimed, caps: q.caps, live, sampled: q.sampled ?? {} }).ok
     const aged = q.now - w.registeredAt > AGING_MS
     if (!servable) {
-      if (!aged || q.holders?.has(ownerKeyOf(w))) continue
-      // Only capacity that leases hold back is worth reserving: with every lease gone it must fit beside the outside use.
-      if (!fits({ req, used: {}, claimed: out.claimed, caps: q.caps, live: drainedLive(live, q.used, q.sampled ?? {}), sampled: {} }).ok) continue
+      if (!aged) continue
+      // Only capacity that others' leases hold back is worth reserving: with every lease gone but the waiter's own
+      // (which it cannot wait out) it must fit beside the outside use.
+      const key = ownerKeyOf(w)
+      const own = ledgerUsed((q.leases ?? []).filter(l => ownedBy(l, key)), q.caps, [])
+      const ownSampled = Object.fromEntries(Object.entries(own).map(([id, n]) => [id, Math.min(n, q.sampled?.[id] ?? 0)]))
+      if (!fits({ req, used: own, claimed: out.claimed, caps: q.caps, live: drainedLive(live, q.used, q.sampled ?? {}, own, ownSampled), sampled: ownSampled }).ok) continue
     }
     const waived = servable ? [] : q.exempt
     const kept: Request = { exclusive: req.exclusive.filter(id => !waived.includes(id)), amounts: Object.fromEntries(Object.entries(req.amounts).filter(([id]) => !waived.includes(id))) }

@@ -84,6 +84,26 @@ test('self-blocking: an aged waiter whose owner holds a lease claims nothing', L
   expect((await ask($, w, { cpu: 6 })).acquired).toBe(true)
 })
 
+test('self-blocking: an owner holding an unrelated lease still has its aged head reserved for', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 24, 65_536, 8_192, 2)
+  leaseAs(w, 'cargo', { cpu: 6 })
+  leaseAs(w, 'root', { cpu: 1 })
+  // root holds 1 core and has waited long for 20: 1 + 20 fits once cargo drains, so a reservation helps it.
+  waiterAs(w, 'root', { cpu: 20 }, AGING_MS + MIN)
+  expect((await ask($, w, { cpu: 6 })).acquired).toBe(false)
+})
+
+test('backfill: a head refused on a resource the asker does not use claims nothing', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  // 40 of 64 GiB used outside: the head's 30 GiB of RAM is refused by the live clause, its 22 cores fit.
+  machineIs(w, 24, 65_536, 40_000, 2)
+  waiterAs(w, 'big', { cpu: 22, ram: 30_000 }, 30_000)
+  expect((await ask($, w, { cpu: 4 })).acquired).toBe(true)
+})
+
 test('all or none: a request one of whose resources does not fit takes nothing', LEASES, async ($, on) => {
   shell(on)
   const w = await rig($, on)
@@ -134,6 +154,12 @@ test('claims: an aged head claims only while leases are what hold it back', () =
 test('claims: an exclusive head still claims the whole resource once aged, and a lease holder\'s aged waiter does not', () => {
   const excl = [head({ cpu: 'all' }, AGING_MS + 1)]
   expect(claimsOf(input(excl, { cpu: 2 })).claimed).toEqual({ cpu: 24 })
-  expect(claimsOf(input(excl, { cpu: 2 }, { holders: new Set(['big']) })).claimed).toEqual({})
-  expect(claimsOf(input(excl, { cpu: 2 }, { holders: new Set(['other']) })).claimed).toEqual({ cpu: 24 })
+  const lease = (sessionId: string, cpu: number, extra: Record<string, unknown> = {}) => ({ sessionId, agentId: '', amounts: { cpu }, exclusive: [], shared: false, ...extra }) as never
+  // The owner's own 2 cores do not stop a reservation that fits beside them; they are kept in the check.
+  expect(claimsOf(input([head({ cpu: 22 }, AGING_MS + 1)], { cpu: 3 }, { leases: [lease('big', 2), lease('other', 1)] })).claimed).toEqual({ cpu: 22 })
+  expect(claimsOf(input([head({ cpu: 22 }, AGING_MS + 1)], { cpu: 3 }, { leases: [lease('big', 3)] })).claimed).toEqual({})
+  // A subagent is held back by its main loop's shared lease too.
+  const sub = { ...head({ cpu: 22 }, AGING_MS + 1), sessionId: 'big', agentId: 'a1' }
+  expect(claimsOf(input([sub], { cpu: 3 }, { leases: [lease('big', 3, { shared: true })] })).claimed).toEqual({})
+  expect(claimsOf(input([sub], { cpu: 3 }, { leases: [lease('big', 3)] })).claimed).toEqual({ cpu: 22 })
 })

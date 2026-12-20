@@ -3,7 +3,7 @@
 ## 0.4.5
 
 - Backfill: a head waiter that cannot be admitted no longer blocks smaller requests behind it that fit now. A head the ledger fits but the live readings refuse (an outside program keeping 14 cores busy) used to claim its demand as if it could run, so every later request was refused for as long as the load lasted. Waiter claims are now judged with the live readings.
-- Reservation for the head is kept (EASY style) but only where it can help: an aged head (5 minutes) claims its demand only while leases are what hold it back, not when outside load alone refuses it, and never while its owner itself holds a lease (an agent queueing a second request while holding one blocked others, and could be waiting for its own lease). Such an owner is still served in turn and may be backfilled.
+- Reservation for the head is kept (EASY style) but only where it can help: an aged head (5 minutes) claims its demand only while leases are what hold it back, not when outside load alone refuses it, and not when its owner's own leases (a main loop's shared lease counts for its subagents) are what it waits for: the check keeps those leases and drains the rest, so an owner holding an unrelated lease is still reserved for. Readings are taken over every waiter's resources, so a head refused on a resource the asker does not use claims nothing.
 - The poll's pre-check uses the same readings, so a waiting owner is not held out by claims admission would not honour.
 
 ## 0.4.4

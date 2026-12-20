@@ -150,10 +150,12 @@ async function leaseWaitFits(c: Ctx, $: EngineInterface, round: Round, key: stri
   const used = ledgerUsed(scan.active.map(e => e.lease), caps, [])
   const exempt = [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind === 'tool' && ownerKeyOf(h.who) === key).flatMap(h => Object.keys(h.lease.amounts))
   // The readings let the claims tell a head that leases hold back (reserved) from one that outside load refuses (not).
-  const inputs = await liveFor(c, $, v2Of(round.l), wait.resources, caps).catch(() => null)
-  const live = inputs && inputs.waiting.length === 0 ? inputs.live : {}
+  const allIds = [...new Set([...wait.resources, ...round.all.flatMap(w => [...w.resources, ...Object.keys(w.amounts ?? {})])])]
+  const allCaps = { ...(await capacitiesFor(c, $, round.l, allIds)), ...caps }
+  const inputs = await liveFor(c, $, v2Of(round.l), allIds, allCaps).catch(() => null)
+  const live = inputs ? inputs.live : {} // a resource still waiting for a reading has none: judged on the ledger alone
   const sampled = ledgerUsed(scan.active.map(e => e.lease).filter(x => (inputs?.leaseIds ?? []).includes(x.leaseId)), caps, [])
-  const claims = claimsOf({ waiters: round.all, me: key, ids: wait.resources, now: round.now, used, caps, exempt, live, sampled, holders: new Set(scan.active.map(e => ownerKeyOf(e.lease))) })
+  const claims = claimsOf({ waiters: round.all, me: key, ids: wait.resources, now: round.now, used, caps: allCaps, exempt, live, sampled, leases: scan.active.map(e => e.lease) })
   return fits({ req: waiterRequest(waiterRecord(wait, round.now), caps), used, claimed: claims.claimed, caps, live: {} }).ok
 }
 
