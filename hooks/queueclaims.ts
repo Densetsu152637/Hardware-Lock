@@ -1,13 +1,25 @@
 import { AGING_MS, QUEUE_SCAN, ownerKeyOf, queueOf } from './logic'
-import type { Waiter } from './records'
+import type { Lease, Waiter } from './records'
 import { capacityIn } from './capacity'
 import type { Capacity } from './capacity'
-import { fits } from './ledger'
-import type { Request, Usage } from './ledger'
+import { fits, ledgerUsed, outsideOf } from './ledger'
+import type { LiveReading, Request, Usage } from './ledger'
 
 // Lease mode's weighted queue: what the waiters ahead of an owner claim. A waiter ahead claims its demand when it could
-// run now (servable) or once it has waited AGING_MS (anti-starvation); a 0.3 waiter (no amounts) wants each of its
-// resources whole. Pure.
+// run now (servable, judged with the live readings too) or once it has waited AGING_MS (anti-starvation) and a
+// reservation can help it; a 0.3 waiter (no amounts) wants each of its resources whole. Pure.
+//
+// Backfill policy (conservative, as EASY backfilling): a waiter behind the head is admitted whenever its whole request
+// fits now beside the leases and the claims ahead of it. The head is protected by one reservation rule: once it has
+// waited AGING_MS it claims its demand, so later, smaller requests are admitted only if they leave that demand free,
+// and the leases that drain can only make room for the head. Three cases never claim, because holding capacity back
+// would only idle it: (1) a waiter that has not waited AGING_MS and cannot run now (it may be overtaken for up to
+// AGING_MS, the bound on how long backfill can delay it); (2) an aged waiter that would not fit even with every lease
+// gone (measured outside load alone refuses it): nothing the others release helps it, so they run meanwhile; (3) an
+// aged waiter that would not fit even with every lease gone but its owner's own (it may be waiting for its own lease,
+// and a claim would block others for nothing). Owners holding an unrelated lease are still reserved for.
+// Residual risk: a lease running above its grant (a build ignoring -j) shows as outside load, so while such leases keep
+// cycling an aged head may fail the check and not be reserved for; the same overuse also limits the backfilled jobs.
 
 /** A waiter's demand as a ledger request: its amounts ('all' exclusive), or each resource whole for a 0.3 waiter. */
 export const waiterRequest = (w: Waiter, caps: Readonly<Record<string, Capacity>>): Request => {
@@ -36,7 +48,23 @@ export type ClaimsInput = {
   caps: Readonly<Record<string, Capacity>>
   /** Resources the owner holds under a pinned tool lease: an aged waiter's claim on them is waived (F7), so no cycle can close. */
   exempt: readonly string[]
+  /** Readings of the measured resources (absent: the claims are judged on the ledger alone), and the grants those readings already saw. */
+  live?: Readonly<Record<string, LiveReading>>
+  sampled?: Readonly<Usage>
+  /** The active leases: a waiter's reservation is judged with its own owner's leases kept (it cannot wait them out). */
+  leases?: readonly Lease[]
 }
+
+/** Whether `l` is held by owner `key`: its own, or its main loop's shared lease for a subagent. */
+const ownedBy = (l: Lease, key: string): boolean =>
+  ownerKeyOf(l) === key || (l.shared && l.agentId === '' && key.startsWith(`${l.sessionId}.`))
+
+/** The readings as they would stand with every lease gone: the outside use they show, with no grants under it. */
+const drainedLive = (live: Readonly<Record<string, LiveReading>>, used: Readonly<Usage>, sampled: Readonly<Usage>, own: Readonly<Usage>, ownSampled: Readonly<Usage>): Record<string, LiveReading> =>
+  Object.fromEntries(Object.entries(live).map(([id, r]) => {
+    const active = used[id] ?? 0
+    return [id, { ...r, used: outsideOf(r, r.load ? Math.min(sampled[id] ?? 0, active) : active) + (r.load ? ownSampled[id] ?? 0 : own[id] ?? 0) }]
+  }))
 
 /**
  * The claims of the waiters ahead of `me` (queue order, at most QUEUE_SCAN that share a resource with the request): a
@@ -49,9 +77,18 @@ export const claimsOf = (q: ClaimsInput): Claims => {
   for (const w of ahead.slice(0, QUEUE_SCAN)) {
     if (ownerKeyOf(w) === q.me) break
     const req = waiterRequest(w, q.caps)
-    const servable = fits({ req, used: q.used, claimed: out.claimed, caps: q.caps, live: {} }).ok
+    const live = q.live ?? {}
+    const servable = fits({ req, used: q.used, claimed: out.claimed, caps: q.caps, live, sampled: q.sampled ?? {} }).ok
     const aged = q.now - w.registeredAt > AGING_MS
-    if (!servable && !aged) continue
+    if (!servable) {
+      if (!aged) continue
+      // Only capacity that others' leases hold back is worth reserving: with every lease gone but the waiter's own
+      // (which it cannot wait out) it must fit beside the outside use.
+      const key = ownerKeyOf(w)
+      const own = ledgerUsed((q.leases ?? []).filter(l => ownedBy(l, key)), q.caps, [])
+      const ownSampled = Object.fromEntries(Object.entries(own).map(([id, n]) => [id, Math.min(n, q.sampled?.[id] ?? 0)]))
+      if (!fits({ req, used: own, claimed: out.claimed, caps: q.caps, live: drainedLive(live, q.used, q.sampled ?? {}, own, ownSampled), sampled: ownSampled }).ok) continue
+    }
     const waived = servable ? [] : q.exempt
     const kept: Request = { exclusive: req.exclusive.filter(id => !waived.includes(id)), amounts: Object.fromEntries(Object.entries(req.amounts).filter(([id]) => !waived.includes(id))) }
     out.claimed = plus(out.claimed, kept)
