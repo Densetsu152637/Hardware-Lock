@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.4.6 (unreleased)
+
 ## 0.4.5
 
 - Backfill: a head waiter that cannot be admitted no longer blocks smaller requests behind it that fit now. A head the ledger fits but the live readings refuse (an outside program keeping 14 cores busy) used to claim its demand as if it could run, so every later request was refused for as long as the load lasted. Waiter claims are now judged with the live readings.
