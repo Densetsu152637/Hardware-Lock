@@ -4,6 +4,7 @@
 
 - Published the v2 lease schema and documented how readers locate the lock root. Hosted conformance checks cover compatible records, unknown versions and changes to previously published schemas.
 - Added issue and pull request templates for contributors.
+- Added a hosted pull-request check that validates the plugin and runs every `hooks/*.test.ts` file under the pinned Claude Code CLI test runner. It makes no model calls and uses no secrets.
 
 ## 0.4.5
 

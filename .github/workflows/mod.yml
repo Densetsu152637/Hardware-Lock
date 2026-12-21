@@ -1,0 +1,36 @@
+# Validates the mod the way the engine reads it: the manifest, then every hook
+# test file under the Claude CLI test runner. The job makes no model calls and
+# is given no credentials. CLAUDE_CODE_VERSION is pinned to an exact release.
+name: Mod
+on:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: mod-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+env:
+  CLAUDE_CODE_VERSION: 2.1.308
+jobs:
+  mod:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install the Claude Code CLI
+        run: npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+      - name: Show the CLI version
+        run: claude --version
+      - name: Validate the plugin
+        run: claude plugin validate .
+      - name: List the hook test files
+        run: |
+          find hooks -maxdepth 1 -name '*.test.ts' -print | sort
+          echo "Hook test files: $(find hooks -maxdepth 1 -name '*.test.ts' | wc -l)"
+      - name: Run the hook tests
+        run: claude plugin test .
