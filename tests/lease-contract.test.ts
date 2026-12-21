@@ -43,6 +43,35 @@ test('the v2 schema and reader reject a lease with an unknown version', () => {
   assert.equal(parseLease(raw), null);
 });
 
+test('the reader normalizes each noncanonical field rejected by the v2 schema', () => {
+  const canonical = JSON.parse(readFixture('weighted'));
+  const expected = parseLease(JSON.stringify(canonical));
+  assert.ok(expected);
+  const cases = [
+    {
+      name: 'missing expected end time',
+      input: { ...canonical, expectedEndAt: undefined },
+      output: { ...expected, expectedEndAt: expected.acquiredAt },
+    },
+    {
+      name: 'unknown property',
+      input: { ...canonical, unrelated: true },
+      output: expected,
+    },
+    {
+      name: 'nonnumeric resource amount',
+      input: { ...canonical, amounts: { ...canonical.amounts, 'disk-0': 'unknown' } },
+      output: expected,
+    },
+  ];
+
+  for (const { name, input, output } of cases) {
+    const raw = JSON.stringify(input);
+    assert.equal(validateV2(JSON.parse(raw)), false, name);
+    assert.deepEqual(parseLease(raw), output, name);
+  }
+});
+
 test('heartbeat staleness uses the same strict threshold in either direction', () => {
   const lease = parseLease(readFixture('weighted'));
   assert.ok(lease);
