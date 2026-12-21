@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.6 (unreleased)
+
+- Published the v2 lease schema and documented how readers locate the lock root. Hosted conformance checks cover compatible records, unknown versions and changes to previously published schemas.
+- Added issue and pull request templates for contributors.
+
 ## 0.4.5
 
 - Backfill: a head waiter that cannot be admitted no longer blocks smaller requests behind it that fit now. A head the ledger fits but the live readings refuse (an outside program keeping 14 cores busy) used to claim its demand as if it could run, so every later request was refused for as long as the load lasted. Waiter claims are now judged with the live readings.

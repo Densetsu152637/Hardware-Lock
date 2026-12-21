@@ -1,6 +1,6 @@
 {
   "name": "hardware-lock",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Hardware Lock: machine-wide weighted leases for the hardware heavy local jobs compete for: cpu cores, RAM, each GPU's memory and compute, attached devices, and each physical disk's load. Heavy Bash and PowerShell commands (benchmarks, GPU jobs, stress tests, emulators, flashing, disk-heavy copies, builds and full test suites) take a lease sized for them around the run through a hook; jobs share a resource while their amounts fit its capacity and the measured use, and a job that does not fit is refused with the holders named and queued. Admission is serial machine-wide; estimates start from priors and are learned from measurements. The hardware_lock tool takes a share, exact amounts or whole resources, all or none, and queues the session; its own mod wakes it when the lease is reserved, with no messages between sessions. A holder with no heartbeat for 2 minutes is reclaimed. lockModel: mutex keeps the 0.3 one-lock-per-resource model.",
   "types": "./types/index.d.ts",
   "author": {
