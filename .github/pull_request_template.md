@@ -12,8 +12,8 @@ Fixes #
 
 <!-- Tick one box and delete the other. -->
 
-- [ ] Node PR. Base is the current `release/<version>` train branch. Cheap CI only.
-- [ ] Train PR. Base is `main`, the default integration branch. Runs the expensive suites.
+- [ ] Node PR into the current `release/<version>` train: before merge into the train, the fast checks must be green (the `hooks/*.test.ts` files for the changed module, run under the `claude-code/testing` runner); CI may run more.
+- [ ] Train PR into `main`: the full suite must be green on the train head (every `hooks/*.test.ts` file, run under the `claude-code/testing` runner).
 
 ## Changes
 
@@ -21,9 +21,9 @@ Fixes #
 
 ## Validation
 
-<!-- Node PR: list the cheap checks that ran (for example type checks, lint and docs) and their result. Train PR: list the expensive suites that ran (full tests, platform matrix, security checks) and their result. -->
+<!-- Release-train policy. Node PR into the current release/<version> train: before merge into the train, the fast checks must be green (the hooks/*.test.ts files for the changed module, run under the claude-code/testing runner); CI may run more. Train PR into main: the full suite must be green on the train head (every hooks/*.test.ts file, run under the claude-code/testing runner). -->
 
-<!-- Checks not run, and why: name each one and the reason. -->
+<!-- List the checks that ran and their result. Checks not run, and why: name each one and the reason. -->
 
 ## Risk and rollback
 
