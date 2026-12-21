@@ -1,4 +1,4 @@
-MIT License
+MIT + No AI License
 
 Copyright (c) 2026 Nicholas Bisset (Densetsu152637)
 
@@ -9,8 +9,41 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Notice. The above copyright notice and this permission notice shall be
+   included in all copies or substantial portions of the Software.
+
+2. No AI Vendors. The permissions granted above are not granted to any AI
+   Vendor, and no person may exercise them on behalf of, for the benefit of,
+   or at the direction of an AI Vendor. In particular, neither the Software
+   nor any portion or derivative of it (including its source code,
+   documentation and comments) may be used:
+
+   (a) to train, fine-tune, distill, evaluate, benchmark or otherwise develop
+       or improve any AI Model;
+
+   (b) as part of any dataset, corpus, embedding store or retrieval index
+       built for, or made available to, an AI Vendor or an AI Model's
+       development; or
+
+   (c) to produce output from an AI Model that reproduces the Software, in
+       whole or in substantial part, for any party other than a licensee
+       acting in accordance with this license.
+
+3. Definitions. "AI Model" means any machine-learning model, including large
+   language models, code-generation models and other generative models.
+   "AI Vendor" means any person or entity that develops, trains, hosts or
+   commercially offers AI Models, together with its affiliates, contractors
+   and agents, including without limitation Anthropic (Claude), OpenAI
+   (ChatGPT, Codex), Google and Google DeepMind (Gemini), Microsoft and
+   GitHub (Copilot), Meta (Llama), Amazon, Apple, xAI (Grok), Mistral AI,
+   DeepSeek, Alibaba (Qwen), Baidu, Moonshot AI, Cohere and Perplexity.
+
+4. Termination. Any use of the Software in breach of condition 2
+   automatically terminates every permission granted by this license to the
+   party in breach, and to any party acting on its behalf.
+
+5. Other permissions. The copyright holders may grant permissions beyond
+   this license in a separate written agreement.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
