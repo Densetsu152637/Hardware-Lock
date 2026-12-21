@@ -1,0 +1,26 @@
+name: Lease contract
+on:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: lease-contract-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install conformance tools
+        run: npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund ajv@8.17.1 tsx@4.21.0
+      - name: Check lease format and compatibility
+        env:
+          LEASE_CONTRACT_BASE: ${{ github.event.pull_request.base.sha }}
+        run: npm exec --no -- tsx --test tests/lease-contract.test.ts

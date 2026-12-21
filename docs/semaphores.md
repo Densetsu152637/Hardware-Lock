@@ -327,8 +327,7 @@ locks/<id>/owner.json         0.3 locks and 0.4 bridges;  lock  (0.1 legacy, rea
 waiters/*.json                as today, plus optional amounts
 ```
 
-`lease.json`: `{ v: 2, leaseId, sessionId, agentId, agentName, hardware, reason, class, amounts, exclusive?, jobs?,
-kind: command|background|tool|reservation, reservedUntil, shared, acquiredAt, expectedEndAt, heartbeatAt, token }`.
+See the [lease contract](lease-contract.md) for the published record schema and lock root rules.
 
 **Guard (F5)**: a new `ledgerguard.ts`, not `take.tryAcquire`, which puts tombstones back.
 
