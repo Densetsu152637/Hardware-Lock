@@ -68,7 +68,7 @@ A resource whose capacity is not detected (no `nvidia-smi`, an unknown OS) falls
 
 **adjustJobs** (off by default). On, a `cargo`, `make`, `ninja` or `cmake --build` build with no job count is rewritten to the largest count that fits now (`export CARGO_BUILD_JOBS=K;` / `$env:CARGO_BUILD_JOBS='K';`, `-jK`, `--parallel K`); never with a count given, several builds, or unbalanced quotes. The permission prompt sees the rewritten command, so an allow rule such as `Bash(cargo build:*)` may no longer match. Off, a refusal suggests a `-j` that fits.
 
-**On disk**, under the lock root: `v2/guard/` (the ledger guard, stale after 10 s), `v2/leases/<owner>-<ms>-<rand>/lease.json` (built in `v2/tmp/` and committed by renaming the directory), `v2/samples.json`, `v2/profiles.json`. While a lease holds a resource, its 0.3 lock directory `locks/<id>` holds a **bridge** record (`sessionId: hardware-lock-v2`, label `shared leases (0.4)`), so 0.3 sessions see it held; a lease on GPU 0 bridges both `gpu` and `vram`. Leases heartbeat every 30 s and are reclaimed after 2 minutes without one.
+**On disk**, under the lock root: `v2/guard/` (the ledger guard, stale after 10 s), `v2/leases/<owner>-<ms>-<rand>/lease.json` (built in `v2/tmp/` and committed by renaming the directory), `v2/samples.json`, `v2/profiles.json`. While a lease holds a resource, its 0.3 lock directory `locks/<id>` holds a **bridge** record (`sessionId: hardware-lock-v2`, label `shared leases (0.4)`), so 0.3 sessions see it held; a lease on GPU 0 bridges both `gpu` and `vram`. Leases heartbeat every 30 s and are reclaimed after 2 minutes without one. See the [lease contract](docs/lease-contract.md) for the schema and lock root rules.
 
 ## External holders
 
