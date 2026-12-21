@@ -88,8 +88,9 @@ export const LSBLK_JSON = JSON.stringify({ blockdevices: [
 /** The lock directory and the owner record of a resource. */
 export const lockDir = (w: { locks: string }, id: string): string => `${w.locks}/${id}`
 
-// A POSIX path reaches a Windows test host with the working drive in front of it; drop it.
-const norm = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/(?:home|srv|proc)\/)/, '').replace(/\/+$/, '')
+// The test host resolves a path that is not absolute on its own system: a POSIX path reaches a Windows host with the
+// working drive in front of it, a Windows path reaches a POSIX host with the working folder in front of it. Drop either.
+const norm = (p: string) => p.replace(/\\/g, '/').replace(/^\/.*?\/(?=[A-Za-z]:(?:\/|$))/, '').replace(/^[A-Za-z]:(?=\/(?:home|srv|proc)\/)/, '').replace(/\/+$/, '')
 const parentsOf = (p: string): string[] => {
   const out: string[] = []
   let at = p.lastIndexOf('/')
