@@ -4,6 +4,8 @@
 
 - Published the v2 lease schema and documented how readers locate the lock root. Hosted conformance checks cover compatible records, unknown versions and changes to previously published schemas.
 - Added issue and pull request templates for contributors.
+- Added a hosted pull-request check that validates the plugin and runs every hook test file (`*.test.ts` and `*.test.tsx`) under the pinned Claude Code CLI test runner, on Windows and Linux. It makes no model calls and uses no secrets. The tests' in-memory file system now holds on a Linux host.
+- Bounded lock waits inside hooks with the plugin's own cap of 10 seconds (or the host's budget when that is smaller): current hosts report far more, so slow lock work or a held ledger guard was waited out instead of being refused and queued (#15).
 
 ## 0.4.5
 

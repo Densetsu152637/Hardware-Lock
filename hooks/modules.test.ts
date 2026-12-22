@@ -1,5 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
+import { HOOK_CAP_MS, hookBudget, within } from './io'
+
 import { UNREADABLE_SESSION, unknownOwner } from './records'
 import type { Owner, Waiter } from './records'
 import { holderText, isLiveWaiter, isStale, layoutOf, queueOf, stripProse } from './logic'
@@ -186,4 +188,43 @@ test('S3 classify: the compiled rules give the same answer on every call', () =>
   for (let i = 0; i < 3; i++) expect(needs('x && cargo bench && rsync a b')).toEqual(first)
   expect(first.resources).toEqual(['cpu'])
   expect(first.wantsDisk).toBe(true)
+})
+
+// ---- the plugin's own cap on a hook's waits ------------------------------------------------------------------------------
+
+/** A clock that moves only when told to, and a `next` reporting `remainingMs`, as `hookBudget` reads them. */
+const budgetOf = async (remainingMs: number) => {
+  let now = 1_000
+  const $ = { clock: { now: async () => now } } as never
+  const budget = await hookBudget($, { budget: { remainingMs } })
+  return { budget, pass: (ms: number) => { now += ms } }
+}
+
+test('budget: the host reports a very large budget, and the plugin still waits no longer than its cap', async ($, on) => {
+  // What this host really reports to a tool.call hook: far more than the cap, so the cap is what bounds the waits.
+  let reported = 0
+  on('tool.call', { tool: 'Bash' }, (_$, _e, next) => { reported = next.budget.remainingMs; return { result: 'ok' } as never })
+  await $.tool.call({ tool: 'Bash', command: 'ls' } as never)
+  expect(reported > HOOK_CAP_MS).toBe(true)
+
+  const { budget, pass } = await budgetOf(20 * 60_000)
+  expect(await budget.left()).toBe(HOOK_CAP_MS)
+  pass(4_000)
+  expect(await budget.left()).toBe(HOOK_CAP_MS - 4_000)
+  // The command running beneath is not the hook's own waiting.
+  await budget.beneath(async () => pass(60 * 60_000))
+  expect(await budget.left()).toBe(HOOK_CAP_MS - 4_000)
+  pass(7_000)
+  expect((await budget.left()) <= 0).toBe(true)
+})
+
+test('budget: the host reports a very small budget, and it wins: no lock work is started, so nothing is granted', async () => {
+  const { budget } = await budgetOf(100)
+  expect(await budget.left()).toBe(100)
+  let started = false
+  const answer = await within({} as never, await budget.left(), async () => { started = true; return { ok: true } }, {
+    busy: () => ({ ok: false }), error: () => ({ ok: false }), late: () => undefined,
+  })
+  expect(answer).toEqual({ ok: false })
+  expect(started).toBe(false)
 })

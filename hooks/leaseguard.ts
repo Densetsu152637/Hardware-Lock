@@ -34,7 +34,7 @@ function dropLeaseClaim(c: Ctx, $: EngineInterface, claim: LeaseClaim) {
 /** The lease a command needs, taken within what is left of the budget, waiting a little (never past it) while it does not fit. Fail closed. */
 async function leaseFor(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadline'>, job: LockJob, budget: Budget): Promise<LeaseClaimResult> {
   const attempt = async (): Promise<LeaseClaimResult> => {
-    const ms = budget.left() - BUDGET_MARGIN_MS
+    const ms = (await budget.left()) - BUDGET_MARGIN_MS
     const deadline = (await $.clock.now()) + ms - BUDGET_MARGIN_MS
     const res = await within<LeaseClaimResult>($, ms, () => claimLease(c, $, { ...ask, deadline }, job.run), {
       busy: busyClaim, error: message => ({ ok: false, kind: 'busy', why: message }), late: late => { if (late.ok) dropLeaseClaim(c, $, late.claim) },
@@ -44,7 +44,7 @@ async function leaseFor(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadlin
   }
   let res = await attempt()
   let waited = 0
-  while (!res.ok && res.kind === 'refused' && res.locks.length === 0 && waited < IN_HOOK_WAIT_MS && budget.left() > IN_HOOK_SAFE_MS) {
+  while (!res.ok && res.kind === 'refused' && res.locks.length === 0 && waited < IN_HOOK_WAIT_MS && (await budget.left()) > IN_HOOK_SAFE_MS) {
     await $.clock.sleep(IN_HOOK_POLL_MS)
     waited += IN_HOOK_POLL_MS
     res = await attempt()
@@ -61,9 +61,8 @@ function withCommand(e: ToolCallArgs[1], command: string | null): ToolCallArgs[1
 }
 
 /** Runs a command with its lease, taken within the hook's budget, or refuses it; releases the lease when it ends (a background job keeps it). */
-export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2], job: LockJob): Promise<CallResult> {
+export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2], job: LockJob, budget: Budget): Promise<CallResult> {
   const who = await whoOf($, job.agentId)
-  const budget: Budget = { left: () => next.budget?.remainingMs ?? 0, aborted: () => next.signal?.aborted === true }
   const shell = String(e.tool) === 'PowerShell' ? 'PowerShell' : 'Bash'
   // adjustJobs sizes a build only when its command can be rewritten to the count chosen.
   const adjust = c.cfg.adjustJobs && rewriteJobs(job.command, job.demands, 1, shell) !== null
@@ -80,12 +79,12 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   const rewritten = adjust && k !== undefined && claim.hold.refs === 1 ? rewriteJobs(job.command, job.demands, k, shell) : null
   let ran = false
   try {
-    const result = await next(withCommand(e, rewritten))
+    const result = await budget.beneath(() => next(withCommand(e, rewritten)))
     ran = result.deny === undefined && result.isError !== true
     return withNotes(result, ran ? notes : [])
   } finally {
     const frees = unclaimLease(c, $, claim, ran ? 'ran' : 'not-run')
-    if (frees.length > 0) await settleWithin($, Promise.all(frees), (next.budget?.remainingMs ?? 0) - BUDGET_MARGIN_MS)
+    if (frees.length > 0) await settleWithin($, Promise.all(frees), (await budget.left()) - BUDGET_MARGIN_MS)
     setStatus(c, $)
   }
 }

@@ -19,7 +19,7 @@ import type { Ctx } from './state'
 export const IN_HOOK_WAIT_MS = 6_000
 /** How often the hook tries again while it waits. */
 export const IN_HOOK_POLL_MS = 500
-/** The hook waits only while this much of its 10 s budget is left. */
+/** The hook waits only while this much of HOOK_CAP_MS budget (io.ts) is left. */
 export const IN_HOOK_SAFE_MS = 2_500
 /** What a take or a release leaves of the hook's budget for the hook's own answer. */
 export const BUDGET_MARGIN_MS = 1_500
