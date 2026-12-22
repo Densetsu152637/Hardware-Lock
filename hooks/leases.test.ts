@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { HOME_POSIX, SID, bash, bashLater, holdAs, legacyLock, lock, ownerOf, rig, shell, waiterFile } from './harness'
+import { HOME_POSIX, SID, bash, bashLater, holdAs, legacyLock, lock, ownerOf, rig, runCommand, shell, waiterFile } from './harness'
 import { LEASES, guardAs, leaseAs, leasesOn, machineIs, v2Dir } from './leaserig'
 
 // Lease mode (S4): commands and the tool take weighted leases sized from priors or amounts; the ledger and the live
@@ -215,4 +215,56 @@ test('lease mode: release frees the lease and its bridges; a partial release shr
   expect(leasesOn(w)).toEqual([])
   expect(w.dirs.has(`${w.locks}/cpu`)).toBe(false)
   expect(cpuLeases(w)).toEqual([])
+})
+
+// ---- a release frees only the caller's own leases (issue #18) -----------------------------------------------------
+
+/** A main-loop lease and a subagent lease on the same resources; `held` lists each lease's owner and cpu share. */
+const twoOwners = async ($: Parameters<typeof lock>[0], on: Parameters<typeof shell>[0], shareWithSubagents = false) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 2, ram: 1_024 }, reason: 'main', shareWithSubagents })).acquired).toBe(true)
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 3, ram: 2_048 }, reason: 'sub', agentId: 'a1' })).acquired).toBe(true)
+  const held = () => leasesOn(w).map(l => `${l.lease.agentId || 'main'}:${l.lease.amounts.cpu}`).sort()
+  expect(held()).toEqual(['a1:3', 'main:2'])
+  return { w, held }
+}
+
+test('lease mode: a main-loop release without names frees only its own lease on a resource a subagent also holds', LEASES, async ($, on) => {
+  const { w, held } = await twoOwners($, on)
+  expect((await lock($, { action: 'release' })).released).toEqual(['cpu', 'ram'])
+  expect(held()).toEqual(['a1:3'])
+  expect(w.dirs.has(`${w.locks}/cpu`)).toBe(true)
+  expect((await lock($, { action: 'release', agentId: 'a1' })).released).toEqual(['cpu', 'ram'])
+  expect(held()).toEqual([])
+  expect(w.dirs.has(`${w.locks}/cpu`)).toBe(false)
+})
+
+test('lease mode: a main-loop release by name leaves a subagent\'s lease on that resource, also once the main loop holds none', LEASES, async ($, on) => {
+  const { w, held } = await twoOwners($, on)
+  expect((await lock($, { action: 'release', resources: ['cpu', 'ram'] })).released).toEqual(['cpu', 'ram'])
+  expect(held()).toEqual(['a1:3'])
+  const again = await lock($, { action: 'release', resources: ['cpu'] })
+  expect(again.released).toEqual([])
+  expect(again.problems).toEqual(['cpu: not held by this owner'])
+  expect(await runCommand($, 'hwlock', 'release')).toContain('Nothing released')
+  expect(held()).toEqual(['a1:3'])
+  expect(w.dirs.has(`${w.locks}/cpu`)).toBe(true)
+})
+
+test('lease mode: a lease shared with subagents is the main loop\'s: a subagent\'s release leaves it, the main loop\'s frees it', LEASES, async ($, on) => {
+  const { held } = await twoOwners($, on, true)
+  expect((await lock($, { action: 'release', agentId: 'a1' })).released).toEqual(['cpu', 'ram'])
+  expect(held()).toEqual(['main:2'])
+  expect((await lock($, { action: 'release', agentId: 'a1' })).released).toEqual([])
+  expect(held()).toEqual(['main:2'])
+  expect((await lock($, { action: 'release' })).released).toEqual(['cpu', 'ram'])
+  expect(held()).toEqual([])
+})
+
+test('lease mode: the session end frees the main loop\'s and the subagents\' leases', LEASES, async ($, on) => {
+  const { held } = await twoOwners($, on)
+  await $.session.end({ sessionId: SID, reason: 'other' } as never)
+  expect(held()).toEqual([])
 })

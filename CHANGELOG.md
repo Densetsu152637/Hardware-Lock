@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A `release` from the main loop, by the tool or `/hwlock release`, no longer frees the locks and leases of its subagents: each agent frees only its own. A lease taken with `shareWithSubagents` is the main loop's and is freed by it, and the session's end still frees everything (#18).
+
 ## 0.4.6
 
 - Published the v2 lease schema and documented how readers locate the lock root. Hosted conformance checks cover compatible records, unknown versions and changes to previously published schemas.

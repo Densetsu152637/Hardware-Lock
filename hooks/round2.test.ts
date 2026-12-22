@@ -41,16 +41,18 @@ test('agents: a subagent that fails or is stopped is cleaned up the same way', M
   expect(heldDirs(w)).toEqual([])
 })
 
-test('agents: the main loop releasing frees its subagents\' locks too, by the tool and by /hwlock', MUTEX, async ($, on) => {
+test('agents: the main loop releasing frees only its own locks, by the tool and by /hwlock; the session end frees all', MUTEX, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   await bash($, 'cargo bench', 'Bash', { agentId: 'a1', run_in_background: true })
   await lock($, { action: 'acquire', resources: ['ram'], reason: 'mine' })
   expect(heldDirs(w)).toEqual(['cpu', 'ram'])
-  expect((await lock($, { action: 'release' })).released).toEqual(['cpu', 'ram'])
-  expect(heldDirs(w)).toEqual([])
-  await bash($, 'cargo bench', 'Bash', { agentId: 'a2', run_in_background: true })
-  expect(await runCommand($, 'hwlock', 'release')).toContain('Released cpu')
+  expect((await lock($, { action: 'release' })).released).toEqual(['ram'])
+  expect(heldDirs(w)).toEqual(['cpu'])
+  expect((await lock($, { action: 'release', resources: ['cpu'] })).released).toEqual([])
+  expect(await runCommand($, 'hwlock', 'release')).toContain('Nothing released')
+  expect(heldDirs(w)).toEqual(['cpu'])
+  await $.session.end({ sessionId: SID, reason: 'other' } as never)
   expect(heldDirs(w)).toEqual([])
 })
 
