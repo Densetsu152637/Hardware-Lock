@@ -5,7 +5,7 @@ import type { Who } from './logic'
 import { classify, isDetached, sortIds } from './resources'
 import type { Classified } from './resources'
 import type { RuleDemand } from './demand'
-import { fieldsOf, messageOf, settleWithin, within } from './io'
+import { fieldsOf, hookBudget, messageOf, settleWithin, within } from './io'
 import type { Budget } from './io'
 import { layout } from './lockfs'
 import { disksFor, sessionCwd } from './probes'
@@ -64,7 +64,7 @@ async function claimFor(c: Ctx, $: EngineInterface, ask: ClaimAsk, budget: Budge
   const now = claimHolds(c, ask.who, ask.ids, ask.run)
   if (now) return { ok: true, claims: now }
   const attempt = async (): Promise<ClaimResult> => {
-    const res = await within<ClaimResult>($, budget.left() - BUDGET_MARGIN_MS, abandoned => claimOnChain(c, $, { ...ask, info: { ...ask.info, abandoned } }), {
+    const res = await within<ClaimResult>($, (await budget.left()) - BUDGET_MARGIN_MS, abandoned => claimOnChain(c, $, { ...ask, info: { ...ask.info, abandoned } }), {
       busy, error: message => ({ ok: false, held: [], error: message }), late: late => { if (late.ok) dropClaims(c, $, late.claims) },
     })
     if (res.ok && budget.aborted()) {
@@ -77,7 +77,7 @@ async function claimFor(c: Ctx, $: EngineInterface, ask: ClaimAsk, budget: Budge
   // Tries again while the locks are busy, as long as the wait and the budget allow.
   let res = await attempt()
   let waited = 0
-  while (!res.ok && !res.error && waited < IN_HOOK_WAIT_MS && budget.left() > IN_HOOK_SAFE_MS) {
+  while (!res.ok && !res.error && waited < IN_HOOK_WAIT_MS && (await budget.left()) > IN_HOOK_SAFE_MS) {
     await $.clock.sleep(IN_HOOK_POLL_MS)
     waited += IN_HOOK_POLL_MS
     res = await attempt()
@@ -117,13 +117,12 @@ const verdictFor = (enforce: Config['enforce'], need: Need): Verdict => {
 }
 
 /** Runs a command with the locks it needs, taken within the hook's budget, or refuses it; frees what it took when it ends. */
-async function runLocked(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2], job: LockJob): Promise<CallResult> {
+async function runLocked(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2], job: LockJob, budget: Budget): Promise<CallResult> {
   const { ids } = job
   const who = await whoOf($, job.agentId)
   const ask: ClaimAsk = { who, ids, run: job.run, info: { hardware: job.labels, reason: job.command.slice(0, REASON_MAX), minutes: DEFAULT_EXPECTED_MIN, shared: false } }
-  // Every wait here counts against the hook's 10 s budget; a hook that overran it would let the command run unlocked.
+  // Every wait here counts against the plugin's HOOK_CAP_MS (io.ts), as under the 10 s budget it was designed for; a hook that overran it would let the command run unlocked.
   // So each take is given what is left minus a margin, and when there is none the command is refused (fail closed).
-  const budget: Budget = { left: () => next.budget?.remainingMs ?? 0, aborted: () => next.signal?.aborted === true }
   const got = await claimFor(c, $, ask, budget).catch((err: unknown) => ({ thrown: messageOf(err) }))
   if ('thrown' in got) return { deny: `${TAG} The hardware lock could not be checked (${got.thrown}); this command needs ${ids.join(', ')}.` }
   if (!got.ok) return { deny: await refusal(c, $, who, job, got) }
@@ -132,13 +131,13 @@ async function runLocked(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: T
   const notes = await notesFor(c, $, job, claims.filter(cl => cl.hold.who.agentId === who.agentId).map(cl => cl.hold.id))
   let ran = false
   try {
-    const result = await next(e)
+    const result = await budget.beneath(() => next(e))
     ran = result.deny === undefined && result.isError !== true
     return withNotes(result, ran ? notes : [])
   } finally {
     // A background job that did not run (refused, failed or thrown) keeps nothing: its holds are freed like a foreground command's.
     const frees = unclaim(c, $, claims, ran ? 'ran' : 'not-run')
-    if (frees.length > 0) await settleWithin($, Promise.all(frees), (next.budget?.remainingMs ?? 0) - BUDGET_MARGIN_MS)
+    if (frees.length > 0) await settleWithin($, Promise.all(frees), (await budget.left()) - BUDGET_MARGIN_MS)
     setStatus(c, $)
   }
 }
@@ -152,13 +151,14 @@ async function runLocked(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: T
 export async function guardShell(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2]): Promise<CallResult> {
   const call = c.cfg.enforce === 'off' ? null : shellCallOf(e)
   if (!call) return next(e)
+  const budget = await hookBudget($, next)
   const verdict = verdictFor(c.cfg.enforce, await needFor(c, $, call.command))
   switch (verdict.kind) {
     case 'run': return withNotes(await next(e), verdict.notes)
     case 'deny': return { deny: verdict.reason }
     case 'lock': {
       const job: LockJob = { command: call.command, run: call.run, agentId: call.agentId, ids: verdict.ids, labels: verdict.labels, buildOnly: verdict.buildOnly, demands: verdict.demands }
-      return c.cfg.lockModel === 'leases' ? runLeased(c, $, e, next, job) : runLocked(c, $, e, next, job)
+      return c.cfg.lockModel === 'leases' ? runLeased(c, $, e, next, job, budget) : runLocked(c, $, e, next, job, budget)
     }
   }
 }
