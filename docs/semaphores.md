@@ -52,7 +52,7 @@ and by a separate compute capacity; disk capacity measured, not fixed slots; nam
   any pinned hold are exempt from aged claims (lines 37-40).
 - **Holds** (`state.Hold`): `refs` per command, `pinned` (tool, background, reservation), `shared`, `reservedUntil`.
 - **Queue**: waiter files (`waiterfs.ts`; `logic.parseWaiter` ignores extra fields), a 15 s poll, and a 2 min reservation.
-- **Hook**: `guard.guardShell` takes the set around `next(e)` within a 10 s budget (waiting at most 6 s).
+- **Hook**: `guard.guardShell` takes the set around `next(e)` within the hook's time cap (the plugin's own 10 s `HOOK_CAP_MS`, or the host's budget when smaller), waiting at most 6 s.
 - **Readings**: Windows CIM (`ramFreeKb`, `ramTotalKb`, cpu load), Linux `/proc/meminfo` + `nproc`, `nvidia-smi`
   `memory.free,utilization.gpu` (worst GPU). Cached **60 s** per session. Advisory only.
 - **Disks**: `disks.ts` records `media` (HDD, SSD, SCM, network, unknown) and, on Windows, `bus` (for example NVMe).
