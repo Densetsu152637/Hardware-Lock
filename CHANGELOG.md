@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.6
+
+- Published the v2 lease schema and documented how readers locate the lock root. Hosted conformance checks cover compatible records, unknown versions and changes to previously published schemas.
+- Added issue and pull request templates for contributors.
+- Added a hosted pull-request check that validates the plugin and runs every hook test file (`*.test.ts` and `*.test.tsx`) under the pinned Claude Code CLI test runner, on Windows and Linux. It makes no model calls and uses no secrets. The tests' in-memory file system now holds on a Linux host.
+- Bounded lock waits inside hooks with the plugin's own cap of 10 seconds (or the host's budget when that is smaller): current hosts report far more, so slow lock work or a held ledger guard was waited out instead of being refused and queued (#15).
+- Documentation: the pull request template and the docs now name the `.test.tsx` hook tests and describe the 10 second cap as the plugin's own limit, with the host's budget as the limit when smaller (#16).
+
 ## 0.4.5
 
 - Backfill: a head waiter that cannot be admitted no longer blocks smaller requests behind it that fit now. A head the ledger fits but the live readings refuse (an outside program keeping 14 cores busy) used to claim its demand as if it could run, so every later request was refused for as long as the load lasted. Waiter claims are now judged with the live readings.

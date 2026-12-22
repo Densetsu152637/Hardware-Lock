@@ -136,5 +136,35 @@ export function settleWithin($: EngineInterface, work: Promise<unknown>, ms: num
   })
 }
 
-/** The hook's own clock, read from `next`: what is left of its budget, and whether the dispatch was given up. */
-export type Budget = { left: () => number; aborted: () => boolean }
+/**
+ * The longest one dispatch of a hook waits on lock work, its own `$` calls included and `next(e)` not. The waits were
+ * designed for the 10 s hook budget of earlier hosts; current hosts report 20 minutes or more, and do not count `$` calls.
+ * Callers leave a margin of it for the hook's own answer.
+ */
+export const HOOK_CAP_MS = 10_000
+
+/**
+ * What a hook may still wait: `left` is the smaller of the host's remaining budget and what is left of HOOK_CAP_MS;
+ * `beneath` runs `next(e)` without counting it; `aborted` says whether the dispatch was given up.
+ */
+export type Budget = { left: () => Promise<number>; beneath: <T>(run: () => Promise<T>) => Promise<T>; aborted: () => boolean }
+
+/** What this file reads of a hook's `next`. */
+type HookNext = { budget?: { remainingMs: number }; signal?: { aborted: boolean } }
+
+/** The one place `next.budget` is read. Call it when the dispatch starts: HOOK_CAP_MS counts from then. */
+export async function hookBudget($: EngineInterface, next: HookNext): Promise<Budget> {
+  const start = await $.clock.now()
+  let excluded = 0
+  return {
+    left: async () => {
+      const own = HOOK_CAP_MS - ((await $.clock.now()) - start - excluded)
+      return Math.min(next.budget?.remainingMs ?? own, own)
+    },
+    beneath: async run => {
+      const from = await $.clock.now()
+      try { return await run() } finally { excluded += (await $.clock.now()) - from }
+    },
+    aborted: () => next.signal?.aborted === true,
+  }
+}

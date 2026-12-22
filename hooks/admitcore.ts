@@ -58,7 +58,7 @@ export type StepResult =
 const MINUTE_MS = 60_000
 
 /** The lease record of a grant committed at `now`. */
-const leaseOf = (info: LeaseInfo, grant: Granted, now: number): Lease => ({
+export const leaseOf = (info: LeaseInfo, grant: Granted, now: number): Lease => ({
   v: 2, leaseId: newToken(now), token: newToken(now), sessionId: info.sessionId, agentId: info.agentId, agentName: info.agentName,
   hardware: info.hardware, reason: info.reason, class: info.class, amounts: grant.amounts, exclusive: grant.exclusive,
   ...(grant.jobs !== undefined ? { jobs: grant.jobs } : {}), kind: info.kind, reservedUntil: info.reserveMs > 0 ? now + info.reserveMs : 0,

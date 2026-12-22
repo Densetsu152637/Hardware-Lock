@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v", "leaseId", "sessionId", "agentId", "hardware", "reason", "class", "amounts",
+    "exclusive", "kind", "reservedUntil", "shared", "acquiredAt", "expectedEndAt",
+    "heartbeatAt", "token"
+  ],
+  "properties": {
+    "v": { "const": 2 },
+    "leaseId": { "type": "string" },
+    "sessionId": { "type": "string" },
+    "agentId": { "type": "string" },
+    "agentName": { "type": "string" },
+    "hardware": { "type": "string" },
+    "reason": { "type": "string" },
+    "class": { "type": "string" },
+    "amounts": { "$ref": "#/$defs/resourceNumbers" },
+    "exclusive": { "type": "array", "items": { "type": "string" } },
+    "jobs": { "type": "number" },
+    "kind": { "enum": ["command", "background", "tool", "reservation", "external"] },
+    "reservedUntil": { "type": "number" },
+    "shared": { "type": "boolean" },
+    "acquiredAt": { "type": "number" },
+    "expectedEndAt": { "type": "number" },
+    "heartbeatAt": { "type": "number" },
+    "token": { "type": "string" },
+    "baselines": { "$ref": "#/$defs/resourceNumbers" },
+    "priors": { "$ref": "#/$defs/resourceNumbers" }
+  },
+  "$defs": {
+    "resourceNumbers": { "type": "object", "additionalProperties": { "type": "number" } }
+  }
+}

@@ -1,0 +1,99 @@
+# Validates the mod the way the engine reads it: the manifest, then every hook
+# test file under the Claude CLI test runner, on Windows (where the mod is mainly
+# used) and on Linux. The runner takes a folder and no file filter, so each shard
+# removes the other shards' test files from its own checkout. The `mod` job fails
+# unless the runner reported every test file, once per system. No job makes model
+# calls or is given credentials. CLAUDE_CODE_VERSION is pinned to an exact release.
+name: Mod
+on:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: mod-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+env:
+  CLAUDE_CODE_VERSION: 2.1.353
+  SHARDS: 4
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    name: test (${{ matrix.os }}, shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        # One entry per shard: 0 .. SHARDS - 1.
+        shard: [0, 1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install the Claude Code CLI
+        run: npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+      - name: Show the CLI version
+        run: claude --version
+      - name: Validate the plugin
+        if: matrix.shard == 0
+        run: claude plugin validate .
+      - name: Keep this shard's test files
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          i=0
+          while IFS= read -r file; do
+            if [ $((i % SHARDS)) -eq "$SHARD" ]; then echo "$file"; else rm "$file"; fi
+            i=$((i + 1))
+          done < <(find . -path ./node_modules -prune -o \( -name '*.test.ts' -o -name '*.test.tsx' \) -print | grep -v '^\./tests/' | LC_ALL=C sort)
+          # tests/ holds the lease contract suite, which the Lease contract workflow runs.
+          rm -rf tests
+      - name: Run the hook tests
+        run: claude plugin test . 2>&1 | tee "$RUNNER_TEMP/run.log"
+      - name: Record the files the runner reported
+        if: always()
+        run: |
+          sed -E 's/\x1b\[[0-9;]*m//g; s/\r$//; s#\\#/#g' "$RUNNER_TEMP/run.log" \
+            | grep -E '^hooks/[^ ]+\.test\.tsx?:$' | sed 's/:$//' > "$RUNNER_TEMP/ran.txt" || true
+          cat "$RUNNER_TEMP/ran.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: ran-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ran.txt
+  mod:
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/ran
+          pattern: ran-*
+      - name: Check that every test file ran, once per system
+        run: |
+          find hooks \( -name '*.test.ts' -o -name '*.test.tsx' \) | LC_ALL=C sort > "$RUNNER_TEMP/all.txt"
+          echo "Hook test files: $(wc -l < "$RUNNER_TEMP/all.txt")"
+          status=0
+          for os in windows-latest ubuntu-latest; do
+            cat "$RUNNER_TEMP"/ran/ran-"$os"-*/ran.txt | LC_ALL=C sort > "$RUNNER_TEMP/$os.txt" || true
+            if ! diff "$RUNNER_TEMP/all.txt" "$RUNNER_TEMP/$os.txt"; then
+              echo "::error::$os did not run every hook test file exactly once"
+              status=1
+            fi
+          done
+          exit $status
+      - name: Check that every shard passed
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: test "$RESULT" = success

@@ -3,7 +3,7 @@ import type { EngineInterface, EventResult, Hook } from 'claude-code'
 import { DEFAULT_EXPECTED_MIN, MAX_EXPECTED_MIN, ownerKeyOf } from './logic'
 import type { Who } from './logic'
 import { legacyResources, resolveResources } from './resources'
-import { messageOf, strings, within } from './io'
+import { hookBudget, messageOf, strings, within } from './io'
 import { layout } from './lockfs'
 import { tick } from './judge'
 import { loadCheck, sessionCwd, validIds } from './probes'
@@ -26,10 +26,7 @@ import type { Ctx, Hold, Look } from './state'
 
 /** How long the tool waits for its queue entry to be written before it answers (a refused command does not wait); the poll writes it again if it is not. */
 const QUEUE_WRITE_WAIT_MS = 1_000
-/** How long an acquire waits for the lock chain when the hook's budget is not known. */
 const ACQUIRE_WAIT_MS = 6_000
-/** The hook's budget when the engine does not say, the part of it an acquire leaves for answering, and the least it gets. */
-const DEFAULT_BUDGET_MS = 8_500
 const ANSWER_MARGIN_MS = 1_000
 const MIN_ACQUIRE_MS = 500
 const IN_USE = 'in use by a running command; it is released when that command ends'
@@ -174,10 +171,10 @@ async function release(c: Ctx, $: EngineInterface, who: Who, input: ToolInput): 
 }
 
 /** What a tool action is handed: the calling owner, its input, and what is left of the hook's budget (ms). */
-export type ActionInput = { who: Who; input: ToolInput; remainingMs: () => number }
+export type ActionInput = { who: Who; input: ToolInput; remainingMs: () => Promise<number> }
 
 async function acquireAction(c: Ctx, $: EngineInterface, a: ActionInput): Promise<ToolAnswer> {
-  return acquire(c, $, a.who, a.input, Math.max(a.remainingMs() - ANSWER_MARGIN_MS, MIN_ACQUIRE_MS))
+  return acquire(c, $, a.who, a.input, Math.max((await a.remainingMs()) - ANSWER_MARGIN_MS, MIN_ACQUIRE_MS))
 }
 
 async function releaseAction(c: Ctx, $: EngineInterface, a: ActionInput): Promise<ToolAnswer> {
@@ -216,9 +213,10 @@ const withOverruns = (c: Ctx, who: Who, out: ToolAnswer): ToolAnswer => {
  */
 export async function toolCall(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2]): Promise<EventResult<'tool.call'>> {
   const input = toolInputOf(e)
+  const budget = await hookBudget($, next)
   try {
     const who = await whoOf($, e.agentId)
-    return withOverruns(c, who, await runAction(c, $, input.action, { who, input, remainingMs: () => next.budget?.remainingMs ?? DEFAULT_BUDGET_MS }))
+    return withOverruns(c, who, await runAction(c, $, input.action, { who, input, remainingMs: budget.left }))
   } catch (err) {
     return answer({ error: `hardware lock failed: ${messageOf(err)}` })
   }
