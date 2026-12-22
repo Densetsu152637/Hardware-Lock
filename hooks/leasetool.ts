@@ -86,10 +86,10 @@ export async function acquireLeased(c: Ctx, $: EngineInterface, who: Who, input:
   return answer({ ...base, fitsWith: res.fitsWith })
 }
 
-/** The leases a release picks: the owner's own pinned ones (the main loop's include its subagents'), each with the named ids it holds. */
+/** The leases a release picks: the owner's own pinned ones (a subagent's are not the main loop's), each with the named ids it holds. */
 const pickLeases = (c: Ctx, who: Who, ids: readonly string[] | null): { hold: LeaseHold; ids: string[] }[] =>
   [...c.s.leases.values()]
-    .filter(h => h.pinned && (who.agentId ? ownerKeyOf(h.who) === ownerKeyOf(who) : h.who.sessionId === who.sessionId))
+    .filter(h => h.pinned && ownerKeyOf(h.who) === ownerKeyOf(who))
     .map(h => ({ hold: h, ids: ids === null ? leaseIds(h) : leaseIds(h).filter(id => ids.includes(id)) }))
     .filter(p => p.ids.length > 0)
 

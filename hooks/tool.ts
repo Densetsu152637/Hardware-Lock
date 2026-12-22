@@ -131,16 +131,15 @@ const problemOf = (id: string, outcome: ReleaseOutcome): string | undefined => {
 }
 
 /**
- * Frees the locks `who` took on purpose: those `named` (ids or aliases), or all of them. The main loop frees its
- * subagents' too. A lock a running command uses is not freed now: it goes when that command ends. `who` also leaves the
+ * Frees the locks `who` took on purpose: those `named` (ids or aliases), or all of them. Each agent frees only its own:
+ * the main loop's release leaves its subagents' locks. A lock a running command uses is not freed now: it goes when that command ends. `who` also leaves the
  * queue (see leaveQueueOnRelease), so it is not later woken for hardware it gave up. Updates the status line.
  * @returns what was released and what was not, or an error for an unknown resource name
  * @throws when the lock folder or the working directory cannot be had
  */
 export async function releaseFor(c: Ctx, $: EngineInterface, who: Who, named: string[]): Promise<ReleaseReport> {
   if (c.cfg.lockModel === 'leases') return releaseLeasesFor(c, $, who, named)
-  // The main loop frees its subagents' locks too; a subagent frees only its own.
-  const mine = () => [...c.s.holds.values()].filter(h => (who.agentId ? ownerKeyOf(h.who) === ownerKeyOf(who) : h.who.sessionId === who.sessionId))
+  const mine = () => [...c.s.holds.values()].filter(h => ownerKeyOf(h.who) === ownerKeyOf(who))
   const asked = named.length > 0 ? await pickNamed(c, $, mine(), named) : null
   if (asked && 'error' in asked) return { released: [], problems: [], leftQueue: false, error: asked.error }
   // Out of the queue before anything is freed, so a poll between the two cannot reserve for an owner giving up.
