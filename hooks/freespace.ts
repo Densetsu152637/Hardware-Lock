@@ -1,7 +1,9 @@
 import type { EngineInterface } from 'claude-code'
 
 import { AT, stripProse } from './logic'
-import { diskOfPath, extractPaths } from './disks'
+import { diskOfPath } from './disks'
+import { writtenPaths } from './destination'
+import type { Where } from './destination'
 import { runOut } from './io'
 
 // Free space per volume, asked of the file system (no folder is scanned, which would load a full disk further), and the
@@ -70,18 +72,15 @@ export function volumesOf($: EngineInterface, isWindows: boolean, paths: readonl
   return isWindows ? windowsVolumes($, paths) : posixVolumes($, paths)
 }
 
-/** What a command writes to: the paths it names; the session's directory too for a build, or when it names none. */
-export type Writes = { command: string; cwd: string; cwdToo: boolean }
-
 /**
- * The volumes of a command below their limit, for people; empty when there is none, when the command frees space, when
- * the check is off (`minGiB` 0), or when free space cannot be read.
+ * The volumes a command writes to that are below their limit, for people; empty when there is none, when the command frees
+ * space, when the check is off (`minGiB` 0), or when free space cannot be read.
  */
-export async function lowVolumes($: EngineInterface, isWindows: boolean, w: Writes, minGiB: number): Promise<string> {
+export async function lowVolumes($: EngineInterface, w: Where, minGiB: number): Promise<string> {
   if (minGiB <= 0 || FREES_SPACE.test(stripProse(w.command))) return ''
-  const named = extractPaths(w.command, isWindows)
-  const paths = w.cwd && (w.cwdToo || named.length === 0) ? [...named, w.cwd] : named
-  const volumes = await volumesOf($, isWindows, paths)
+  const paths = writtenPaths(w)
+  if (paths.length === 0) return ''
+  const volumes = await volumesOf($, w.isWindows, paths)
   return volumes.flatMap(v => (v.free !== undefined && v.total !== undefined && v.free < limitOf(v.total, minGiB)
     ? [`${v.name} has ${gib(v.free)} free (limit ${gib(limitOf(v.total, minGiB))})`]
     : [])).join('; ')

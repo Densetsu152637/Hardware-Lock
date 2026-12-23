@@ -1,0 +1,319 @@
+import { classify } from './resources'
+import type { Rules } from './resources'
+import { extractPaths } from './disks'
+
+// Which paths a command writes to, for the free space check. A copy, archive or clone is judged by its destination only,
+// so that moving data off a full disk is not refused. Builds, user rules and other disk jobs keep every path they name. Pure.
+
+export type Where = { command: string; cwd: string; isWindows: boolean; rules: Rules; builds: boolean }
+
+/** One simple command: its text, its words with quotes removed, and the file its output is redirected to. */
+type Segment = { raw: string; words: string[]; out?: string; pipeline: number }
+type Part = Segment | '(' | ')'
+
+/** A copy, archive or clone: the destination as written (`.` for the current folder), or `>` when it goes to standard output; none when nothing local is written. */
+type Transfer = { to?: string; stdout?: boolean; from?: string }
+
+/** Data fed to `cat` or `tee` through a here-document is not commands. */
+const DATA_HEREDOC = /^([^\n]*\b(?:cat|tee)\b[^\n]*<<-?[ \t]*(['"]?)(\w+)\2[^\n]*)\n[\s\S]*?\n[ \t]*\3(?=\n|$)/gm
+
+function split(command: string, isWindows: boolean): Part[] {
+  const text = command.replace(/\r\n/g, '\n').replace(DATA_HEREDOC, '$1').replace(/[\\`]\n/g, ' ')
+  const parts: Part[] = []
+  let words: string[] = [], word = '', has = false, start = 0, pipeline = 0
+  let out: string | undefined
+  /** What the next word is: a redirect target, or one to drop. */
+  let next: 'out' | 'drop' | undefined
+  const endWord = () => {
+    if (!has) return
+    if (next === 'out') out = word
+    else if (!next) words.push(word)
+    next = undefined
+    word = ''
+    has = false
+  }
+  const endSegment = (at: number, piped: boolean) => {
+    endWord()
+    if (words.length > 0) parts.push({ raw: text.slice(start, at).trim(), words, out, pipeline })
+    words = []
+    out = undefined
+    next = undefined
+    start = at + 1
+    if (!piped) pipeline++
+  }
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i] as string
+    if (c === '"' || c === "'") {
+      has = true
+      for (i++; i < text.length && text[i] !== c; i++) {
+        if (!isWindows && c === '"' && text[i] === '\\' && /["\\]/.test(text[i + 1] ?? '')) i++
+        word += text[i]
+      }
+    } else if (!isWindows && c === '\\') {
+      has = true
+      word += text[++i] ?? ''
+    } else if (c === '#' && !has) {
+      while (i + 1 < text.length && text[i + 1] !== '\n') i++
+    } else if (c === '>' || c === '<') {
+      // `2>file` and `2>&1` are not the output of the job.
+      const fd = /^[2-9*]$/.test(word)
+      if (/^[0-9*&]$/.test(word)) { word = ''; has = false }
+      endWord()
+      while (text[i + 1] === '>') i++
+      if (text[i + 1] === '&') { i++; next = 'drop' } else next = c === '>' && !fd ? 'out' : 'drop'
+    } else if (c === ' ' || c === '\t') {
+      endWord()
+    } else if (c === '|') {
+      const or = text[i + 1] === '|'
+      endSegment(i, !or)
+      if (or) start = ++i + 1
+    } else if (c === ';' || c === '\n' || c === '&') {
+      endSegment(i, false)
+    } else if (c === '(' || c === ')') {
+      endSegment(i, true)
+      parts.push(c)
+    } else {
+      has = true
+      word += c
+    }
+  }
+  endSegment(text.length, false)
+  return parts
+}
+
+/** A word whose value the text does not tell: a variable, a substitution, the home folder, a placeholder. */
+const UNREADABLE = /[$`{}]|%\w+%|^[~@]/
+/** Somewhere that takes no disk space. */
+const NOWHERE = /^(?:-|nul:?|\/dev\/.*)$/i
+
+/** `p` as an absolute local path, seen from the folder `base`; undefined when it cannot be told or is not a local file. */
+function resolve(p: string, base: string | undefined, isWindows: boolean): string | undefined {
+  if (!p || UNREADABLE.test(p) || NOWHERE.test(p) || /^[^\\/]{2,}:/.test(p)) return undefined
+  const drive = /^[A-Za-z]:/.exec(p)
+  if (drive) return /^.:[\\/]/.test(p) ? p : `${drive[0]}/${p.slice(2)}`
+  if (isWindows && /^\\(?!\\)/.test(p)) {
+    const on = /^[A-Za-z]:/.exec(base ?? '')
+    return on ? `${on[0]}${p}` : undefined
+  }
+  if (/^[\\/]/.test(p)) return p
+  if (!base) return undefined
+  const joined = `${base.replace(/[\\/]+$/, '')}/${p}`
+  if (isWindows) return joined
+  const names: string[] = []
+  for (const name of joined.split('/')) {
+    if (name === '..') names.pop()
+    else if (name && name !== '.') names.push(name)
+  }
+  return `/${names.join('/')}`
+}
+
+/** The words that are not options; `valued` are the options whose value is the next word. */
+function operands(words: readonly string[], valued: RegExp, isSwitch: (w: string) => boolean = w => w.length > 1 && w.startsWith('-')): string[] {
+  const out: string[] = []
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i] as string
+    if (w === '--') return [...out, ...words.slice(i + 1)]
+    if (valued.test(w)) i++
+    else if (!isSwitch(w)) out.push(w)
+  }
+  return out
+}
+
+/** A robocopy or xcopy switch (`/E`, `/XD`, `/e/y`, `-y`), not the Git Bash path `/c/dir`. */
+const isWindowsSwitch = (w: string): boolean => w.startsWith('-') || (w.startsWith('/') && (!/^\/[A-Za-z]\//.test(w) || /^\/[A-Za-z](?:\/[A-Za-z]{1,2})+$/.test(w)))
+
+/** The value of the option `name`: `-o dir`, `-odir`, `--output=dir`. */
+function valueOf(words: readonly string[], name: RegExp): string | undefined {
+  for (let i = 0; i < words.length; i++) {
+    const m = name.exec(words[i] as string)
+    if (m) return m[1] || words[i + 1]
+  }
+  return undefined
+}
+
+const PS_VALUED = /^-(?:pa|lit|dest|fil|inc|exc|err|ea$|cred|comp|warn|toses|froms)[a-z]*$/i
+
+/** Copy-Item, Compress-Archive, Expand-Archive: -Destination(Path), else the second positional (the first when the source is named). */
+function powershell(words: readonly string[], otherwise: string | undefined): Transfer {
+  const named = valueOf(words, /^-dest[a-z]*(?::(.*))?$/i)
+  if (named !== undefined) return { to: named }
+  // `a, b` is one list of sources.
+  const joined = words.reduce<string[]>((all, w) => (all.length > 0 && (all[all.length - 1] as string).endsWith(',') ? [...all.slice(0, -1), all[all.length - 1] + w] : [...all, w]), [])
+  const args = operands(joined, PS_VALUED)
+  const sourceNamed = words.some(w => /^-(?:path|lit)/i.test(w))
+  return { to: args[sourceNamed ? 0 : 1] ?? otherwise }
+}
+
+const RSYNC_VALUED = /^(?:-[efTB]|--(?:exclude|include|filter|exclude-from|include-from|rsh|log-file|rsync-path|temp-dir|bwlimit|port|password-file|chmod|chown|max-size|min-size|timeout))$/
+
+function copy(program: string, words: readonly string[]): Transfer {
+  // Listing and dry runs write nothing.
+  if ((program === 'robocopy' || program === 'xcopy') && words.some(w => /^\/l$/i.test(w))) return {}
+  if (program === 'rsync' && words.some(w => /^(?:--dry-run|--list-only|-[A-Za-z]*n[A-Za-z]*)$/.test(w))) return {}
+  if (program === 'robocopy') return { to: operands(words, /(?!)/, isWindowsSwitch)[1] }
+  if (program === 'xcopy') return { to: operands(words, /(?!)/, isWindowsSwitch)[1] ?? '.' }
+  if (program === 'rsync') {
+    const args = operands(words, RSYNC_VALUED)
+    return { to: args.length > 1 ? args[args.length - 1] : undefined }
+  }
+  if (program === 'copy-item' || program === 'cpi' || words.some(w => /^-(?:rec|dest|path|lit|force)/i.test(w))) return powershell(words, '.')
+  const target = valueOf(words, /^(?:-[A-Za-z]*t|--target-directory(?:=(.*))?)$/)
+  if (target !== undefined) return { to: target }
+  const args = operands(words, /^(?:-S|--suffix)$/)
+  return { to: args.length > 1 ? args[args.length - 1] : undefined }
+}
+
+function tar(words: readonly string[]): Transfer {
+  let mode: 'write' | 'read' | 'list' | undefined, file: string | undefined, folder: string | undefined, stdout = false
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i] as string
+    const long = /^--([a-z-]+)(?:=(.*))?$/.exec(w)
+    if (long) {
+      const [, name, value] = long
+      if (name === 'create' || name === 'append' || name === 'update') mode = 'write'
+      else if (name === 'extract' || name === 'get') mode = 'read'
+      else if (name === 'list') mode = 'list'
+      else if (name === 'to-stdout') stdout = true
+      else if (name === 'file') file = value ?? words[++i]
+      else if (name === 'directory') folder = value ?? words[++i]
+      continue
+    }
+    // `-czf`, or the old form without a dash as the first word.
+    const bundle = w.startsWith('-') ? w.slice(1) : i === 0 ? w : undefined
+    if (bundle === undefined) continue
+    for (let k = 0; k < bundle.length; k++) {
+      const letter = bundle[k] as string
+      if ('cru'.includes(letter)) mode = 'write'
+      else if (letter === 'x') mode = 'read'
+      else if (letter === 't') mode = 'list'
+      else if (letter === 'O') stdout = true
+      else if (letter === 'f' || letter === 'C') {
+        const attached = w.startsWith('-') ? bundle.slice(k + 1) : ''
+        const value = attached || words[++i]
+        if (letter === 'f') file = value
+        else folder = value
+        if (attached) break
+      }
+    }
+  }
+  if (mode === 'write') return file === undefined || file === '-' ? { stdout: true } : { to: file, from: folder }
+  if (mode === 'read') return stdout ? { stdout: true } : { to: folder ?? '.' }
+  return {}
+}
+
+function sevenZip(words: readonly string[]): Transfer {
+  const [verb, archive] = operands(words, /(?!)/)
+  if (verb === 'x' || verb === 'e') return words.includes('-so') ? { stdout: true } : { to: valueOf(words, /^-o(.+)$/) ?? '.' }
+  if (verb === 'a' || verb === 'u' || verb === 'd' || verb === 'rn') return words.includes('-so') ? { stdout: true } : { to: archive }
+  return {}
+}
+
+function unzip(words: readonly string[]): Transfer {
+  if (words.some(w => /^-[A-Za-z]*[lvtZ]/.test(w))) return {}
+  if (words.some(w => /^-[A-Za-z]*[pc]/.test(w))) return { stdout: true }
+  return { to: valueOf(words, /^-d(.*)$/) ?? '.' }
+}
+
+function zip(words: readonly string[]): Transfer {
+  const archive = operands(words, /^(?:-b|-P|-n|-t|-tt)$/)[0]
+  return archive === '-' ? { stdout: true } : { to: archive }
+}
+
+function gitClone(words: readonly string[]): Transfer | undefined {
+  let from: string | undefined
+  let i = 0
+  for (; i < words.length && (words[i] as string).startsWith('-'); i++) {
+    if (words[i] === '-C') from = words[++i]
+    else if (words[i] === '-c') i++
+  }
+  if (words[i] !== 'clone') return undefined
+  const args = operands(words.slice(i + 1), /^(?:-[bocju]|--(?:branch|depth|origin|reference|reference-if-able|config|jobs|filter|template|upload-pack|separate-git-dir|shallow-since|shallow-exclude|server-option|bundle-uri))$/)
+  return { to: args[1] ?? '.', from }
+}
+
+const TRANSFERS: Record<string, (words: string[], program: string) => Transfer | undefined> = {
+  robocopy: (w, p) => copy(p, w), xcopy: (w, p) => copy(p, w), rsync: (w, p) => copy(p, w), cp: (w, p) => copy(p, w),
+  cpi: (w, p) => copy(p, w), 'copy-item': (w, p) => copy(p, w), tar: w => tar(w), '7z': w => sevenZip(w), '7za': w => sevenZip(w),
+  unzip: w => unzip(w), zip: w => zip(w), git: w => gitClone(w),
+  dd: w => { const of = valueOf(w, /^of=(.*)$/); return of === undefined ? { stdout: true } : { to: of } },
+  'compress-archive': w => powershell(w, undefined), 'expand-archive': w => powershell(w, '.'),
+}
+
+/** Words that run the command that follows them. */
+const WRAPPERS = /^(?:sudo|doas|time|nice|ionice|nohup|env|command|stdbuf|timeout|start|cmd|call|xargs|then|do|else|if|!|\{|bash|sh|zsh|pwsh|powershell|wsl|winpty)$/
+const SHELL = /^(?:bash|sh|zsh|pwsh|powershell|cmd|wsl)$/
+const nameOf = (word: string): string => (word.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '')
+
+/** The program of a simple command and the words after it: behind assignments and wrappers such as sudo. */
+function programOf(words: readonly string[], known: (name: string) => boolean): { name: string; rest: string[] } | undefined {
+  const first = words.findIndex(w => !/^\w+=/.test(w))
+  if (first < 0) return undefined
+  const wrapped = WRAPPERS.test(nameOf(words[first] as string))
+  const at = wrapped ? words.findIndex((w, i) => i > first && known(nameOf(w))) : first
+  return at < 0 ? undefined : { name: nameOf(words[at] as string), rest: words.slice(at + 1) }
+}
+
+const CHANGES_FOLDER = /^(?:cd|chdir|pushd|popd|set-location|sl|push-location|pop-location)$/
+const isKnown = (name: string): boolean => name in TRANSFERS || CHANGES_FOLDER.test(name)
+
+/** The paths whose volumes the command writes to. */
+export function writtenPaths(w: Where): string[] {
+  const { isWindows } = w
+  const userRules: Rules = { compiled: w.rules.compiled.filter(r => r.isUser) }
+  const written: string[] = []
+  /** Every path of the parts that are not copies, and those of the parts that are disk jobs themselves. */
+  const others: string[] = [], jobs: string[] = []
+  let isBuild = false, hasJob = false, hasTransfer = false
+  /** A disk job that names no path writes to the folder it is run in. */
+  let unnamed: string | undefined
+
+  const walk = (command: string, from: string | undefined) => {
+    let base = from
+    const outer: (string | undefined)[] = []
+    const parts = split(command, isWindows)
+    parts.forEach((part, index) => {
+      if (part === '(') { outer.push(base); return }
+      if (part === ')') { base = outer.pop() ?? base; return }
+      const inner = part.words.findIndex((x, i) => /\s/.test(x) && /^(?:-l?c|-command|\/c)$/i.test(part.words[i - 1] ?? '') && part.words.slice(0, i).some(s => SHELL.test(nameOf(s))))
+      if (inner >= 0) { walk(part.words[inner] as string, base); return }
+      const program = programOf(part.words, isKnown)
+      if (program && CHANGES_FOLDER.test(program.name)) {
+        const to = operands(program.rest, /(?!)/, x => x.startsWith('-') || (isWindows && /^\/d$/i.test(x)))[0]
+        base = /^pop/.test(program.name) ? from : to === undefined ? undefined : resolve(to, base, isWindows)
+        others.push(...extractPaths(part.raw, isWindows))
+        return
+      }
+      const mine = classify(part.raw, userRules, { builds: w.builds }).wantsDisk
+      const transfer = !mine && program ? TRANSFERS[program.name]?.(program.rest, program.name) : undefined
+      if (transfer) {
+        hasTransfer = true
+        const at = transfer.from === undefined ? base : resolve(transfer.from, base, isWindows)
+        // Standard output lands where the pipeline redirects it, if anywhere.
+        const to = transfer.stdout
+          ? parts.slice(index).find((p): p is Segment => typeof p !== 'string' && p.pipeline === part.pipeline && p.out !== undefined)?.out
+          : transfer.to
+        // tar -C while creating names the source folder; the archive is still relative to the current one.
+        const path = to === undefined ? undefined : resolve(to, program.name === 'tar' && transfer.from !== undefined ? base : at, isWindows)
+        if (path) written.push(path)
+        return
+      }
+      const named = extractPaths(part.raw, isWindows)
+      others.push(...named)
+      const cls = classify(part.raw, w.rules, { builds: w.builds })
+      if (!cls.wantsDisk) return
+      hasJob = true
+      isBuild ||= cls.wantsCwdDisk
+      jobs.push(...named)
+      if (named.length === 0) unnamed = base
+    })
+  }
+  walk(w.command, w.cwd || undefined)
+
+  const whole = classify(w.command, w.rules, { builds: w.builds })
+  if (isBuild || (!hasTransfer && whole.wantsCwdDisk)) return [...written, ...others, ...(w.cwd ? [w.cwd] : [])]
+  if (hasJob) return [...written, ...jobs, ...(unnamed ? [unnamed] : [])]
+  if (hasTransfer) return written
+  // A form that is not understood: every path it names, else the current folder.
+  const named = extractPaths(w.command, isWindows)
+  return named.length > 0 || !w.cwd ? named : [w.cwd]
+}

@@ -47,7 +47,7 @@ async function needFor(c: Ctx, $: EngineInterface, command: string): Promise<Nee
     const l = await layout(c, $)
     const cwd = cls.wantsDisk ? await sessionCwd(c, $) : ''
     const disks = cls.wantsDisk ? await disksFor(c, $, l, cwd, { command, withCwd: cls.wantsCwdDisk }) : []
-    const low = cls.wantsDisk ? await lowVolumes($, l.isWindows, { command, cwd, cwdToo: cls.wantsCwdDisk }, c.cfg.minFreeDiskGiB) : ''
+    const low = cls.wantsDisk ? await lowVolumes($, { command, cwd, isWindows: l.isWindows, rules: c.cfg.rules, builds: c.cfg.builds }, c.cfg.minFreeDiskGiB) : ''
     return { kind: 'needs', ids: sortIds([...cls.resources, ...disks]), labels, buildOnly: cls.buildOnly, demands: cls.demands, low }
   } catch (err) {
     return { kind: 'unresolved', error: messageOf(err), labels }

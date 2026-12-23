@@ -72,11 +72,16 @@ A resource whose capacity is not detected (no `nvidia-smi`, an unknown OS) falls
 
 ## Nearly full disks
 
-A command that would take a lock on a disk (a build or full test suite, an archive, a large copy, `git clone`, `docker build`, `dd`, `fio`, `diskspd`, and a `disk` rule of `resourcePatterns`) is refused when a volume it touches has less free space than `minFreeDiskGiB` (30), or less than 10 percent of a volume under 300 GB when that is smaller. The volumes are those of the absolute paths in the command, plus that of the session's directory for a build or a command that names none. The refusal names the volume, its free space and the limit; nothing is taken or queued, since waiting frees nothing. In `warn` mode the command runs with a note.
+A command that would take a lock on a disk (a build or full test suite, an archive, a large copy, `git clone`, `docker build`, `dd`, `fio`, `diskspd`, and a `disk` rule of `resourcePatterns`) is refused when a volume it writes to has less free space than `minFreeDiskGiB` (30), or less than 10 percent of a volume under 300 GB when that is smaller. The refusal names the volume, its free space and the limit; nothing is taken or queued, since waiting frees nothing. In `warn` mode the command runs with a note.
+
+Which volumes are judged:
+
+- A copy, archive or clone is judged by its destination only, so a full disk can be emptied: the last operand of `cp` and `rsync`, the second of `robocopy` and `xcopy`, `-Destination` or `-DestinationPath`, the archive being made, the `-C`, `-o` or `-d` folder of an extraction, the folder of `git clone`, `of=` of `dd`, or the file the output is redirected to. A relative or missing destination is the session's directory, or that of an earlier `cd` in the line. A destination the text does not tell (a variable, `~`, a pipe to another program, a remote host) refuses nothing.
+- A build, a `resourcePatterns` rule, `docker build`, `fio` and `diskspd` are judged by every absolute path they name, plus the session's directory for a build or when they name none.
 
 - A command line with a part that frees space is never refused: `rm`, `del`, `Remove-Item` and the like, `clean` and `prune` targets (`cargo clean`, `npm run clean`, `docker system prune`), `--remove-source-files`, `robocopy /MOVE`. So `rm -rf target && cargo build` runs.
 - Light commands, and jobs that take no disk lock, are not checked. With `lockBuilds` `off` neither are builds; the `hardware_lock` tool's own acquires are not checked.
-- A copy from a nearly full volume is refused too; `mv` and `robocopy /MOVE` are not.
+- The paths are read from the command text: a link or mount inside the destination is not followed.
 - Free space is one query of the file system (`df -kP`, or .NET `DriveInfo` on Windows); no folder is scanned. When it cannot be read (a UNC path has no drive letter), nothing is refused and `status` says `unknown`.
 
 ## External holders

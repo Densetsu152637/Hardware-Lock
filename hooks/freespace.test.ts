@@ -34,9 +34,52 @@ test('below the limit: a build is refused with disk, free space and limit, and n
 
 test('below the limit: a large copy and an archive are refused, in lease mode too', async ($, on) => {
   const { seen } = await setup($, on, drives(['D', 3, 931], ['E', 500, 931]))
-  for (const command of ['robocopy D:/data E:/backup /E', 'tar -czf D:/out.tar.gz E:/src']) {
+  for (const command of ['robocopy E:/data D:/backup /E', 'tar -czf D:/out.tar.gz E:/src']) {
     expect((await bash($, command)).deny, command).toContain('D: has 3.0 GiB free')
   }
+  expect(seen.ran).toEqual([])
+})
+
+test('a full source with a roomy destination is admitted: copying off a full disk relieves it', MUTEX, async ($, on) => {
+  const { seen } = await setup($, on, drives(['C', 5, 931], ['E', 500, 931]))
+  const commands = [
+    'robocopy C:/data E:/backup /E', 'robocopy "C:/My Data" "E:/backup" /E /XD C:/data/tmp', 'xcopy C:/data E:/backup /e/y',
+    'cp -r C:/data E:/backup', 'cp -r -t E:/backup C:/data C:/more', 'rsync -a C:/data E:/backup --exclude node_modules',
+    'Copy-Item C:/data E:/backup -Recurse', 'Copy-Item -Recurse -Destination E:/backup -Path C:/data', 'Copy-Item -Path C:/data E:/backup -Recurse',
+  ]
+  for (const command of commands) expect((await bash($, command)).deny, command).toBeUndefined()
+  expect(seen.ran).toEqual(commands)
+})
+
+test('a full source with a roomy destination is admitted for archives and clones too', MUTEX, async ($, on) => {
+  const { seen } = await setup($, on, drives(['C', 5, 931], ['E', 500, 931]))
+  const commands = [
+    'tar -czf E:/b.tgz C:/data', 'tar czf E:/b.tgz -C C:/data .', 'tar -C C:/data -cf - . > E:/b.tar', 'tar -cf - C:/data | gzip > E:/b.tgz',
+    'tar -xf C:/b.tar -C E:/out', '7z a E:/b.7z C:/data', '7z x C:/big.7z -oE:/out', 'unzip C:/big.zip -d E:/out', 'zip -r E:/b.zip C:/data',
+    'Compress-Archive -Path C:/data -DestinationPath E:/b.zip', 'Expand-Archive C:/b.zip E:/out', 'git clone C:/repo.git E:/repo', 'cd E:/work && cp -r C:/data .',
+    'sudo cp -r C:/data E:/backup', 'bash -c "cp -r C:/data E:/backup"', 'git -C E:/work clone C:/repo.git', 'cp -r C:/data "$DEST"', 'rsync -a C:/data host:/backup',
+  ]
+  for (const command of commands) expect((await bash($, command)).deny, command).toBeUndefined()
+  expect(seen.ran).toEqual(commands)
+})
+
+test('a source with no free space at all, such as a mounted image, is admitted', MUTEX, async ($, on) => {
+  const { seen } = await setup($, on, drives(['C', 500, 931], ['D', 0, 4]))
+  const commands = ['robocopy D:/ C:/iso /E', 'cp -r D:/sources C:/iso', 'Copy-Item D:/sources C:/iso -Recurse', '7z x D:/install.7z -oC:/iso', 'tar -xf D:/a.tar']
+  for (const command of commands) expect((await bash($, command)).deny, command).toBeUndefined()
+  expect(seen.ran).toEqual(commands)
+})
+
+test('a roomy source with the destination in a full session folder is refused', MUTEX, async ($, on) => {
+  // The session folder of the rig is on C:.
+  const { seen } = await setup($, on, drives(['C', 2, 931], ['E', 500, 931]))
+  const commands = [
+    'cp -r E:/data ./data', 'cp -r E:/data .', 'Copy-Item E:/data . -Recurse', 'Copy-Item E:/data -Recurse', 'tar -xf E:/big.tar', 'tar xzf E:/big.tgz',
+    '7z x E:/big.7z', 'unzip E:/big.zip', 'Expand-Archive E:/big.zip', 'git clone E:/repo.git', 'git clone https://example.com/a/b.git',
+    'robocopy E:/data data /E', 'xcopy E:/data /e', 'rsync -a E:/data ./', 'dd if=E:/disk.img of=copy.img', 'cd E:/x && cp -r . C:/backup',
+    'make && cp -r E:/data E:/backup',
+  ]
+  for (const command of commands) expect((await bash($, command)).deny, command).toContain('C: has 2.0 GiB free')
   expect(seen.ran).toEqual([])
 })
 
@@ -51,7 +94,7 @@ test('below the limit: commands that free space and small commands are never ref
   const commands = [
     'rm -rf C:/Projects/app/target', 'Remove-Item -Recurse -Force C:/Projects/app/target', 'cargo clean', 'make clean', 'npm run clean',
     'docker system prune -af', 'cargo clean && cargo build', 'rm -rf target; npm run build', 'gradlew clean', 'find build -type f -exec rm {} + && make', 'find build -delete && make', 'cmake --build build --target clean',
-    'robocopy C:/data D:/backup /E /MOVE', 'rsync -a --remove-source-files C:/data D:/backup', 'git status', 'ls -la',
+    'robocopy C:/data D:/backup /E /MOVE', 'rsync -a --remove-source-files C:/data D:/backup', 'git status', 'ls -la', 'robocopy D:/data C:/backup /E /L', 'rsync -an D:/data C:/backup',
   ]
   for (const command of commands) expect((await bash($, command)).deny, command).toBeUndefined()
   expect(seen.ran).toEqual(commands)
