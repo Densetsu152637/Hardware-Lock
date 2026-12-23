@@ -346,6 +346,18 @@ test('classify: listing, dry-run and help forms need nothing, the real ones stil
   }
 })
 
+test('classify: a ninja build is a build; names, lookups, dry runs, tools, clean and help need nothing', () => {
+  for (const command of ['which ninja', 'apt install ninja-build', 'pip install ninja', 'ninja-build --version', 'ninja -n', 'ninja -C out -n', 'ninja -nv', 'ninja -t targets', 'ninja -C out -t clean', 'ninja -tclean', 'ninja clean', 'ninja -C out clean', 'ninja help', 'ninja -h', 'ninja --help', 'ninja --version']) {
+    const c = needs(command)
+    expect({ resources: c.resources, disk: c.wantsDisk }, command).toEqual({ resources: [], disk: false })
+  }
+  for (const command of ['ninja', 'ninja.exe -C out', 'ninja -C out all', 'ninja -j 4', 'cd out && ninja', 'sudo ninja install', 'ninja -C clean', 'ninja -v', 'ninja clean && ninja']) {
+    const c = needs(command)
+    expect({ labels: c.labels, resources: c.resources, disk: c.wantsDisk, cls: c.demands.map(d => d.cls) }, command)
+      .toEqual({ labels: ['ninja'], resources: ['cpu'], disk: true, cls: ['ninja'] })
+  }
+})
+
 test('classify: a build locks the disks of its paths and the disk of the working directory', MUTEX, async ($, on) => {
   const seen: string[][] = []
   let world: World | undefined

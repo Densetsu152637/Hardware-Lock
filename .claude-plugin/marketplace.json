@@ -3,7 +3,7 @@
   "owner": {
     "name": "Densetsu152637"
   },
-  "description": "hardware-lock: a Claude Code mod that gives the machine one lease for heavy hardware runs, shared by every session, so sessions queue without messaging each other.",
+  "description": "hardware-lock: a Claude Code mod that admits heavy hardware runs by weighted leases shared by every session: jobs run together while they fit and queue when they do not, without messaging each other.",
   "plugins": [
     {
       "name": "hardware-lock",

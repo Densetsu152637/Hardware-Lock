@@ -46,9 +46,6 @@ export const ledgerUsed = (leases: readonly Lease[], caps: Readonly<Record<strin
   return { ...sums, ...Object.fromEntries(lockedWhole.map(id => [id, capacityIn(caps, id).cap])) }
 }
 
-/** The ids any of `leases` holds exclusively. */
-export const exclusiveIds = (leases: readonly Lease[]): Set<string> => new Set(leases.flatMap(l => l.exclusive))
-
 /**
  * The outside use of a measured resource, estimated (not bounded). Memory: what is used beyond the active grants, or the
  * outside baseline, whichever is larger (outside growth during a lease is booked to the leases until it shows above the

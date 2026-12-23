@@ -69,7 +69,7 @@ const CLASS_OF_LABEL: Readonly<Record<string, string>> = {
   'bulk copy or disk benchmark': 'bulk io', dd: 'disk benchmark', 'recursive copy': 'bulk io', archive: 'bulk io',
   'PowerShell copy or archive': 'bulk io', 'docker build': 'bulk io', 'git clone': 'bulk io',
   cargo: 'cargo', 'npm build or test': 'npm build or test', pytest: 'pytest', dotnet: 'dotnet', msbuild: 'dotnet',
-  'gradle or maven': 'gradle', make: 'make', 'cmake --build': 'cmake --build', 'go test ./...': 'go test',
+  'gradle or maven': 'gradle', make: 'make', ninja: 'ninja', 'cmake --build': 'cmake --build', 'go test ./...': 'go test',
 }
 
 /** The class a built-in rule's command falls in: its label's class, refined by the command where one label covers two. */
