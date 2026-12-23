@@ -89,6 +89,7 @@ export const BUILTIN_RULES: readonly Rule[] = [
   R(String.raw`${AT}(?:\S*[\\/])?(?:gradlew?|mvnw?)(?:\.bat|\.cmd)?(?![\w-])`, ['cpu', 'disk'], 'gradle or maven', 'build'),
   R(String.raw`\bmsbuild(?:\.exe)?\b`, ['cpu', 'disk'], 'msbuild', 'build'),
   R(String.raw`${AT}make(?![\w-])`, ['cpu', 'disk'], 'make', 'build', String.raw`\bmake\s+(?:-\S+\s+)*(?:help|clean|distclean|-n|--dry-run|--just-print|-p|-q)(?:\s|$)|\bmake\s+-[A-Za-z]*[npq]\b`),
+  R(String.raw`${AT}ninja(?:\.exe)?(?![\w.-])`, ['cpu', 'disk'], 'ninja', 'build', String.raw`\bninja(?:\.exe)?(?:(?:\s+(?:-[Cfjkldw]\s*\S+|-v|--verbose|--quiet))*\s+(?:clean|help)(?=\s|$)|.*\s(?:-v*n[nv]*(?=\s|$)|-h(?=\s|$)|-t))`),
   R(String.raw`\bcmake\s+--build\b`, ['cpu', 'disk'], 'cmake --build', 'build'),
   R(String.raw`\bgo\s+test\s+\./\.\.\.`, ['cpu', 'disk'], 'go test ./...', 'build'),
 ]

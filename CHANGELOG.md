@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A `ninja` build is now a build like the others: it takes the cpu and the disk of the project, and with `adjustJobs` on it gets a `-j` that fits. Dry runs (`-n`), tools (`-t`), `clean`, `help` and `-h` need nothing.
 - A `release` from the main loop, by the tool or `/hwlock release`, no longer frees the locks and leases of its subagents: each agent frees only its own. A lease taken with `shareWithSubagents` is the main loop's and is freed by it, and the session's end still frees everything (#18).
 
 ## 0.4.6

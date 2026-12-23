@@ -11,11 +11,13 @@ import { classify, compileRules } from './resources'
 const ADJUST = { options: { lockModel: 'leases', adjustJobs: 'on' } }
 const demands = (command: string) => classify(command, compileRules([]), { builds: true }).demands
 
-test('S10 pure: cargo, make and cmake are rewritten in Bash and PowerShell only when no count is given', () => {
+test('S10 pure: cargo, make, ninja and cmake are rewritten in Bash and PowerShell only when no count is given', () => {
   expect(rewriteJobs('cargo build --release', demands('cargo build --release'), 6, 'Bash')).toBe('export CARGO_BUILD_JOBS=6; cargo build --release')
   expect(rewriteJobs('cargo build', demands('cargo build'), 6, 'PowerShell')).toBe("$env:CARGO_BUILD_JOBS='6'; cargo build")
   expect(rewriteJobs('make all', demands('make all'), 4, 'Bash')).toBe('make -j4 all')
   expect(rewriteJobs('cmake --build out', demands('cmake --build out'), 3, 'Bash')).toBe('cmake --build out --parallel 3')
+  expect(rewriteJobs('ninja -C out', demands('ninja -C out'), 5, 'Bash')).toBe('ninja -j5 -C out')
+  expect(rewriteJobs('ninja -j 0', demands('ninja -j 0'), 5, 'Bash')).toBeNull()
   expect(rewriteJobs('cargo build -j 2', demands('cargo build -j 2'), 6, 'Bash')).toBeNull()
   expect(rewriteJobs('cargo build && make', demands('cargo build && make'), 6, 'Bash')).toBeNull()
   expect(rewriteJobs('cargo build "x', demands('cargo build "x'), 6, 'Bash')).toBeNull()
