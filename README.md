@@ -70,6 +70,14 @@ A resource whose capacity is not detected (no `nvidia-smi`, an unknown OS) falls
 
 **On disk**, under the lock root: `v2/guard/` (the ledger guard, stale after 10 s), `v2/leases/<owner>-<ms>-<rand>/lease.json` (built in `v2/tmp/` and committed by renaming the directory), `v2/samples.json`, `v2/profiles.json`. While a lease holds a resource, its 0.3 lock directory `locks/<id>` holds a **bridge** record (`sessionId: hardware-lock-v2`, label `shared leases (0.4)`), so 0.3 sessions see it held; a lease on GPU 0 bridges both `gpu` and `vram`. Leases heartbeat every 30 s and are reclaimed after 2 minutes without one. See the [lease contract](docs/lease-contract.md) for the schema and lock root rules.
 
+## Nearly full disks
+
+A Cargo build or test run (`cargo build`, `cargo test`) is refused when the volume of its target folder has less free space than `minFreeDiskGiB` (30), or less than 10 percent of a volume under 300 GB when that is smaller. The refusal names the volume, its free space and the limit; nothing is taken or queued, since waiting frees nothing, and in `warn` mode the command runs with a note.
+
+Checked is the folder `--target-dir` names, else `CARGO_TARGET_DIR` as the line or the session's environment sets it, else the folder the build runs in, where the line holds only `cd`, `CARGO_TARGET_DIR` settings and Cargo commands up to the build. Nothing else is refused (no other build tool, `docker build`, copy or archive, and no line with another program, shell or variable before the build, `--manifest-path`, `--config` or `cargo clean`). Nothing is refused either when the target folder or a parent of it is a link or junction, or, with neither `--target-dir` nor `CARGO_TARGET_DIR`, when a Cargo config file of the project's folders or of `CARGO_HOME` names a target folder or cannot be read.
+
+Free space is one query of the file system (`df -kP`, or .NET `DriveInfo` on Windows); when it cannot be read, nothing is refused and `status` says `unknown`. With `lockBuilds` `off` builds are not checked.
+
 ## External holders
 
 A program that is not a Claude session can hold hardware in lease mode: Imperium's model runtime keeps a model resident in VRAM between sessions, and without a record the lock sees that memory only as unexplained outside use. The holder writes one JSON file, `<lock folder>/v2/external/<id>.json` (the lock folder is `~/.claude/hardware-lock`, or the `lockRoot` option):
@@ -102,6 +110,7 @@ Set in the plugin's settings.
 | `capacity` | empty | JSON object replacing detected capacities: `{"cpu": 12, "ram": 24576, "disk-2": 100, "gpu": 100}`. |
 | `defaultShares` | empty | JSON object with `cpu` (cores) and `ram`, `vram`, `gpu`, `disk` (percent): the share of a names-only acquire. Default cpu 1, ram 25, vram 25, gpu 50, disk 25. |
 | `adjustJobs` | `off` | `on`: rewrite builds without a job count to the count that fits (see above). |
+| `minFreeDiskGiB` | `30` | Free space a disk must keep for a Cargo build (see "Nearly full disks"). `0`: no check. |
 | `diskMaxUtil` | `95` | Lease mode: the disk load ceiling, percent. |
 | `gpuMaxUtil` | `100` | Lease mode: the GPU compute ceiling, percent. |
 | `cpuMaxUtil` | `100` | Lease mode: the CPU ceiling, percent of the logical cores. |

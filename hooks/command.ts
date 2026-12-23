@@ -8,6 +8,7 @@ import { layout, readOwner, releaseLock, resLayout } from './lockfs'
 import { isBridge } from './bridge'
 import { breakLeases } from './leasetool'
 import { useText } from './leasestatus'
+import { volumeText } from './freespace'
 import { ownerOfLease } from './leaseviews'
 import { releaseGuard, takeGuard, v2Of } from './ledgerguard'
 import { readProfiles, writeProfiles } from './profilesio'
@@ -109,6 +110,7 @@ async function statusVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<str
     ...resourceLines,
     ...(st.legacy ? [`0.1.x lock held by ${holderText(st.legacy, st.now)}: it stands for every resource`] : []),
     `disks     ${c.s.disks.map(d => `${d.id} = ${d.label}`).join('; ')}${c.s.disksFailed ? ' (detection failed)' : ''}`,
+    `free      ${st.volumes.map(v => volumeText(v, c.cfg.minFreeDiskGiB)).join('; ') || 'unknown'}`,
     `load      ${readingsLine(st.readings)} (advisory; notes appear below ${c.cfg.th.minFreeRamPercent}% free RAM, ${c.cfg.th.minFreeVramMiB} MiB free VRAM, above ${c.cfg.th.maxCpuPercent}% CPU)`,
     ...[...c.s.overruns.values()].map(o => `overrun   ${o}`),
     ...[...c.s.overlaps].map(([id, h]) => `overlap   ${id}: a 0.3 session took its bridge while this session's lease runs (${h}); the jobs overlap`),
