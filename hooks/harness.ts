@@ -38,6 +38,8 @@ export type World = {
   sent: Array<{ to: unknown; text: string }>
   submitted: string[]
   toasts: string[]
+  /** Every pane the mod opened, in order: its id and the seat and keyboard it asked for. */
+  opened?: Array<{ id: string; placement?: string; focus?: boolean }>
   statuses: Array<string | undefined>
   /** Runs just before the mod's `mkdir` of the lock, once: a rival session creating the lock first. */
   beforeMkdir?: () => void
@@ -128,7 +130,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
   on('ui.toast', (_$, e) => { w.toasts.push(e.text); return { value: undefined } as never })
   on('ui.status', (_$, e) => { w.statuses.push(e.text); return { value: undefined } as never })
-  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('ui.open', (_$, e) => { (w.opened ??= []).push({ id: e.id, placement: e.placement, focus: e.focus }); return { value: { isPlaced: true } } as never })
   on('ui.panes', () => ({ value: [] }) as never)
   on('prompt.submit', (_$, e) => {
     if (e.origin.kind === 'plugin') w.submitted.push(e.text)

@@ -19,14 +19,13 @@ import { detectDisks, sessionCwd, validIds } from './probes'
 import { openPane, setStatus } from './panelive'
 import { stopHeartbeatIfIdle } from './holds'
 import { releaseFor } from './tool'
+import { busyVerb } from './busycommand'
 import { statusOf } from './toolviews'
-import { holdKey } from './state'
+import { TYPED_ORIGINS, holdKey } from './state'
 import type { Ctx } from './state'
 
-// The /hwlock command the person types: status, pane, release and break.
+// The /hwlock command the person types: status, pane, release, break, profiles and busy.
 
-/** The origins `/hwlock break` accepts: the person's own prompt at the terminal, over Remote Control, or through an SDK host such as the desktop app. */
-const TYPED_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
 /** The width of the resource id column in the status report. */
 const ID_COLUMN = 9
 /** The width of the class|resource column of the profiles list. */
@@ -122,7 +121,7 @@ async function statusVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<str
 
 /** The answer to a word that is no /hwlock verb. */
 const unknownVerb = (v: VerbInput): string =>
-  `"${v.args.trim()}" is not a Hardware Lock command: use status, pane, release [resources], break [resources] or profiles [reset [class|baseline]].`
+  `"${v.args.trim()}" is not a Hardware Lock command: use status, pane, release [resources], break [resources], profiles [reset [class|baseline]] or busy [on|off|status|widget].`
 
 /** Runs the verb the first word names (any case; none means status). */
 function runVerb(c: Ctx, $: EngineInterface, word: string, v: VerbInput): Promise<string> {
@@ -133,6 +132,7 @@ function runVerb(c: Ctx, $: EngineInterface, word: string, v: VerbInput): Promis
     case 'break': return breakVerb(c, $, v)
     case 'pane': return paneVerb(c, $)
     case 'profiles': return profilesVerb(c, $, v)
+    case 'busy': return busyVerb(c, $, v.rest, v.origin)
     case '':
     case 'status': return statusVerb(c, $, v)
     default: return Promise.resolve(unknownVerb(v))

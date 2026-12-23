@@ -24,7 +24,7 @@ export type LiveReading = {
 }
 
 /** Why a resource refused a request. */
-export type Shortfall = { id: string; reason: 'ledger' | 'live' | 'exclusive'; need: number; free: number }
+export type Shortfall = { id: string; reason: 'ledger' | 'live' | 'exclusive' | 'owner'; need: number; free: number; /** `owner`: the rule of the owner's switch that refused it, in words. */ why?: string; /** `owner`: the lease id of the job that has the machine's one place. */ holder?: string }
 
 /** Whether a request fits: yes, or the resources that refused it. */
 export type Fit = { ok: true } | { ok: false; short: Shortfall[] }
