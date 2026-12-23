@@ -21,6 +21,8 @@ export type World = {
   clock: ReturnType<typeof mock.clock>
   session: ReturnType<typeof mock.session>
   files: Map<string, string>
+  /** Folders that are links or junctions. */
+  links: Set<string>
   dirs: Map<string, number>
   /** Every argv the mod ran, in order, as a joined string. */
   ran: string[]
@@ -109,7 +111,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   mock.store(on)
   const root = opts.lockRoot ? norm(opts.lockRoot) : `${norm(home)}/.claude/hardware-lock`
   const w: World = {
-    clock, session, files: new Map(), dirs: new Map(), ran: [], sent: [], agents: [], slowProcess: 0, pids: new Set(), pidImages: new Map(), pidStarts: new Map(), pidCheckFails: false, submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
+    clock, session, files: new Map(), dirs: new Map(), links: new Set(), ran: [], sent: [], agents: [], slowProcess: 0, pids: new Set(), pidImages: new Map(), pidStarts: new Map(), pidCheckFails: false, submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
     root, locks: `${root}/locks`, lock: `${root}/locks/cpu`, owner: `${root}/locks/cpu/owner.json`, waiters: `${root}/waiters`,
     cwd: opts.cwd ?? (home.includes('\\') ? 'C:/Projects/app' : '/home/me/app'),
     answers: { disks: DISKS_JSON, readings: READINGS_OK, nvidia: null, lsblk: null, nproc: '8', machine: MACHINE_OK, gpus: null, free: null, perf: null },
@@ -158,6 +160,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   })
   on('fs.stat', (_$, e) => {
     const p = norm(e.path)
+    if (w.links.has(p)) return { value: { kind: 'dir', size: 0, mtimeMs: clock.now(), isLink: true } } as never
     if (w.dirs.has(p)) return { value: { kind: 'dir', size: 0, mtimeMs: w.dirs.get(p), isLink: false } } as never
     if (w.files.has(p)) return { value: { kind: 'file', size: (w.files.get(p) ?? '').length, mtimeMs: clock.now(), isLink: false } } as never
     throw new Error(`ENOENT ${e.path}`)

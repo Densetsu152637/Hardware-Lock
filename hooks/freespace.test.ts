@@ -101,6 +101,44 @@ test('with the owner switch on and the disk full: one refusal, for the disk, and
   expect(waiterFile(w, SID)).toBeUndefined()
 })
 
+const MOVED = '[build]\ntarget-dir = "E:/t"\n'
+
+test('a Cargo configuration that names a target folder, or cannot be read, refuses nothing', MUTEX, async ($, on) => {
+  const { w } = await setup($, on, FULL, { env: { CARGO_HOME: 'D:/cargo' } })
+  for (const file of ['C:/Projects/app/.cargo/config.toml', 'C:/Projects/.cargo/config', 'C:/.cargo/config.toml', 'D:/cargo/config.toml']) {
+    w.files.set(file, MOVED)
+    expect((await bash($, 'cargo build')).deny, file).toBeUndefined()
+    expect((await bash($, 'cargo build --target-dir C:/t')).deny, file).toContain('12.0 GiB free')
+    w.files.set(file, '[build]\njobs = 4\n')
+    expect((await bash($, 'cargo build')).deny, file).toContain('12.0 GiB free')
+    // Two: `config` is also a prefix of `config.toml`, which is read first.
+    w.failReads = { match: file, count: 2 }
+    expect((await bash($, 'cargo build')).deny, file).toBeUndefined()
+    w.failReads = undefined
+    w.files.delete(file)
+  }
+  expect((await bash($, 'CARGO_HOME=E:/home cargo build')).deny).toBeUndefined()
+})
+
+test('the configuration in the user folder is read when CARGO_HOME is not set', MUTEX, async ($, on) => {
+  const { w } = await setup($, on, FULL, { home: 'C:\\Users\\me' })
+  w.files.set('C:/Users/me/.cargo/config.toml', MOVED)
+  expect((await bash($, 'cargo build')).deny).toBeUndefined()
+})
+
+test('a target folder that is, or lies below, a link or junction refuses nothing', MUTEX, async ($, on) => {
+  const { w } = await setup($, on, FULL)
+  const cases: [string, string][] = [
+    ['C:/Projects/app/target', 'cargo build'], ['C:/Projects', 'cargo build'], ['C:/j', 'cargo build --target-dir C:/j/t'], ['C:/j', 'cd /c/j/app && cargo test'],
+  ]
+  for (const [link, command] of cases) {
+    expect((await bash($, command)).deny, command).toContain('12.0 GiB free')
+    w.links.add(link)
+    expect((await bash($, command)).deny, `${link}: ${command}`).toBeUndefined()
+    w.links.clear()
+  }
+})
+
 test('a disk under 300 GB is held to 10 percent, a larger one to the option', MUTEX, async ($, on) => {
   const { w } = await setup($, on, drives(['C', 12, 100]))
   expect((await bash($, 'cargo build')).deny).toBeUndefined()

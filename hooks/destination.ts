@@ -7,6 +7,9 @@ export type Where = { command: string; cwd: string; isWindows: boolean }
 /** CARGO_TARGET_DIR and CARGO_BUILD_TARGET_DIR as the session's environment has them. */
 export type CargoEnv = { targetDir?: string; buildTargetDir?: string }
 
+/** A folder a build writes to; `project` is the folder the build runs in when no option or variable names the target folder. */
+export type Written = { target: string; project?: string }
+
 /** One simple command: its words with quotes removed, and whether what follows it still runs in the same shell state. */
 type Segment = { words: string[]; ends: boolean }
 
@@ -108,13 +111,25 @@ function targetOption(args: readonly string[]): string | null | undefined {
   return target
 }
 
+/** `p` and its parents up to the root, with `.` and `..` folded. */
+export function ancestors(p: string): string[] {
+  const root = /^(?:[A-Za-z]:)?[\\/]*/.exec(p)?.[0] ?? ''
+  const names: string[] = []
+  for (const name of p.slice(root.length).split(/[\\/]+/)) {
+    if (name === '..') names.pop()
+    else if (name && name !== '.') names.push(name)
+  }
+  const top = `${root.replace(/[\\/]+$/, '')}/`
+  return [...names.map((_, i) => top + names.slice(0, names.length - i).join('/')), top]
+}
+
 /**
  * The folders whose volumes the Cargo builds of a command write to: `--target-dir`, else CARGO_TARGET_DIR as the line or
- * the environment sets it, else the folder the build runs in (its target folder is below it).
+ * the environment sets it, else `target` in the folder the build runs in.
  */
-export function writtenPaths(w: Where, env: CargoEnv): string[] {
+export function writtenPaths(w: Where, env: CargoEnv): Written[] {
   const { isWindows } = w
-  const written: string[] = []
+  const written: Written[] = []
   let base: string | undefined = w.cwd || undefined
   /** CARGO_TARGET_DIR as the line has set it so far. */
   let exported: string | undefined
@@ -138,9 +153,12 @@ export function writtenPaths(w: Where, env: CargoEnv): string[] {
         const option = targetOption(args)
         const prefix = prefixes.find(p => p.startsWith('CARGO_TARGET_DIR='))?.slice('CARGO_TARGET_DIR='.length)
         const named = option ?? prefix ?? exported ?? env.targetDir
-        const moved = env.buildTargetDir !== undefined || prefixes.some(p => p.startsWith('CARGO_BUILD_TARGET_DIR='))
-        const folder = option === undefined ? undefined : named !== undefined ? resolve(named, base, isWindows) : moved ? undefined : base
-        if (folder) written.push(folder)
+        // Another CARGO_HOME holds other configuration files than the ones looked at.
+        const moved = env.buildTargetDir !== undefined || prefixes.some(p => /^CARGO_(?:BUILD_TARGET_DIR|HOME)=/.test(p))
+        if (option !== undefined && named !== undefined) {
+          const target = resolve(named, base, isWindows)
+          if (target) written.push({ target })
+        } else if (option !== undefined && !moved && base) written.push({ target: `${base.replace(/[\\/]+$/, '')}/target`, project: base })
       }
     } else {
       // Any other command may change the folder, the variables or the shell: nothing after it is read.
@@ -148,5 +166,5 @@ export function writtenPaths(w: Where, env: CargoEnv): string[] {
     }
     if (ends) break
   }
-  return [...new Set(written)]
+  return written
 }

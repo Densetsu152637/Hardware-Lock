@@ -1,8 +1,8 @@
 import type { EngineInterface } from 'claude-code'
 
 import { diskOfPath } from './disks'
-import { writtenPaths } from './destination'
-import type { Where } from './destination'
+import { ancestors, writtenPaths } from './destination'
+import type { Where, Written } from './destination'
 import { runOut } from './io'
 
 // Free space per volume, asked of the file system (no folder is scanned, which would load a full disk further), and the
@@ -58,6 +58,45 @@ export function volumesOf($: EngineInterface, isWindows: boolean, paths: readonl
   return isWindows ? windowsVolumes($, paths) : posixVolumes($, paths)
 }
 
+/** A Cargo configuration that may move the target folder. */
+const MOVES_TARGET = /(?:target|build)[-_]dir/i
+
+/** `p` as the engine's file calls take it: Git Bash's `/e/dir` is `E:/dir` on Windows. */
+const nativePath = (p: string, isWindows: boolean): string =>
+  isWindows ? p.replace(/^\/([A-Za-z])(?=\/|$)/, (_, drive: string) => `${drive.toUpperCase()}:`) : p
+
+/** Whether `path` or an existing parent of it is a link or junction, or that cannot be told. */
+async function linked($: EngineInterface, path: string): Promise<boolean> {
+  for (const p of ancestors(path)) {
+    try { if ((await $.fs.stat(p)).isLink) return true } catch { if (await $.fs.exists(p)) return true }
+  }
+  return false
+}
+
+/** Whether a Cargo configuration of `project` or of CARGO_HOME may set another target folder, or cannot be read. */
+async function configured($: EngineInterface, project: string): Promise<boolean> {
+  const user = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
+  const home = (await $.env.get('CARGO_HOME')) || (user ? `${user}/.cargo` : '')
+  if (!home) return true
+  for (const folder of [home, ...ancestors(project).map(d => `${d.replace(/\/$/, '')}/.cargo`)]) {
+    for (const file of [`${folder}/config.toml`, `${folder}/config`]) {
+      try { if (MOVES_TARGET.test(String(await $.fs.read(file)))) return true } catch { if (await $.fs.exists(file)) return true }
+    }
+  }
+  return false
+}
+
+/** The folder to measure for one build; none when the disk it writes to is not certain. */
+async function certain($: EngineInterface, w: Written, isWindows: boolean): Promise<string[]> {
+  const target = nativePath(w.target, isWindows)
+  try {
+    if (w.project !== undefined && await configured($, nativePath(w.project, isWindows))) return []
+    return await linked($, target) ? [] : [target]
+  } catch {
+    return []
+  }
+}
+
 /**
  * The volumes a command's Cargo builds write to that are below their limit, for people; empty when there is none, when the
  * folder cannot be told, when the check is off (`minGiB` 0), or when free space cannot be read.
@@ -65,7 +104,7 @@ export function volumesOf($: EngineInterface, isWindows: boolean, paths: readonl
 export async function lowVolumes($: EngineInterface, w: Where, minGiB: number): Promise<string> {
   if (minGiB <= 0) return ''
   const env = { targetDir: (await $.env.get('CARGO_TARGET_DIR')) ?? undefined, buildTargetDir: (await $.env.get('CARGO_BUILD_TARGET_DIR')) ?? undefined }
-  const paths = writtenPaths(w, env)
+  const paths = (await Promise.all(writtenPaths(w, env).map(p => certain($, p, w.isWindows)))).flat()
   if (paths.length === 0) return ''
   const volumes = await volumesOf($, w.isWindows, paths)
   return volumes.flatMap(v => (v.free !== undefined && v.total !== undefined && v.free < limitOf(v.total, minGiB)
