@@ -3,7 +3,8 @@ import type { Rules } from './resources'
 import { extractPaths } from './disks'
 
 // Which paths a command writes to, for the free space check. A copy, archive or clone is judged by its destination only,
-// so that moving data off a full disk is not refused. Builds, user rules and other disk jobs keep every path they name. Pure.
+// so that moving data off a full disk is not refused. A build is judged by the folder it runs in or the project folder it names;
+// builds, user rules and other disk jobs keep every path they name. Pure.
 
 export type Where = { command: string; cwd: string; isWindows: boolean; rules: Rules; builds: boolean }
 
@@ -244,8 +245,61 @@ const WRAPPERS = /^(?:sudo|doas|time|nice|ionice|nohup|env|command|stdbuf|timeou
 const SHELL = /^(?:bash|sh|zsh|pwsh|powershell|cmd|wsl)$/
 const nameOf = (word: string): string => (word.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '')
 
+/** A shell word that a command follows. */
+const KEYWORD = /^(?:then|do|else|elif|if|while|until|!|command|exec)$/
+
+/** The words from the command on: past a block opener (`try {`, `% {`, `{cp`), shell keywords and a PowerShell assignment (`$r =`). */
+function unwrap(words: readonly string[], known: (name: string) => boolean): string[] {
+  let list = [...words]
+  const open = list.findIndex((w, i) => (/^\{./.test(w) && known(nameOf(w.slice(1)))) || (/(?<!\$)\{$/.test(w) && known(nameOf(list[i + 1] ?? ''))))
+  if (open >= 0) {
+    list = list.slice((list[open] as string).endsWith('{') ? open + 1 : open)
+    list[0] = (list[0] as string).replace(/^\{/, '')
+    const close = list.findIndex(w => w.startsWith('}'))
+    if (close >= 0) list = list.slice(0, close)
+    list = list.map(w => (/^[^{]+\}+$/.test(w) ? w.replace(/\}+$/, '') : w))
+  }
+  for (;;) {
+    const [first = '', second = ''] = list
+    if (KEYWORD.test(first)) list.shift()
+    else if (/^\$[\w:.]+$/.test(first) && /^\+?=$/.test(second)) list.splice(0, 2)
+    else if (/^\$[\w:.]+\+?=./.test(first)) list[0] = first.slice(first.indexOf('=') + 1)
+    else return list
+  }
+}
+
+/** The options by which a build tool names the folder of the project it builds. */
+const PROJECT_OPTIONS: Record<string, RegExp> = {
+  cargo: /^--manifest-path(?:=(.*))?$/,
+  cmake: /^--build(?:=(.*))?$/,
+  make: /^(?:-C(.*)|--directory(?:=(.*))?)$/,
+  gmake: /^(?:-C(.*)|--directory(?:=(.*))?)$/,
+  ninja: /^-C(.*)$/,
+  npm: /^--prefix(?:=(.*))?$/,
+  pnpm: /^(?:-C|--dir(?:=(.*))?)$/,
+  yarn: /^--cwd(?:=(.*))?$/,
+  go: /^-C(?:=(.*))?$/,
+  gradle: /^(?:-p|--project-dir(?:=(.*))?)$/,
+  gradlew: /^(?:-p|--project-dir(?:=(.*))?)$/,
+}
+
+/** The project folder or manifest a build names, as written. */
+function projectOf(words: readonly string[]): string | undefined {
+  const at = words.findIndex(w => Object.hasOwn(PROJECT_OPTIONS, nameOf(w)))
+  if (at < 0) return undefined
+  const option = PROJECT_OPTIONS[nameOf(words[at] as string)] as RegExp
+  const end = words.indexOf('--', at)
+  const args = words.slice(at + 1, end < 0 ? undefined : end)
+  for (let i = 0; i < args.length; i++) {
+    const m = option.exec(args[i] as string)
+    if (m) return m[1] || m[2] || args[i + 1]
+  }
+  return undefined
+}
+
 /** The program of a simple command and the words after it: behind assignments and wrappers such as sudo. */
-function programOf(words: readonly string[], known: (name: string) => boolean): { name: string; rest: string[] } | undefined {
+function programOf(all: readonly string[], known: (name: string) => boolean): { name: string; rest: string[] } | undefined {
+  const words = unwrap(all, known)
   const first = words.findIndex(w => !/^\w+=/.test(w))
   if (first < 0) return undefined
   const wrapped = WRAPPERS.test(nameOf(words[first] as string))
@@ -266,6 +320,9 @@ export function writtenPaths(w: Where): string[] {
   let isBuild = false, hasJob = false, hasTransfer = false
   /** A disk job that names no path writes to the folder it is run in. */
   let unnamed: string | undefined
+  const buildFolders: string[] = []
+  // The last folder a `cd` of the line told.
+  let lastCd: string | undefined
 
   const walk = (command: string, from: string | undefined) => {
     let base = from
@@ -280,6 +337,7 @@ export function writtenPaths(w: Where): string[] {
       if (program && CHANGES_FOLDER.test(program.name)) {
         const to = operands(program.rest, /(?!)/, x => x.startsWith('-') || (isWindows && /^\/d$/i.test(x)))[0]
         base = /^pop/.test(program.name) ? from : to === undefined ? undefined : resolve(to, base, isWindows)
+        lastCd = base ?? lastCd
         others.push(...extractPaths(part.raw, isWindows))
         return
       }
@@ -302,7 +360,14 @@ export function writtenPaths(w: Where): string[] {
       const cls = classify(part.raw, w.rules, { builds: w.builds })
       if (!cls.wantsDisk) return
       hasJob = true
-      isBuild ||= cls.wantsCwdDisk
+      if (cls.wantsCwdDisk) {
+        isBuild = true
+        // The folder the build runs in; the session's own only when no `cd` in the line told another.
+        const here = base ?? (lastCd === undefined ? w.cwd || undefined : undefined)
+        const project = projectOf(part.words)
+        const folder = project === undefined ? here : resolve(project, base, isWindows) ?? here
+        if (folder) buildFolders.push(folder)
+      }
       jobs.push(...named)
       if (named.length === 0) unnamed = base
     })
@@ -310,10 +375,13 @@ export function writtenPaths(w: Where): string[] {
   walk(w.command, w.cwd || undefined)
 
   const whole = classify(w.command, w.rules, { builds: w.builds })
-  if (isBuild || (!hasTransfer && whole.wantsCwdDisk)) return [...written, ...others, ...(w.cwd ? [w.cwd] : [])]
+  // Where the line ends up, for a form that no single part tells.
+  const last = lastCd ?? w.cwd
+  if (isBuild) return [...written, ...others, ...buildFolders]
+  if (!hasTransfer && whole.wantsCwdDisk) return [...written, ...others, ...(last ? [last] : [])]
   if (hasJob) return [...written, ...jobs, ...(unnamed ? [unnamed] : [])]
   if (hasTransfer) return written
   // A form that is not understood: every path it names, else the current folder.
   const named = extractPaths(w.command, isWindows)
-  return named.length > 0 || !w.cwd ? named : [w.cwd]
+  return named.length > 0 || !last ? named : [last]
 }

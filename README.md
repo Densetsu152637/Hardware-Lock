@@ -77,7 +77,8 @@ A command that would take a lock on a disk (a build or full test suite, an archi
 Which volumes are judged:
 
 - A copy, archive or clone is judged by its destination only, so a full disk can be emptied: the last operand of `cp` and `rsync`, the second of `robocopy` and `xcopy`, `-Destination` or `-DestinationPath`, the archive being made, the `-C`, `-o` or `-d` folder of an extraction, the folder of `git clone`, `of=` of `dd`, or the file the output is redirected to. A relative or missing destination is the session's directory, or that of an earlier `cd` in the line. A destination the text does not tell (a variable, `~`, a pipe to another program, a remote host) refuses nothing.
-- A build, a `resourcePatterns` rule, `docker build`, `fio` and `diskspd` are judged by every absolute path they name, plus the session's directory for a build or when they name none.
+- A build or test run is judged by the folder it runs in (the session's directory, or that of an earlier readable `cd` in the line) and every absolute path the line's other commands name. Where it names its project folder (`cargo --manifest-path`, `cmake --build`, `make -C`, `ninja -C`, `npm --prefix`, `pnpm -C` or `--dir`, `yarn --cwd`, `go -C`, `gradle -p`), that folder is judged instead of the one it runs in.
+- A `resourcePatterns` rule, `docker build`, `fio` and `diskspd` are judged by every absolute path they name, or by that same directory when they name none.
 
 - A command line with a part that frees space is never refused: `rm`, `del`, `Remove-Item` and the like, `clean` and `prune` targets (`cargo clean`, `npm run clean`, `docker system prune`), `--remove-source-files`, `robocopy /MOVE`. So `rm -rf target && cargo build` runs.
 - Light commands, and jobs that take no disk lock, are not checked. With `lockBuilds` `off` neither are builds; the `hardware_lock` tool's own acquires are not checked.

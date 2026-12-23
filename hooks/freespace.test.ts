@@ -170,3 +170,37 @@ test('POSIX: the mount a path is on is the one judged', MUTEX, async ($, on) => 
   expect((await bash($, 'cargo build')).deny).toBeUndefined()
   expect(seen.ran).toEqual(['cargo build'])
 })
+
+test('a build is judged by the folder it runs in or names, not by a full session folder', MUTEX, async ($, on) => {
+  const { seen } = await setup($, on, drives(['C', 12, 931], ['E', 500, 931]))
+  const commands = [
+    'cd E:/app && cargo build', 'cd /e/app && npm run build', '(cd E:/app && cargo build)', 'bash -c "cd E:/app && cargo build"',
+    'try { cd E:/app; cargo build } finally { echo done }', 'git clone https://x/a E:/a && cd E:/a && npm run build',
+    'cargo build --manifest-path E:/app/Cargo.toml', 'cmake --build E:/app/build', 'make -C E:/app', 'npm --prefix E:/app run build',
+  ]
+  for (const command of commands) expect((await bash($, command)).deny, command).toBeUndefined()
+  expect(seen.ran).toEqual(commands)
+  for (const command of ['cargo build', 'cd $APP && cargo build']) expect((await bash($, command)).deny, command).toContain('C: has 12.0 GiB free')
+})
+
+test('a build that runs in or names a folder on a full disk is refused from a roomy session folder', MUTEX, async ($, on) => {
+  const { seen } = await setup($, on, drives(['C', 500, 931], ['E', 12, 931]))
+  const commands = [
+    'cd E:/app && cargo build', 'cd /e/app && npm run build', 'cargo build --manifest-path E:/app/Cargo.toml',
+    'cmake --build E:/app/build', 'make -CE:/app', 'npm run build --prefix=E:/app',
+  ]
+  for (const command of commands) expect((await bash($, command)).deny, command).toContain('E: has 12.0 GiB free')
+  expect(seen.ran).toEqual([])
+})
+
+test('a copy inside a block or after an assignment is judged by its destination', MUTEX, async ($, on) => {
+  const { seen } = await setup($, on, drives(['C', 5, 931], ['E', 500, 931]))
+  const commands = [
+    'try { Copy-Item C:/a E:/b -Recurse } catch { }', '$r = Copy-Item C:/a E:/b -Recurse -PassThru', '$r=Copy-Item C:/a E:/b -Recurse',
+    'Start-Job { Copy-Item C:/a E:/b -Recurse }', 'Get-Item x | % {Copy-Item C:/a E:/b -Recurse}', '{ cp -r C:/a E:/b }',
+    'for f in a b; do cp -r C:/a E:/b; done',
+  ]
+  for (const command of commands) expect((await bash($, command)).deny, command).toBeUndefined()
+  expect(seen.ran).toEqual(commands)
+  expect((await bash($, 'try { Copy-Item E:/a C:/b -Recurse } catch { }')).deny).toContain('C: has 5.0 GiB free')
+})
