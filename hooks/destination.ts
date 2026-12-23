@@ -2,9 +2,9 @@ import { classify } from './resources'
 import type { Rules } from './resources'
 import { extractPaths } from './disks'
 
-// Which paths a command writes to, for the free space check. A copy, archive or clone is judged by its destination only,
-// so that moving data off a full disk is not refused. A build is judged by the folder it runs in or the project folder it names;
-// builds, user rules and other disk jobs keep every path they name. Pure.
+// Which paths a command writes to, for the free space check. A job is judged only by what its text clearly says it writes to:
+// a copy, archive or clone by its destination, a build by the folder it runs in or the project it names (and
+// CARGO_TARGET_DIR when the line sets it). What the text does not tell is left out, so nothing is refused for it. Pure.
 
 export type Where = { command: string; cwd: string; isWindows: boolean; rules: Rules; builds: boolean }
 
@@ -23,6 +23,8 @@ function split(command: string, isWindows: boolean): Part[] {
   const parts: Part[] = []
   let words: string[] = [], word = '', has = false, start = 0, pipeline = 0
   let out: string | undefined
+  /** Per open brace: whether it opens a block (`try {`, `{cp`), not `${a}`, `@{u}`, `{}` or `{a,b}`. */
+  const braces: boolean[] = []
   /** What the next word is: a redirect target, or one to drop. */
   let next: 'out' | 'drop' | undefined
   const endWord = () => {
@@ -35,7 +37,7 @@ function split(command: string, isWindows: boolean): Part[] {
   }
   const endSegment = (at: number, piped: boolean) => {
     endWord()
-    if (words.length > 0) parts.push({ raw: text.slice(start, at).trim(), words, out, pipeline })
+    if (words.length > 0 || out !== undefined) parts.push({ raw: text.slice(start, at).trim(), words, out, pipeline })
     words = []
     out = undefined
     next = undefined
@@ -70,6 +72,14 @@ function split(command: string, isWindows: boolean): Part[] {
       if (or) start = ++i + 1
     } else if (c === ';' || c === '\n' || c === '&') {
       endSegment(i, false)
+    } else if (c === '{') {
+      const block = !/[$@]$/.test(word) && !/^\{[^\s;{]*\}/.test(text.slice(i))
+      braces.push(block)
+      if (block) endSegment(i, true)
+      else { has = true; word += c }
+    } else if (c === '}') {
+      if (braces.pop() ?? true) endSegment(i, true)
+      else { has = true; word += c }
     } else if (c === '(' || c === ')') {
       endSegment(i, true)
       parts.push(c)
@@ -241,24 +251,16 @@ const TRANSFERS: Record<string, (words: string[], program: string) => Transfer |
 }
 
 /** Words that run the command that follows them. */
-const WRAPPERS = /^(?:sudo|doas|time|nice|ionice|nohup|env|command|stdbuf|timeout|start|cmd|call|xargs|then|do|else|if|!|\{|bash|sh|zsh|pwsh|powershell|wsl|winpty)$/
+const WRAPPERS = /^(?:sudo|doas|time|nice|ionice|nohup|env|command|stdbuf|timeout|start|cmd|call|xargs|then|do|else|if|!|bash|sh|zsh|pwsh|powershell|wsl|winpty)$/
 const SHELL = /^(?:bash|sh|zsh|pwsh|powershell|cmd|wsl)$/
 const nameOf = (word: string): string => (word.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '')
 
 /** A shell word that a command follows. */
 const KEYWORD = /^(?:then|do|else|elif|if|while|until|!|command|exec)$/
 
-/** The words from the command on: past a block opener (`try {`, `% {`, `{cp`), shell keywords and a PowerShell assignment (`$r =`). */
-function unwrap(words: readonly string[], known: (name: string) => boolean): string[] {
-  let list = [...words]
-  const open = list.findIndex((w, i) => (/^\{./.test(w) && known(nameOf(w.slice(1)))) || (/(?<!\$)\{$/.test(w) && known(nameOf(list[i + 1] ?? ''))))
-  if (open >= 0) {
-    list = list.slice((list[open] as string).endsWith('{') ? open + 1 : open)
-    list[0] = (list[0] as string).replace(/^\{/, '')
-    const close = list.findIndex(w => w.startsWith('}'))
-    if (close >= 0) list = list.slice(0, close)
-    list = list.map(w => (/^[^{]+\}+$/.test(w) ? w.replace(/\}+$/, '') : w))
-  }
+/** The words from the command on: past shell keywords and a PowerShell assignment (`$r =`). */
+function unwrap(words: readonly string[]): string[] {
+  const list = [...words]
   for (;;) {
     const [first = '', second = ''] = list
     if (KEYWORD.test(first)) list.shift()
@@ -281,10 +283,25 @@ const PROJECT_OPTIONS: Record<string, RegExp> = {
   go: /^-C(?:=(.*))?$/,
   gradle: /^(?:-p|--project-dir(?:=(.*))?)$/,
   gradlew: /^(?:-p|--project-dir(?:=(.*))?)$/,
+  mvn: /^(?:-f|--file(?:=(.*))?)$/,
+  mvnw: /^(?:-f|--file(?:=(.*))?)$/,
+}
+
+/** Build tools that take the project as a plain word, with the options whose value is the next word. */
+const PROJECT_WORDS: Record<string, RegExp> = {
+  dotnet: /^(?:-[acforv]|--(?:arch|os|output|configuration|framework|runtime|verbosity|filter|logger|settings|results-directory|artifacts-path|diag))$/,
+  msbuild: /(?!)/,
+  pytest: /^(?:-[ckmnoprW]|--(?:rootdir|config-file|junitxml|maxfail|deselect|ignore|basetemp|log-file|cov|cov-report|override-ini))$/,
 }
 
 /** The project folder or manifest a build names, as written. */
 function projectOf(words: readonly string[]): string | undefined {
+  const named = words.findIndex(w => Object.hasOwn(PROJECT_WORDS, nameOf(w)))
+  if (named >= 0) {
+    const tool = nameOf(words[named] as string)
+    const args = words.slice(named + (tool === 'dotnet' ? 2 : 1))
+    return operands(args, PROJECT_WORDS[tool] as RegExp, tool === 'msbuild' ? isWindowsSwitch : undefined)[0]
+  }
   const at = words.findIndex(w => Object.hasOwn(PROJECT_OPTIONS, nameOf(w)))
   if (at < 0) return undefined
   const option = PROJECT_OPTIONS[nameOf(words[at] as string)] as RegExp
@@ -299,7 +316,7 @@ function projectOf(words: readonly string[]): string | undefined {
 
 /** The program of a simple command and the words after it: behind assignments and wrappers such as sudo. */
 function programOf(all: readonly string[], known: (name: string) => boolean): { name: string; rest: string[] } | undefined {
-  const words = unwrap(all, known)
+  const words = unwrap(all)
   const first = words.findIndex(w => !/^\w+=/.test(w))
   if (first < 0) return undefined
   const wrapped = WRAPPERS.test(nameOf(words[first] as string))
@@ -307,81 +324,104 @@ function programOf(all: readonly string[], known: (name: string) => boolean): { 
   return at < 0 ? undefined : { name: nameOf(words[at] as string), rest: words.slice(at + 1) }
 }
 
+/** A command that runs what follows it in a container or on another host: its build does not write to the folder here. */
+const ELSEWHERE = /^(?:(?:\w+=\S*|sudo|doas|time|nice|nohup|env|timeout|\d+[smhd]?) +)*(?:ssh|docker|podman|kubectl)(?:\.exe)? /
 const CHANGES_FOLDER = /^(?:cd|chdir|pushd|popd|set-location|sl|push-location|pop-location)$/
-const isKnown = (name: string): boolean => name in TRANSFERS || CHANGES_FOLDER.test(name)
+const isKnown = (name: string): boolean => name in TRANSFERS || CHANGES_FOLDER.test(name) || /^(?:docker|fio|diskspd)$/.test(name)
+
+/** The value a simple command gives CARGO_TARGET_DIR, and whether it stays set for the rest of the line. */
+function targetDirOf(words: readonly string[]): { value: string; stays: boolean } | undefined {
+  const list = words.filter((x, i) => !(i === 0 && KEYWORD.test(x)))
+  const at = list.findIndex(x => /^(?:\$env:)?CARGO_TARGET_DIR(?:=|$)/i.test(x))
+  // Only assignments and the words that introduce them come before one.
+  if (at < 0 || !list.slice(0, at).every(x => /^(?:\w+=.*|export|set|declare|env|-x)$/.test(x))) return undefined
+  const word = list[at] as string, powershell = word.startsWith('$')
+  // `X=dir`, or PowerShell's `$env:X = dir` and `$env:X= dir`.
+  const attached = word.includes('=') ? word.slice(word.indexOf('=') + 1) : undefined
+  const value = attached || (attached === '' ? list[at + 1] : powershell && list[at + 1] === '=' ? list[at + 2] : undefined)
+  if (value === undefined) return undefined
+  // Exported, or with no program after it, it holds for the commands that follow.
+  const stays = powershell || /^(?:export|set|declare)$/.test(list[0] ?? '') || list.slice(at + 1).every(x => /^\w+=/.test(x))
+  return { value, stays }
+}
+
+/** What a disk job that is neither a build nor a recognised copy clearly writes to, as written; `.` is the folder it runs in. */
+function jobTargets(name: string, rest: readonly string[], raw: string, isUser: boolean, isWindows: boolean): string[] {
+  const unnamed = extractPaths(raw, isWindows).length === 0 ? ['.'] : []
+  // The context is the last word; the engine's own storage is not measured.
+  if (name === 'docker') return rest.includes('.') ? ['.'] : rest.slice(-1).filter(x => !x.startsWith('-'))
+  if (name === 'diskspd') return rest.slice(-1).filter(x => !isWindowsSwitch(x))
+  if (name === 'fio') {
+    const named = rest.flatMap(x => /^--(?:filename|directory)=(.+)$/.exec(x)?.[1] ?? [])
+    return named.length > 0 ? named : unnamed
+  }
+  // A user's rule: with a path in it, the text does not tell which one is written.
+  return isUser ? unnamed : []
+}
 
 /** The paths whose volumes the command writes to. */
 export function writtenPaths(w: Where): string[] {
   const { isWindows } = w
   const userRules: Rules = { compiled: w.rules.compiled.filter(r => r.isUser) }
   const written: string[] = []
-  /** Every path of the parts that are not copies, and those of the parts that are disk jobs themselves. */
-  const others: string[] = [], jobs: string[] = []
-  let isBuild = false, hasJob = false, hasTransfer = false
-  /** A disk job that names no path writes to the folder it is run in. */
-  let unnamed: string | undefined
-  const buildFolders: string[] = []
-  // The last folder a `cd` of the line told.
-  let lastCd: string | undefined
+  const write = (p: string | undefined, base: string | undefined) => {
+    const path = p === undefined ? undefined : p === '.' ? base : resolve(p, base, isWindows)
+    if (path) written.push(path)
+  }
+  /** CARGO_TARGET_DIR as the line has set it so far. */
+  let target: string | undefined
 
   const walk = (command: string, from: string | undefined) => {
     let base = from
-    const outer: (string | undefined)[] = []
+    const outer: (string | undefined)[] = [], pushed: (string | undefined)[] = []
     const parts = split(command, isWindows)
     parts.forEach((part, index) => {
       if (part === '(') { outer.push(base); return }
       if (part === ')') { base = outer.pop() ?? base; return }
+      const assigned = targetDirOf(part.words)
+      if (assigned?.stays) target = assigned.value
       const inner = part.words.findIndex((x, i) => /\s/.test(x) && /^(?:-l?c|-command|\/c)$/i.test(part.words[i - 1] ?? '') && part.words.slice(0, i).some(s => SHELL.test(nameOf(s))))
-      if (inner >= 0) { walk(part.words[inner] as string, base); return }
+      if (inner >= 0) {
+        const outside = target
+        target = assigned?.value ?? target
+        walk(part.words[inner] as string, base)
+        target = outside
+        return
+      }
       const program = programOf(part.words, isKnown)
       if (program && CHANGES_FOLDER.test(program.name)) {
         const to = operands(program.rest, /(?!)/, x => x.startsWith('-') || (isWindows && /^\/d$/i.test(x)))[0]
-        base = /^pop/.test(program.name) ? from : to === undefined ? undefined : resolve(to, base, isWindows)
-        lastCd = base ?? lastCd
-        others.push(...extractPaths(part.raw, isWindows))
+        if (/^pop/.test(program.name)) base = pushed.pop()
+        else {
+          if (/^push/.test(program.name)) pushed.push(base)
+          base = to === undefined ? undefined : resolve(to, base, isWindows)
+        }
         return
       }
-      const mine = classify(part.raw, userRules, { builds: w.builds }).wantsDisk
-      const transfer = !mine && program ? TRANSFERS[program.name]?.(program.rest, program.name) : undefined
-      if (transfer) {
-        hasTransfer = true
-        const at = transfer.from === undefined ? base : resolve(transfer.from, base, isWindows)
-        // Standard output lands where the pipeline redirects it, if anywhere.
-        const to = transfer.stdout
-          ? parts.slice(index).find((p): p is Segment => typeof p !== 'string' && p.pipeline === part.pipeline && p.out !== undefined)?.out
-          : transfer.to
-        // tar -C while creating names the source folder; the archive is still relative to the current one.
-        const path = to === undefined ? undefined : resolve(to, program.name === 'tar' && transfer.from !== undefined ? base : at, isWindows)
-        if (path) written.push(path)
-        return
-      }
-      const named = extractPaths(part.raw, isWindows)
-      others.push(...named)
       const cls = classify(part.raw, w.rules, { builds: w.builds })
       if (!cls.wantsDisk) return
-      hasJob = true
       if (cls.wantsCwdDisk) {
-        isBuild = true
-        // The folder the build runs in; the session's own only when no `cd` in the line told another.
-        const here = base ?? (lastCd === undefined ? w.cwd || undefined : undefined)
+        if (ELSEWHERE.test(unwrap(part.words).join(' '))) return
         const project = projectOf(part.words)
-        const folder = project === undefined ? here : resolve(project, base, isWindows) ?? here
-        if (folder) buildFolders.push(folder)
+        write(project ?? '.', base)
+        write(assigned?.value ?? target, base)
+        return
       }
-      jobs.push(...named)
-      if (named.length === 0) unnamed = base
+      const isUser = classify(part.raw, userRules, { builds: w.builds }).wantsDisk
+      const transfer = !isUser && program ? TRANSFERS[program.name]?.(program.rest, program.name) : undefined
+      if (!transfer) {
+        for (const p of jobTargets(program?.name ?? '', program?.rest ?? [], part.raw, isUser, isWindows)) write(p, base)
+        return
+      }
+      const at = transfer.from === undefined ? base : resolve(transfer.from, base, isWindows)
+      // Standard output lands where the pipeline redirects it, if anywhere.
+      const to = transfer.stdout
+        ? parts.slice(index).find((p): p is Segment => typeof p !== 'string' && p.pipeline === part.pipeline && p.out !== undefined)?.out
+        : transfer.to
+      // tar -C while creating names the source folder; the archive is still relative to the current one.
+      write(to, program?.name === 'tar' && transfer.from !== undefined ? base : at)
     })
   }
   walk(w.command, w.cwd || undefined)
-
-  const whole = classify(w.command, w.rules, { builds: w.builds })
-  // Where the line ends up, for a form that no single part tells.
-  const last = lastCd ?? w.cwd
-  if (isBuild) return [...written, ...others, ...buildFolders]
-  if (!hasTransfer && whole.wantsCwdDisk) return [...written, ...others, ...(last ? [last] : [])]
-  if (hasJob) return [...written, ...jobs, ...(unnamed ? [unnamed] : [])]
-  if (hasTransfer) return written
-  // A form that is not understood: every path it names, else the current folder.
-  const named = extractPaths(w.command, isWindows)
-  return named.length > 0 || !last ? named : [last]
+  return [...new Set(written)]
 }

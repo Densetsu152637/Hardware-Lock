@@ -180,7 +180,51 @@ test('a build is judged by the folder it runs in or names, not by a full session
   ]
   for (const command of commands) expect((await bash($, command)).deny, command).toBeUndefined()
   expect(seen.ran).toEqual(commands)
-  for (const command of ['cargo build', 'cd $APP && cargo build']) expect((await bash($, command)).deny, command).toContain('C: has 12.0 GiB free')
+  expect((await bash($, 'cargo build')).deny).toContain('C: has 12.0 GiB free')
+})
+
+test('a build is not judged by paths it only reads or mentions', MUTEX, async ($, on) => {
+  const { seen } = await setup($, on, drives(['C', 12, 931], ['E', 500, 931]))
+  const commands = [
+    'export PATH="/c/msys64/ucrt64/bin:$PATH"; cd E:/app && cargo build',
+    'source /c/venv/Scripts/activate && cd E:/app && npm run build',
+    'cd E:/app && cargo test > /c/Users/x/AppData/Local/Temp/out.txt 2>&1',
+    'cd E:/app && cargo test 2>&1 | tee C:/tmp/out.txt | tail -5',
+    'cd E:/app && cargo test && cp target/report.txt C:/tmp/',
+    'echo CARGO_TARGET_DIR=C:/t; cd E:/app && cargo build',
+    'cd E:/app && dotnet build E:/app/App.sln -c Release', 'dotnet test E:/app', 'mvn -f E:/app/pom.xml package',
+    'cd E:/app && docker build -t x --secret id=n,src=C:/Users/x/.npmrc .', 'docker build -f C:/tmp/Dockerfile E:/ctx',
+    'diskspd -c1G -d5 E:/t.dat', 'find C:/data -name a -exec cp -r {} E:/b ;',
+    'sudo docker run --rm -v E:/app:/w rust cargo build', 'ssh builder cargo test',
+    // The text does not tell where these build.
+    'WT=E:/app; cd "$WT" && cargo build', 'cd $APP && cargo build', 'cargo build --manifest-path $APP/Cargo.toml',
+  ]
+  for (const command of commands) expect((await bash($, command)).deny, command).toBeUndefined()
+  expect(seen.ran).toEqual(commands)
+})
+
+test('a command in a block is judged in order, and CARGO_TARGET_DIR set in the line counts', MUTEX, async ($, on) => {
+  const { seen } = await setup($, on, drives(['C', 12, 931], ['E', 500, 931]))
+  const admitted = [
+    'Push-Location E:/app; try { npm run build } finally { Pop-Location }',
+    'cd E:/app; try { cargo build } finally { cd C:/s }',
+    'cd E:/app && cargo build ${EXTRA} && { npm run build; }',
+  ]
+  for (const command of admitted) expect((await bash($, command)).deny, command).toBeUndefined()
+  expect(seen.ran).toEqual(admitted)
+  const refused = [
+    'export CARGO_TARGET_DIR=C:/t; cd E:/app && cargo build', 'cd E:/app && CARGO_TARGET_DIR=C:/t cargo build',
+    '$env:CARGO_TARGET_DIR = "C:/t"; cd E:/app; cargo build', 'cd E:/app && CARGO_TARGET_DIR=C:/t bash -c "cargo build"',
+  ]
+  for (const command of refused) expect((await bash($, command)).deny, command).toContain('C: has 12.0 GiB free')
+})
+
+test('a block that builds in a full folder is refused from a roomy session folder', MUTEX, async ($, on) => {
+  const { seen } = await setup($, on, drives(['C', 12, 931], ['E', 500, 931]), { cwd: 'E:\\work' })
+  for (const command of ['Push-Location C:/app; try { npm run build } finally { Pop-Location }', 'docker build C:/ctx', 'diskspd -c1G C:/t.dat']) {
+    expect((await bash($, command)).deny, command).toContain('C: has 12.0 GiB free')
+  }
+  expect(seen.ran).toEqual([])
 })
 
 test('a build that runs in or names a folder on a full disk is refused from a roomy session folder', MUTEX, async ($, on) => {
