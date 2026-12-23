@@ -35,7 +35,7 @@ export type CallResult = EventResult<'tool.call'>
 export type LockJob = { command: string; run: RunKind; agentId: unknown; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[] }
 
 /** Why the locks of a command were not had: who holds what, or an error ('busy': not in time; the owner may queue). */
-export type Refusal = { held: HeldView[]; error?: string; /** Lease mode: what each resource waits for, for the queue. */ amounts?: Record<string, Amount>; /** Lease mode: a build's job count that fits now. */ fitsWith?: number }
+export type Refusal = { held: HeldView[]; error?: string; /** Lease mode: what each resource waits for, for the queue. */ amounts?: Record<string, Amount>; /** Lease mode: a build's job count that fits now. */ fitsWith?: number; /** Lease mode: the owner's switch is on, and what it means for this job. */ ownerBusy?: string }
 
 /**
  * The refusal of a command whose locks were not had; the owner is queued for them unless queueing cannot help (a
@@ -55,11 +55,12 @@ export async function refusal(c: Ctx, $: EngineInterface, who: Who, job: LockJob
       await queueWithin(c, $, look, { who, ids: missing.length > 0 ? missing : [...ids], hardware: labels, reason: job.command.slice(0, REASON_MAX), ...(res.amounts ? { amounts: res.amounts } : {}) }, 0)
     } catch { /* the refusal stands */ }
   }
+  const owner = res.ownerBusy ? ` ${res.ownerBusy}` : ''
   const queued = agent ? 'You are queued: do other ready work and retry this command later (hardware_lock status shows the queue).' : 'This session is queued for it (hardware_lock status shows the queue): do other ready work and retry the command later; do not run it another way.'
-  if (res.error === 'waiting for a reading') return `${TAG} This command needs ${ids.join(', ')}, and the memory reading the admission needs could not be had in time (waiting for a reading). ${queued}`
-  if (res.error === 'busy') return `${TAG} The hardware lock was busy and could not be checked in time for this command (it needs ${ids.join(', ')}). ${queued}`
+  if (res.error === 'waiting for a reading') return `${TAG} This command needs ${ids.join(', ')}, and the memory reading the admission needs could not be had in time (waiting for a reading). ${queued}${owner}`
+  if (res.error === 'busy') return `${TAG} The hardware lock was busy and could not be checked in time for this command (it needs ${ids.join(', ')}). ${queued}${owner}`
   const fitting = res.fitsWith !== undefined ? ` A job count of ${res.fitsWith} (for example -j ${res.fitsWith}) fits now; running with it is your choice.` : ''
-  return denyHeld(`${labels}: ${ids.join(', ')}`, res.held, await $.clock.now(), { agent, queued: !ownMain, ownMain, leases }) + fitting
+  return denyHeld(`${labels}: ${ids.join(', ')}`, res.held, await $.clock.now(), { agent, queued: !ownMain, ownMain, leases }) + fitting + owner
 }
 
 /** The advisory notes a command runs with: a loaded machine, and for a background job the resources it keeps (`kept`, its own). */

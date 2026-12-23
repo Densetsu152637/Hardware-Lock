@@ -9,6 +9,8 @@ import type { MachineInfo } from './capacity'
 import type { LeaseTracks } from './profilesio'
 import { DEFAULT_SHARES } from './demand'
 import type { Shares } from './demand'
+import { BUSY_OFF } from './ownerbusy'
+import type { BusySwitch } from './ownerbusy'
 
 // Hardware Lock: machine-wide leases for the resources heavy local jobs compete for: cpu, ram, gpu, vram, attached
 // devices, and each physical disk. A lease is a directory created exclusively, so exactly one owner wins; its holder
@@ -21,6 +23,8 @@ export const PLUGIN = 'hardware-lock'
 export const TOOL = `mcp__${PLUGIN}__hardware_lock`
 /** The slash command the mod registers: `/hwlock`. */
 export const COMMAND = 'hwlock'
+/** The origins a command for the person alone accepts (`/hwlock break`, `/hwlock busy on`): their own prompt at the terminal, over Remote Control, or through an SDK host such as the desktop app. */
+export const TYPED_ORIGINS: ReadonlySet<string> = new Set(['composer', 'bridge', 'sdk'])
 /** The error of a take or a status when the waiting list cannot be read (no caller takes that for an empty queue). */
 export const WAITERS_UNREADABLE = 'the waiting list could not be read'
 
@@ -166,6 +170,9 @@ export const LEASE_DEFAULTS = { lockModel: 'leases' as LockModel, diskMaxUtil: 9
 /** The live locks pane: its refresh timer, and whether a refresh runs now or is asked for again. */
 export type PaneState = { timer: Timer | null; busy: boolean; again: boolean }
 
+/** The owner's switch as this session last read it, whether its record was damaged then and has been told, and the timer that follows it (with whether a read of its own is under way). */
+export type BusyState = { sw: BusySwitch; damaged: boolean; warned: boolean; timer: Timer | null; following: boolean }
+
 /**
  * Everything the mod keeps between hook calls. One Ctx lives for the module's life and is reset in place at every
  * register, never replaced: lock work begun before a reset compares `generation` to see that it is stale.
@@ -179,6 +186,7 @@ export type Ctx = {
   /** Names of this session's subagents, cached once found. */
   agentNames: Map<string, string>
   pane: PaneState
+  busy: BusyState
 }
 
 /** The Ctx of a module just loaded: the default options and an empty session. */
@@ -205,6 +213,7 @@ export const newCtx = (): Ctx => ({
   layoutCache: null,
   agentNames: new Map<string, string>(),
   pane: { timer: null, busy: false, again: false },
+  busy: { sw: BUSY_OFF, damaged: false, warned: false, timer: null, following: false },
 })
 
 /** The key of a hold in `Session.holds`: one per owner and resource. */

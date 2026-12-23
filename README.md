@@ -124,6 +124,29 @@ Set in the plugin's settings.
 
 It reads the lock folder every 5 seconds while open and right after this session takes or frees a lock, and stops when closed. Subagent names are written into the lock and waiter records, so another session's pane names your subagents too (records from 0.2.x sessions show the agent id instead).
 
+## "I'm using the PC"
+
+A switch for the person at the machine. While it is on, in every session on the machine at once:
+
+- **One heavy job at a time.** A build, test suite, benchmark, copy or tool lease is admitted only when no other job holds a lease. Jobs that were running when the switch went on go on; the next one waits for them all. What an owner keeps with the tool, or a reservation made for it, does not block its own commands, and the record of an outside program (see "External holders") does not count.
+- **On a core limit** (4 unless set). The cpu counts as that many cores, so a job is sized to at most that. A cargo, make, ninja or cmake build with no job count is run at the count admitted, as with `adjustJobs`, whatever that option says. A build whose own flags ask for more jobs (`-j 8`, `-j` alone) is refused and told the count that fits. A build whose count the plugin cannot set (npm, dotnet, gradle, several builds on one line) is still admitted one at a time, but runs at its tool's own parallelism: the plugin does not pin processes to cores.
+- **No graphics card lease** (unless allowed): every command and tool acquire that needs `gpu` or `vram` is refused. A program already using the card is not stopped.
+
+Every refusal while it is on says that the owner is using the PC, for how long, and the limits; the refused job is queued as usual and has its turn when the limits allow it or the switch goes off. Light commands are never held: only what would take a lock is checked.
+
+**Where it is.** The switch has a pane of its own, separate from the locks pane, so it can stay up while the locks pane is closed:
+
+- On the desktop app it opens by itself at the start of a session as a **widget** (the small form of a minimized pane, which the app anchors at an edge of the chat area or in the session rail): `PC free` or `PC in use` with the minutes, the limits in one line, and one button, `I'm using the PC` or `I'm done`. Expanded, the pane is the same state in full sentences and the one button. If a click on the small form expands the pane instead of pressing the button, the button of the expanded pane does it. It is opened without the keyboard and never takes focus.
+- On other surfaces nothing opens unasked; `/hwlock busy widget` opens it as an ordinary pane.
+- Closed by the person, it stays closed in later sessions too, and turning the switch does not bring it back; `/hwlock busy widget` does.
+- While the switch is on, the line under the prompt says so (`Owner is using the PC: 1 job · 4 cores · no GPU`), beside the lock text when there is one. A switch turned in another session shows within 15 seconds.
+
+**The command.** `/hwlock busy` (or `busy status`) says what the switch is; `busy on` and `busy off` turn it; `busy on cores=2 gpu=allow` sets the limits (`cores=N`, `gpu=block` or `gpu=allow`), which are kept until set again; `busy widget` brings the widget back. Turning it and reopening the widget are refused unless they come from the person's own prompt, as `break` is.
+
+**The record.** One file, `<lock folder>/owner-busy.json`, replaced by renaming a finished temp file onto it and read again at every admission, so it binds every session and outlives restarts. A file that cannot be understood counts as **off**: each session says so once in a toast, `busy status` and the pane say so, and `busy on` or `busy off` writes it anew.
+
+**Mutex mode.** With `lockModel` `mutex` the switch is **not enforced**: that model has no amounts to limit. The command, the pane and the line under the prompt say so in such a session; sessions in lease mode obey the same record.
+
 ## The command
 
 `/hwlock` with:
@@ -132,6 +155,7 @@ It reads the lock folder every 5 seconds while open and right after this session
 - `pane`: opens the live [locks pane](#the-locks-pane).
 - `release [resources]`: releases this session's locks.
 - `profiles [reset [class|baseline]]`: the learned profiles (lease mode), or clears them or the outside baselines.
+- `busy [on [cores=N] [gpu=block|allow] | off | status | widget]`: the owner's switch (see ["I'm using the PC"](#im-using-the-pc)).
 - `break [resources]`: in lease mode renames the leases on those resources away (their bridges follow); force-clears locks held by other sessions (all of them with no argument). A user-only escape hatch for a holder you know is wedged; the holder is told on its next heartbeat that it lost the lock. It is refused unless it came from the person's own prompt: the terminal (`composer`), Remote Control (`bridge`) or an SDK host such as the desktop app (`sdk`).
 
 ## How it works (mutex mode, and the 0.3 locks lease mode bridges)
@@ -206,6 +230,11 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `guard.ts` | The shell guard on Bash and PowerShell calls. |
 | `lifecycle.ts` | Register reset and options, session start and end, turns, the pane's buttons. |
 | `pane.tsx` | Drawing the locks pane. |
+| `ownerbusy.ts` | The owner's switch: its record on disk (read, atomic write) and its words. |
+| `busygate.ts` | Lease mode: what the switch changes in an admission (core limit, graphics card, one job at a time). Pure. |
+| `busylive.ts` | The switch in this session: reading it, turning it, its widget's opening and closing. |
+| `busypane.tsx` | Drawing the switch's pane (widget and expanded). |
+| `busycommand.ts` | `/hwlock busy`. |
 | `resources.ts` | Public boundary of `rules.ts` (command classification), `disks.ts` (paths, disks, resource names) and `readings.ts` (load readings and the load check). |
 | `logic.ts` | Paths and commands of the lock folder, staleness, queue order, the texts the model reads. |
 | `records.ts` | Owner, waiter and lease records and their parsers. |

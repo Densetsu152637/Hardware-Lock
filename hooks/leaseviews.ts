@@ -20,6 +20,7 @@ export const holdersOn = (active: readonly Lease[], id: string): Lease[] =>
 /** A shortfall in words: what is free of what is needed, in the resource's unit. */
 export const shortText = (s: Shortfall, cap: Capacity | undefined): string => {
   const unit = cap?.unit ?? ''
+  if (s.reason === 'owner') return s.why ?? 'the owner is using the PC'
   if (s.reason === 'exclusive') return `the whole of it is needed, and it is in use`
   if (s.reason === 'live') return `measured use leaves ${s.free} ${unit} of the ${s.need} ${unit} needed`
   return `${s.free} ${unit} of ${cap?.cap ?? '?'} ${unit} free, ${s.need} ${unit} needed`

@@ -134,8 +134,8 @@ export async function onSessionStart(c: Ctx, $: EngineInterface, e: Args<'sessio
   await step($, 'register /hwlock', async () => {
     await $.command.register({
       name: COMMAND,
-      description: 'Hardware Lock: status shows every resource lock, its holder and waiters, the disks and the load; pane opens a live pane of who holds and waits for each lock, subagents included; release [resources] frees this session\'s locks; break [resources] force-clears locks held by OTHER sessions (user-only escape hatch); profiles [reset [class|baseline]] shows or clears the learned profiles (lease mode)',
-      argumentHint: '[status | pane | release [resources] | break [resources] | profiles [reset [class|baseline]]]',
+      description: 'Hardware Lock: status shows every resource lock, its holder and waiters, the disks and the load; pane opens a live pane of who holds and waits for each lock, subagents included; release [resources] frees this session\'s locks; break [resources] force-clears locks held by OTHER sessions (user-only escape hatch); profiles [reset [class|baseline]] shows or clears the learned profiles (lease mode); busy [on|off|status|widget] is the owner\'s switch "I\'m using the PC": one heavy job at a time on limited cores and no graphics card lease, for every session',
+      argumentHint: '[status | pane | release [resources] | break [resources] | profiles [reset [class|baseline]] | busy [on [cores=N] [gpu=block|allow] | off | status | widget]]',
       immediate: true,
     })
   })
