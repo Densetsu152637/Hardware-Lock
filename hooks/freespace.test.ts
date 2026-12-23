@@ -139,6 +139,13 @@ test('a target folder that is, or lies below, a link or junction refuses nothing
   }
 })
 
+test('a workspace member whose root target is a junction is not refused', MUTEX, async ($, on) => {
+  const { w } = await setup($, on, FULL)
+  expect((await bash($, 'cd member && cargo build')).deny).toContain('12.0 GiB free')
+  w.links.add('C:/Projects/app/target')
+  expect((await bash($, 'cd member && cargo build')).deny).toBeUndefined()
+})
+
 test('a disk under 300 GB is held to 10 percent, a larger one to the option', MUTEX, async ($, on) => {
   const { w } = await setup($, on, drives(['C', 12, 100]))
   expect((await bash($, 'cargo build')).deny).toBeUndefined()

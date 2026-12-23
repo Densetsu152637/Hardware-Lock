@@ -91,7 +91,10 @@ async function certain($: EngineInterface, w: Written, isWindows: boolean): Prom
   const target = nativePath(w.target, isWindows)
   try {
     if (w.project !== undefined && await configured($, nativePath(w.project, isWindows))) return []
-    return await linked($, target) ? [] : [target]
+    // A workspace member writes to the `target` of the workspace's root, which is one of the folders above it.
+    const targets = w.project === undefined ? [target] : ancestors(nativePath(w.project, isWindows)).map(d => `${d.replace(/\/$/, '')}/target`)
+    for (const t of targets) if (await linked($, t)) return []
+    return [target]
   } catch {
     return []
   }
