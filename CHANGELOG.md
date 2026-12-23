@@ -1,8 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.4.7
 
+- **"I'm using the PC"**, a switch for the person at the machine. In the desktop app a small widget titled `PC use` opens by itself at the start of a session; if you closed it, `/hwlock busy widget` brings it back. In a terminal, `/hwlock busy on` turns the switch on and `/hwlock busy` shows it.
+  - While it is on, every session on the machine runs one heavy job at a time, on at most 4 cores unless you set another number (`/hwlock busy on cores=2`), and graphics card jobs are refused (`gpu=allow` lets them in). Jobs already running go on, refused jobs are queued, and light commands are never held. Only cargo and ninja builds are given the lower job count; other tools run as written, one at a time.
+  - Turn it off with the widget's `I'm done` button. A typed `/hwlock busy off` is refused in the desktop app, because a program can send that kind of prompt too; it is accepted from a terminal prompt or Remote Control.
+  - It outlives restarts, and it needs the default lease mode: sessions with `lockModel: mutex` do not enforce it.
+- `cargo build` and `cargo test` are refused when their target folder is on a nearly full disk: below `minFreeDiskGiB` (default 30), or 10 percent of a disk under 300 GB. When the line does not tell the folder, nothing is refused; no other command is checked. `status` shows the free space per volume.
+- A `ninja` build is now a build like the others: it takes the cpu and the disk of the project, and with `adjustJobs` on it gets a `-j` that fits. Dry runs (`-n`), tools (`-t`), `clean`, `help` and `-h` need nothing.
 - A `release` from the main loop, by the tool or `/hwlock release`, no longer frees the locks and leases of its subagents: each agent frees only its own. A lease taken with `shareWithSubagents` is the main loop's and is freed by it, and the session's end still frees everything (#18).
+- Known limits: a built test program started directly gets no lease (#25); text that only mentions a test command can be taken for a test run (#24); the disk of the session's start folder is counted even when a command does not touch it (#23).
 
 ## 0.4.6
 

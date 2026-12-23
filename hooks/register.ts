@@ -1,6 +1,7 @@
 import type { Register } from 'claude-code'
 
 import { PANE, registerPane } from './pane'
+import { noteClose, registerBusy, startBusy, stopBusy } from './busylive'
 import { onCommand } from './command'
 import { guardShell } from './guard'
 import { toolCall } from './tool'
@@ -21,11 +22,22 @@ const c = newCtx()
 export const register: Register = (on, options) => {
   resetCtx(c)
   registerPane(on)
+  registerBusy(on, c)
   applyOptions(c, options)
-  on('session.start', ($, e, next) => onSessionStart(c, $, e, next))
-  on('session.end', ($, e, next) => onSessionEnd(c, $, e, next))
+  on('session.start', async ($, e, next) => {
+    const started = await onSessionStart(c, $, e, next)
+    await startBusy(c, $, e.surface)
+    return started
+  })
+  on('session.end', ($, e, next) => {
+    stopBusy(c, e.reason)
+    return onSessionEnd(c, $, e, next)
+  })
   on('ui.press', { plugin: PLUGIN, requestId: PANE }, ($, e, next) => onPress(c, $, e, next))
-  on('ui.close', (_$, e, next) => onClose(c, e, next))
+  on('ui.close', async ($, e, next) => {
+    await noteClose(c, $, e)
+    return onClose(c, e, next)
+  })
   on('turn.start', (_$, e, next) => onTurnStart(c, e, next))
   on('turn.complete', ($, e, next) => onTurnComplete(c, $, e, next))
   on('command.run', { command: COMMAND }, ($, e) => onCommand(c, $, e.args, e.origin.kind))

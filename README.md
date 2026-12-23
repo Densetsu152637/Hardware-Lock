@@ -8,7 +8,7 @@ A Claude Code mod that keeps concurrent sessions from fighting over the machine.
 - **All or nothing.** A set of resources is granted whole or not at all, in one decision, so there is no deadlock. An owner queues for a set and its own mod polls (a file read every 15 s, no model tokens); when all of it is free and the owner is first in line, the mod takes the set for it as a reservation (2 minutes, released if unused) and tells it: a running turn gets a short note, an idle session a short prompt, a subagent a message to its running loop. Only owners that queued are ever woken, and nobody else can take what is reserved.
 - **Crash-safe.** The holder refreshes a heartbeat every 30 seconds; a lock with none for 2 minutes is stale and is taken over. Locks are released when the session ends.
 - **Measured.** RAM, VRAM, GPU compute and disk load are sampled outside the guard (every 8 s while leases or waiters exist); RAM and VRAM admissions need a reading at most 10 s old wherever a probe works, and measured use beyond the grants counts as outside use.
-- **Advisory load check (mutex mode).** In mutex mode, free RAM, CPU load and free VRAM are read before a locked job runs; a loaded machine gets a note, never a refusal.
+- **Advisory load check.** In both lock models, free RAM, CPU load and free VRAM are read before a locked job runs (a shell command that only builds skips this); a loaded machine gets a note, never a refusal. Lease mode also enforces the RAM and VRAM margins.
 
 ## Install
 
@@ -37,7 +37,7 @@ Disks are detected in the background at session start (Windows: PowerShell `Get-
 | `emulator -avd`, `flutter run`, simulators | `cpu`, `ram`, `device` |
 | `esptool`, `avrdude`, `openocd`, `dfu-util`, `probe-rs`, `cargo flash`, `fastboot flash`, `flash <image>` | `device` |
 | `robocopy`, `xcopy`, `rsync`, `cp -r`, `dd`, `tar`, `7z`, `zip -r`, `unzip`, `fio`, `diskspd`, `docker build`, `git clone`, `Copy-Item -Recurse`, `Compress-Archive` | the disk(s) of the paths |
-| With `lockBuilds` on: `cargo build/test`, `npm run build`, `npm test`, `pytest` (not `-k`, a file or a test id), `dotnet build/test`, `gradle`, `mvn`, `msbuild`, `make`, `cmake --build`, `go test ./...` | `cpu` and the disk of the paths or of the working directory |
+| With `lockBuilds` on: `cargo build/test`, `npm run build`, `npm test`, `pytest` (not `-k`, a file or a test id), `dotnet build/test`, `gradle`, `mvn`, `msbuild`, `make`, `ninja`, `cmake --build`, `go test ./...` | `cpu` and the disk of the paths or of the working directory |
 
 The disk is that of the absolute paths in the command (every one, so a copy between two disks takes both; `\\?\` and `\\.\` prefixes are read), else that of the session's working directory; a build takes the disks of its paths and the working directory's. A command that matches several rows needs the union. Listing, dry-run and help forms (`make help`, `make clean`, `make -n`, `tar -t`, `unzip -l`, `7z l`, `--help`, `--version`) need nothing. A command that leaves a job running (a trailing `&`, `start`, `Start-Process`, `nohup`, `setsid`) keeps its locks like a background command. Quoted prose, here-document bodies that are only written or printed, and the like are ignored; text that is executed (`bash -c "..."`, `| bash`, `eval`) is read. Add or exempt rules with `resourcePatterns`.
 
@@ -56,7 +56,7 @@ The disk is that of the absolute paths in the command (every one, so a copy betw
 
 A resource whose capacity is not detected (no `nvidia-smi`, an unknown OS) falls back to a 0.3 mutex: capacity 1, every demand 1. The `capacity` option overrides any id. A GPU job runs on GPU 0 unless the command sets `CUDA_VISIBLE_DEVICES`.
 
-**Demand.** Each built-in rule has a prior *(estimates)*: `cargo build/test` `j` cores, `1024 + 768·j` MiB, disk load 30; `make`/`cmake --build` `j`, `512 + 512·j`, 30; `dotnet`/`msbuild` `j`, `1024 + 512·j`, 30; `gradle`/`mvn` `j`, 4096, 30; `go test ./...` `j`, `1024 + 256·j`, 30; npm build/test 2 cores, 2048, 20; `pytest` 1 core (`-n N`: N), 1024, 20; benchmarks and load generators the whole cpu and 1024 MiB; `stress` cpu and ram whole; training 2 cores, 4096 MiB, GPU compute 100 and VRAM whole; `vllm serve`/`docker --gpus` the same with compute 60; `llama-bench` and `nvidia-smi` clocks the whole GPU; emulators 4 cores, 4096 MiB and the device; flashing the device; bulk copies, archives, `git clone`, `docker build` disk load 80; `fio`, `diskspd`, `dd` the whole disk. `j` is the build tool's own flag (`-j N`, `--jobs N`, `-jN`, `CARGO_BUILD_JOBS=N`, `/m:N`, `--max-workers=N`, `pytest -n N`; `make -j`, `ninja -j 0`, `/m`, `-n auto` mean every core; cargo's `-j -N` every core but N), else the tool's default (every core; `make` 1). `cargo test` takes at least as many cores as test threads. A user rule may give `demand` (`{"cpu": 4, "ram": 2048}`, numbers or `"all"`); without it each of its resources is taken whole, as in 0.3. A line with several commands takes the larger amount per resource.
+**Demand.** Each built-in rule has a prior *(estimates)*: `cargo build/test` `j` cores, `1024 + 768·j` MiB, disk load 30; `make`/`ninja`/`cmake --build` `j`, `512 + 512·j`, 30; `dotnet`/`msbuild` `j`, `1024 + 512·j`, 30; `gradle`/`mvn` `j`, 4096, 30; `go test ./...` `j`, `1024 + 256·j`, 30; npm build/test 2 cores, 2048, 20; `pytest` 1 core (`-n N`: N), 1024, 20; benchmarks and load generators the whole cpu and 1024 MiB; `stress` cpu and ram whole; training 2 cores, 4096 MiB, GPU compute 100 and VRAM whole; `vllm serve`/`docker --gpus` the same with compute 60; `llama-bench` and `nvidia-smi` clocks the whole GPU; emulators 4 cores, 4096 MiB and the device; flashing the device; bulk copies, archives, `git clone`, `docker build` disk load 80; `fio`, `diskspd`, `dd` the whole disk. `j` is the build tool's own flag (`-j N`, `--jobs N`, `-jN`, `CARGO_BUILD_JOBS=N`, `/m:N`, `--max-workers=N`, `pytest -n N`; `make -j`, `ninja -j 0`, `/m`, `-n auto` mean every core; cargo's `-j -N` every core but N), else the tool's default (every core; `make` 1). `cargo test` takes at least as many cores as test threads. A user rule may give `demand` (`{"cpu": 4, "ram": 2048}`, numbers or `"all"`); without it each of its resources is taken whole, as in 0.3. A line with several commands takes the larger amount per resource.
 
 **The tool.** `hardware_lock acquire` with resource names only takes the **default share**: cpu 1 core, ram and vram 25 %, GPU compute 50 %, disk load 25 %, a device whole (`defaultShares` changes them). `amounts` gives exact figures (`{"cpu": 4, "ram": 8192}` or `"all"`), `exclusive: true` takes every named resource whole, as 0.3 did. Answers carry `granted`, `capacity`, and when refused the holders with their amounts and, for a build, `fitsWith` (a job count that fits now).
 
@@ -69,6 +69,14 @@ A resource whose capacity is not detected (no `nvidia-smi`, an unknown OS) falls
 **adjustJobs** (off by default). On, a `cargo`, `make`, `ninja` or `cmake --build` build with no job count is rewritten to the largest count that fits now (`export CARGO_BUILD_JOBS=K;` / `$env:CARGO_BUILD_JOBS='K';`, `-jK`, `--parallel K`); never with a count given, several builds, or unbalanced quotes. The permission prompt sees the rewritten command, so an allow rule such as `Bash(cargo build:*)` may no longer match. Off, a refusal suggests a `-j` that fits.
 
 **On disk**, under the lock root: `v2/guard/` (the ledger guard, stale after 10 s), `v2/leases/<owner>-<ms>-<rand>/lease.json` (built in `v2/tmp/` and committed by renaming the directory), `v2/samples.json`, `v2/profiles.json`. While a lease holds a resource, its 0.3 lock directory `locks/<id>` holds a **bridge** record (`sessionId: hardware-lock-v2`, label `shared leases (0.4)`), so 0.3 sessions see it held; a lease on GPU 0 bridges both `gpu` and `vram`. Leases heartbeat every 30 s and are reclaimed after 2 minutes without one. See the [lease contract](docs/lease-contract.md) for the schema and lock root rules.
+
+## Nearly full disks
+
+A Cargo build or test run (`cargo build`, `cargo test`) is refused when the volume of its target folder has less free space than `minFreeDiskGiB` (30), or less than 10 percent of a volume under 300 GB when that is smaller. The refusal names the volume, its free space and the limit; nothing is taken or queued, since waiting frees nothing, and in `warn` mode the command runs with a note.
+
+Checked is the folder `--target-dir` names, else `CARGO_TARGET_DIR` as the line or the session's environment sets it, else the folder the build runs in, where the line holds only `cd`, `CARGO_TARGET_DIR` settings and Cargo commands up to the build. Nothing else is refused (no other build tool, `docker build`, copy or archive, and no line with another program, shell or variable before the build, `--manifest-path`, `--config` or `cargo clean`). Nothing is refused either when the target folder or a parent of it is a link or junction, or, with neither `--target-dir` nor `CARGO_TARGET_DIR`, when a Cargo config file of the project's folders or of `CARGO_HOME` names a target folder or cannot be read.
+
+Free space is one query of the file system (`df -kP`, or .NET `DriveInfo` on Windows); when it cannot be read, nothing is refused and `status` says `unknown`. With `lockBuilds` `off` builds are not checked.
 
 ## External holders
 
@@ -102,14 +110,15 @@ Set in the plugin's settings.
 | `capacity` | empty | JSON object replacing detected capacities: `{"cpu": 12, "ram": 24576, "disk-2": 100, "gpu": 100}`. |
 | `defaultShares` | empty | JSON object with `cpu` (cores) and `ram`, `vram`, `gpu`, `disk` (percent): the share of a names-only acquire. Default cpu 1, ram 25, vram 25, gpu 50, disk 25. |
 | `adjustJobs` | `off` | `on`: rewrite builds without a job count to the count that fits (see above). |
+| `minFreeDiskGiB` | `30` | Free space a disk must keep for a Cargo build (see "Nearly full disks"). `0`: no check. |
 | `diskMaxUtil` | `95` | Lease mode: the disk load ceiling, percent. |
 | `gpuMaxUtil` | `100` | Lease mode: the GPU compute ceiling, percent. |
 | `cpuMaxUtil` | `100` | Lease mode: the CPU ceiling, percent of the logical cores. |
 | `cpuMarginCores` | `0.5` | Lease mode: busy cores of outside use treated as noise by the CPU live clause. |
 | `learn` | `on` | Lease mode: learn workload profiles from measurements. |
-| `minFreeRamPercent` | `10` | Lease mode: RAM kept free by admission (enforced). Mutex mode: note when less RAM than this is free. |
-| `minFreeVramMiB` | `1024` | Lease mode: VRAM kept free on each GPU (enforced). Mutex mode: note when the fullest GPU has less memory free. |
-| `maxCpuPercent` | `90` | Mutex mode load check: note when the CPU is busier than this. |
+| `minFreeRamPercent` | `10` | Note when less RAM than this is free. Lease mode also keeps it free by admission (enforced). |
+| `minFreeVramMiB` | `1024` | Note when the fullest GPU has less memory free than this. Lease mode also keeps it free on each GPU by admission (enforced). |
+| `maxCpuPercent` | `90` | Load check: note when the CPU is busier than this. |
 
 ## The locks pane
 
@@ -124,6 +133,41 @@ Set in the plugin's settings.
 
 It reads the lock folder every 5 seconds while open and right after this session takes or frees a lock, and stops when closed. Subagent names are written into the lock and waiter records, so another session's pane names your subagents too (records from 0.2.x sessions show the agent id instead).
 
+## "I'm using the PC"
+
+A switch for the person at the machine. While it is on, in every session on the machine at once:
+
+- **One heavy job at a time.** A build, test suite, benchmark, copy or tool lease is admitted only when no other job holds a lease. Jobs that were running when the switch went on go on; the next one waits for them all. What an owner keeps with the tool, or a reservation made for it, does not block its own commands, and the record of an outside program (see "External holders") does not count. A refusal names the job that has had the place longest, its session, how long it has run, and that the person can clear a stuck one with `/hwlock break`.
+- **On a core limit** (4 unless set). The cpu counts as that many cores, so a job is sized to at most that. The switch only ever lowers what a command would use, and a command whose own flags ask for more (`-j 8`, `-j` alone, `--test-threads=16`) is refused and told the count that fits. The plugin does not pin processes to cores, so what the limit does to a command depends on its tool:
+
+  | Tool | With the switch on |
+  | ---- | ------------------ |
+  | cargo (`build`, `test`, ...), ninja | **Lowered.** With no job count these use every core, so the command is run at the count admitted (`CARGO_BUILD_JOBS`, `-jN`), whatever `adjustJobs` says. A `cargo test` that names no test threads also gets `RUST_TEST_THREADS` set to the limit, unless the environment already has one. |
+  | make, `cmake --build`, ctest, msbuild, maven, pytest | **Left as written, one at a time.** With no count these run one job, or pass none on, so a count from the plugin would raise them. |
+  | dotnet, gradle, `go test`, npm scripts | **Left as written, one at a time.** These choose their own parallelism and the plugin has no count to set: such a job can use more cores than the limit while it runs. |
+
+  A line with several builds, or with unbalanced quotes, is never rewritten. With `adjustJobs` on, that option still sizes make and `cmake --build` as it does without the switch, within the limit.
+- **No graphics card lease** (unless allowed): every command and tool acquire that needs `gpu` or `vram` is refused. A program already using the card is not stopped.
+
+Every refusal while it is on says that the owner is using the PC, for how long, and the limits; the refused job is queued as usual and has its turn when the limits allow it or the switch goes off. Light commands are never held: only what would take a lock is checked.
+
+A job the switch bars whatever else runs (it needs the graphics card, or asks for more jobs than the limit) waits in line without claiming anything: no capacity is held back for it and no reservation is made for it, so it never stands in the way of a job that may run. When the switch goes off, or its limits change so that the job may run, it is an ordinary waiter again: its session finds out at its next look at the queue, within 15 seconds, and is then served in its turn. Nothing is pushed to waiting sessions at the moment the switch is turned.
+
+**Where it is.** The switch has a pane of its own, separate from the locks pane, so it can stay up while the locks pane is closed:
+
+- On the desktop app it opens by itself at the start of a session as a **widget** (the small form of a minimized pane, which the app anchors at an edge of the chat area or in the session rail): `PC free` or `PC in use` with the minutes, the limits in one line, and one button, `I'm using the PC` or `I'm done`. Expanded, the pane is the same state in full sentences and the one button. If a click on the small form expands the pane instead of pressing the button, the button of the expanded pane does it. It is opened without the keyboard and never takes focus.
+- On other surfaces nothing opens unasked; `/hwlock busy widget` opens it as an ordinary pane.
+- Closed by the person, it stays closed in later sessions too, and turning the switch does not bring it back; `/hwlock busy widget` does.
+- While the switch is on, the line under the prompt says so (`Owner is using the PC: 1 job · 4 cores · no GPU`), beside the lock text when there is one. A switch turned in another session shows within 15 seconds.
+
+**The command.** `/hwlock busy` (or `busy status`) says what the switch is; `busy on` and `busy off` turn it; `busy on cores=2 gpu=allow` sets the limits (`cores=N`, `gpu=block` or `gpu=allow`), which are kept until set again; `busy widget` brings the widget back. The button asks for what its label says: `I'm using the PC` turns it on and `I'm done` turns it off, whatever another window did meanwhile, and a change made in two windows at once keeps both.
+
+**Who can turn it.** The model is offered no way to turn the switch: the tool has no action for it, and the command changes nothing unless the engine stamped the prompt as the person's own (`composer`, the terminal; `bridge`, Remote Control; `sdk`, an SDK host's turn). The host's types define `sdk` as the turn of `claude -p` or the Agent SDK, which is how a prompt typed in the desktop app arrives and also how a program's message to a session arrives, and the plugin cannot tell the two apart. So from `sdk` the switch can be turned on and its limits tightened, but not turned off or loosened: that takes the widget's button, a prompt typed at the terminal, or Remote Control. In the desktop app, `I'm done` is the button. As with `/hwlock break`, this is a guard, not a wall: the record is a plain file, and anything that can write the lock folder can change it.
+
+**The record.** One file, `<lock folder>/owner-busy.json`, replaced by renaming a finished temp file onto it and read again at every admission, so it binds every session and outlives restarts. A file that cannot be understood counts as **off**: each session says so once in a toast, `busy status` and the pane say so, and `busy on` or `busy off` writes it anew.
+
+**Mutex mode.** With `lockModel` `mutex` the switch is **not enforced**: that model has no amounts to limit. The command, the pane and the line under the prompt say so in such a session; sessions in lease mode obey the same record.
+
 ## The command
 
 `/hwlock` with:
@@ -132,6 +176,7 @@ It reads the lock folder every 5 seconds while open and right after this session
 - `pane`: opens the live [locks pane](#the-locks-pane).
 - `release [resources]`: releases this session's locks.
 - `profiles [reset [class|baseline]]`: the learned profiles (lease mode), or clears them or the outside baselines.
+- `busy [on [cores=N] [gpu=block|allow] | off | status | widget]`: the owner's switch (see ["I'm using the PC"](#im-using-the-pc)).
 - `break [resources]`: in lease mode renames the leases on those resources away (their bridges follow); force-clears locks held by other sessions (all of them with no argument). A user-only escape hatch for a holder you know is wedged; the holder is told on its next heartbeat that it lost the lock. It is refused unless it came from the person's own prompt: the terminal (`composer`), Remote Control (`bridge`) or an SDK host such as the desktop app (`sdk`).
 
 ## How it works (mutex mode, and the 0.3 locks lease mode bridges)
@@ -149,9 +194,9 @@ A 0.1.x lock (`~/.claude/hardware-lock/lock`) that is live (fresh heartbeat) cou
 ## Limits
 
 - **Classification is heuristic.** It reads the command text, so a heavy job behind a script (`./run.sh`) or an alias is not seen, and a harmless command that names a tool outside quotes (`echo hyperfine`) can still take a lock. Scripts and tools match only when run, not when installed or read. A command with an unclosed quote or heredoc is read as written. Tune `resourcePatterns`, or set `enforce` to `warn`.
-- **Per-disk resolution is a heuristic too.** The disk comes from absolute paths in the command or the working directory: relative paths inside a command resolve against the working directory only when no absolute path is present, a path in a variable or a network share is not resolved (that job is not disk-locked), and RAID, spanned or mapped volumes are treated by what the OS reports. Without detection every disk job shares one lock.
-- **The load check is advisory.** It reads free RAM, CPU load and `nvidia-smi` free VRAM, cached 10 seconds, and only adds a note; it never refuses a job, and disk activity is not measured. CPU load on Linux is the 1-minute load average over the CPU count.
-- **Builds contend.** With `lockBuilds` on, two builds of one project (or of two projects on one disk) take turns; set it to `off` if that is too much, or exempt a command in `resourcePatterns`.
+- **Per-disk resolution is a heuristic too.** The disk comes from absolute paths in the command or the working directory: relative paths inside a command resolve against the working directory only when no absolute path is present, a path in a variable is not resolved (that job is not disk-locked), and RAID, spanned or mapped volumes are treated by what the OS reports. Without detection every disk job shares one lock.
+- **The load check is advisory.** It reads free RAM, CPU load and `nvidia-smi` free VRAM, cached 60 seconds, and only adds a note; it never refuses a job, and disk activity is not measured. CPU load on Linux is the 1-minute load average over the CPU count.
+- **Builds contend.** With `lockBuilds` on, in mutex mode two builds of one project (or of two projects on one disk) take turns. In lease mode they do so only when their demands exceed capacity; a build with no job count takes the tool's default (every core; `make` 1). Set `lockBuilds` to `off` if that is too much, or exempt a command in `resourcePatterns`.
 - **Cooperative.** The locks stop sessions that run the mod; a process started by hand, or in a session without it, is not stopped.
 - **Machine-wide means one user account.** Sessions of other accounts have other home folders.
 - **No time limit on a live holder.** A holder that keeps heartbeating keeps its locks past their expected end; `/hwlock break` is the way out.
@@ -206,6 +251,11 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `guard.ts` | The shell guard on Bash and PowerShell calls. |
 | `lifecycle.ts` | Register reset and options, session start and end, turns, the pane's buttons. |
 | `pane.tsx` | Drawing the locks pane. |
+| `ownerbusy.ts` | The owner's switch: its record on disk (read, atomic write) and its words. |
+| `busygate.ts` | Lease mode: what the switch changes in an admission (core limit, graphics card, one job at a time). Pure. |
+| `busylive.ts` | The switch in this session: reading it, turning it, its widget's opening and closing. |
+| `busypane.tsx` | Drawing the switch's pane (widget and expanded). |
+| `busycommand.ts` | `/hwlock busy`. |
 | `resources.ts` | Public boundary of `rules.ts` (command classification), `disks.ts` (paths, disks, resource names) and `readings.ts` (load readings and the load check). |
 | `logic.ts` | Paths and commands of the lock folder, staleness, queue order, the texts the model reads. |
 | `records.ts` | Owner, waiter and lease records and their parsers. |
@@ -213,6 +263,7 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `jobs.ts` | The parallelism a build command gives in its own flags. |
 | `ledger.ts` | Lease mode: the ledger's sums, the fit of a request under the ledger and live clauses, the outside baseline. |
 | `ledgerguard.ts` | Lease mode: the machine-wide ledger guard (`v2/guard`) and the `v2/` layout. |
+| `external.ts` | Lease mode: external holders (`v2/external/<id>.json`): reading and checking the records, whether their process still runs, reclaiming them. |
 | `leasefs.ts` | Lease mode: leases on disk (commit by rename, settled reads, reclaim, heartbeat record, sweep). |
 | `admitcore.ts` | Lease mode: one admission's serial step inside the guard (scan, decide, commit, recheck). |
 | `bridge.ts` | Lease mode: bridge records in the 0.3 lock directories while leases hold a resource. |

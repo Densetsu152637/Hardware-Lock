@@ -18,6 +18,9 @@ import { scanLeases } from './leasefs'
 import { v2Of } from './ledgerguard'
 import { fits, ledgerUsed } from './ledger'
 import { claimsOf, waiterRequest } from './queueclaims'
+import { busyRule } from './busylive'
+import { barredWaiter } from './busygate'
+import type { BusySwitch } from './ownerbusy'
 import { acquireSetNow, claimsByAge, servable } from './acquire-set'
 import type { SetResult } from './acquire-set'
 import { holdKey, serial, waiterSerial } from './state'
@@ -29,10 +32,10 @@ import type { Ctx, Look, Wait } from './state'
 const RESERVE_GUARD_MS = 4_000
 
 /** What an owner queues for: the set, and the label and reason the others read. */
-export type QueueAsk = { who: Who; ids: string[]; hardware: string; reason: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount> }
+export type QueueAsk = { who: Who; ids: string[]; hardware: string; reason: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number }
 
-/** One poll's look at the locks: their layout and time, the waiting list read, and the live 0.1.x holder if any. */
-type Round = Look & { all: readonly Waiter[]; legacy: Owner | null }
+/** One poll's look at the locks: their layout and time, the waiting list read, the live 0.1.x holder if any, and (lease mode) the owner's switch while it is on. */
+type Round = Look & { all: readonly Waiter[]; legacy: Owner | null; busy: BusySwitch | null }
 
 /** When the owner `key` registered in the waiting list on disk; `look.now` when it is not there or the list cannot be read. */
 async function registeredOnDisk($: EngineInterface, look: Look, key: string): Promise<number> {
@@ -50,7 +53,7 @@ async function queueOwner(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk)
   const key = ownerKeyOf(who)
   const registeredAt = c.s.waits.get(key)?.registeredAt ?? (await registeredOnDisk($, look, key))
   // Read the line again after the awaits: a queueing of the same owner meanwhile keeps its place.
-  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}) }
+  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}), ...(ask.jobs !== undefined ? { jobs: ask.jobs } : {}) }
   c.s.waits.set(key, wait)
   startPoll(c, $)
   setStatus(c, $)
@@ -155,13 +158,18 @@ async function leaseWaitFits(c: Ctx, $: EngineInterface, round: Round, key: stri
   const inputs = await liveFor(c, $, v2Of(round.l), allIds, allCaps).catch(() => null)
   const live = inputs ? inputs.live : {} // a resource still waiting for a reading has none: judged on the ledger alone
   const sampled = ledgerUsed(scan.active.map(e => e.lease).filter(x => (inputs?.leaseIds ?? []).includes(x.leaseId)), caps, [])
-  const claims = claimsOf({ waiters: round.all, me: key, ids: wait.resources, now: round.now, used, caps: allCaps, exempt, live, sampled, leases: scan.active.map(e => e.lease) })
+  // A waiter the owner's switch bars is not ahead of anybody: it claims nothing while it is barred.
+  const sw = round.busy
+  const ahead = sw ? round.all.filter(w => !barredWaiter(sw, w)) : round.all
+  const claims = claimsOf({ waiters: ahead, me: key, ids: wait.resources, now: round.now, used, caps: allCaps, exempt, live, sampled, leases: scan.active.map(e => e.lease) })
   return fits({ req: waiterRequest(waiterRecord(wait, round.now), caps), used, claimed: claims.claimed, caps, live: {} }).ok
 }
 
 /** One lease-mode poll for one wait: when its demand fits behind the waiters ahead, a reservation lease is committed for it under the guard (F8), and it is told. */
 async function pollLeaseWait(c: Ctx, $: EngineInterface, round: Round, key: string, wait: Wait) {
   const { l, now } = round
+  // Barred by the owner's switch: no reservation is made for it; it stays in line and is looked at again at the next poll.
+  if (round.busy && barredWaiter(round.busy, wait)) { await touchWaiter(c, $, l, key, wait, now); return }
   if (round.legacy !== null || !(await leaseWaitFits(c, $, round, key, wait))) { await touchWaiter(c, $, l, key, wait, now); return }
   if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) { await dequeue(c, $, l, key, wait); return }
   const got = await reserveLease(c, $, {
@@ -189,7 +197,7 @@ async function pollOnce(c: Ctx, $: EngineInterface) {
     tick(c, now)
     const list = await readWaitersSettled($, l, now)
     if (list.kind === 'failed') return // the list cannot be read now: nobody is taken out of line; the next poll looks again
-    const round: Round = { l, now, all: list.waiters, legacy: await legacyHolder(c, $, l) }
+    const round: Round = { l, now, all: list.waiters, legacy: await legacyHolder(c, $, l), busy: c.cfg.lockModel === 'leases' ? (await busyRule(c, $))?.sw ?? null : null }
     for (const [key, wait] of [...c.s.waits]) {
       if (c.generation !== gen) return
       if (c.cfg.lockModel === 'leases') await pollLeaseWait(c, $, round, key, wait)

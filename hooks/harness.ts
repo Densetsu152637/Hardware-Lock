@@ -21,6 +21,8 @@ export type World = {
   clock: ReturnType<typeof mock.clock>
   session: ReturnType<typeof mock.session>
   files: Map<string, string>
+  /** Folders that are links or junctions. */
+  links: Set<string>
   dirs: Map<string, number>
   /** Every argv the mod ran, in order, as a joined string. */
   ran: string[]
@@ -38,6 +40,8 @@ export type World = {
   sent: Array<{ to: unknown; text: string }>
   submitted: string[]
   toasts: string[]
+  /** Every pane the mod opened, in order: its id and the seat and keyboard it asked for. */
+  opened?: Array<{ id: string; placement?: string; focus?: boolean }>
   statuses: Array<string | undefined>
   /** Runs just before the mod's `mkdir` of the lock, once: a rival session creating the lock first. */
   beforeMkdir?: () => void
@@ -68,7 +72,7 @@ export type World = {
   /** The session's directory. */
   cwd: string
   /** What the commands that read the machine answer; null is a failed command. */
-  answers: { disks: string | null; readings: string | null; nvidia: string | null; lsblk: string | null; nproc: string; machine: string | null; gpus: string | null; /** Lease mode: the raw disk sample answers, used in turn (the last one stays); null: memory only. */ perf: string[] | null }
+  answers: { disks: string | null; readings: string | null; nvidia: string | null; lsblk: string | null; nproc: string; machine: string | null; gpus: string | null; /** Free space per volume (PowerShell JSON, or `df -kP` text); null: unreadable. */ free: string | null; /** Lease mode: the raw disk sample answers, used in turn (the last one stays); null: memory only. */ perf: string[] | null }
 }
 
 export const DISKS_JSON = JSON.stringify([
@@ -98,7 +102,7 @@ const parentsOf = (p: string): string[] => {
   return out
 }
 
-export type Options = { home?: string; start?: boolean; toolName?: string; lockRoot?: string; cwd?: string }
+export type Options = { home?: string; start?: boolean; toolName?: string; lockRoot?: string; cwd?: string; env?: Record<string, string> }
 
 export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World> => {
   const home = opts.home ?? HOME_WIN
@@ -107,16 +111,16 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   mock.store(on)
   const root = opts.lockRoot ? norm(opts.lockRoot) : `${norm(home)}/.claude/hardware-lock`
   const w: World = {
-    clock, session, files: new Map(), dirs: new Map(), ran: [], sent: [], agents: [], slowProcess: 0, pids: new Set(), pidImages: new Map(), pidStarts: new Map(), pidCheckFails: false, submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
+    clock, session, files: new Map(), dirs: new Map(), links: new Set(), ran: [], sent: [], agents: [], slowProcess: 0, pids: new Set(), pidImages: new Map(), pidStarts: new Map(), pidCheckFails: false, submitted: [], toasts: [], statuses: [], failMoves: 0, failOwnerMoves: 0, stall: false,
     root, locks: `${root}/locks`, lock: `${root}/locks/cpu`, owner: `${root}/locks/cpu/owner.json`, waiters: `${root}/waiters`,
     cwd: opts.cwd ?? (home.includes('\\') ? 'C:/Projects/app' : '/home/me/app'),
-    answers: { disks: DISKS_JSON, readings: READINGS_OK, nvidia: null, lsblk: null, nproc: '8', machine: MACHINE_OK, gpus: null, perf: null },
+    answers: { disks: DISKS_JSON, readings: READINGS_OK, nvidia: null, lsblk: null, nproc: '8', machine: MACHINE_OK, gpus: null, free: null, perf: null },
   }
   const mkdirs = (p: string) => { for (const d of [p, ...parentsOf(p)]) if (!w.dirs.has(d)) w.dirs.set(d, clock.now()) }
   const touch = (d: string | undefined) => { if (d && w.dirs.has(d)) w.dirs.set(d, clock.now()) }
   const under = (p: string) => (k: string) => k === p || k.startsWith(`${p}/`)
 
-  mock.env(on, home.includes('\\') ? { USERPROFILE: home } : { HOME: home })
+  mock.env(on, { ...(home.includes('\\') ? { USERPROFILE: home } : { HOME: home }), ...opts.env })
   on('session.id', async () => { if (w.stall) await clock.sleep(10 * MIN); return { value: SID } as never })
   on('session.start', async () => ({ cwd: '/repo' }) as never)
   on('session.send', (_$, e) => { w.sent.push({ to: e.to, text: e.text }); return { isDelivered: true } as never })
@@ -128,7 +132,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
   on('ui.toast', (_$, e) => { w.toasts.push(e.text); return { value: undefined } as never })
   on('ui.status', (_$, e) => { w.statuses.push(e.text); return { value: undefined } as never })
-  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('ui.open', (_$, e) => { (w.opened ??= []).push({ id: e.id, placement: e.placement, focus: e.focus }); return { value: { isPlaced: true } } as never })
   on('ui.panes', () => ({ value: [] }) as never)
   on('prompt.submit', (_$, e) => {
     if (e.origin.kind === 'plugin') w.submitted.push(e.text)
@@ -156,6 +160,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   })
   on('fs.stat', (_$, e) => {
     const p = norm(e.path)
+    if (w.links.has(p)) return { value: { kind: 'dir', size: 0, mtimeMs: clock.now(), isLink: true } } as never
     if (w.dirs.has(p)) return { value: { kind: 'dir', size: 0, mtimeMs: w.dirs.get(p), isLink: false } } as never
     if (w.files.has(p)) return { value: { kind: 'file', size: (w.files.get(p) ?? '').length, mtimeMs: clock.now(), isLink: false } } as never
     throw new Error(`ENOENT ${e.path}`)
@@ -193,7 +198,8 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
       return answered(`${image.replace(/\.exe$/, '')} ${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}
 `)
     }
-    if (argv[0] === 'powershell') return answered(joined.includes('Get-PhysicalDisk') ? w.answers.disks : joined.includes('NumberOfLogicalProcessors') ? w.answers.machine : joined.includes('PerfDisk') ? (w.perfAt ? w.perfAt(clock.now()) : w.answers.perf ? (w.answers.perf.length > 1 ? w.answers.perf.shift() ?? null : w.answers.perf[0] ?? null) : w.answers.readings) : joined.includes('Win32_OperatingSystem') ? w.answers.readings : null)
+    if (argv[0] === 'df') return answered(w.answers.free)
+    if (argv[0] === 'powershell') return answered(joined.includes('DriveInfo') ? w.answers.free : joined.includes('Get-PhysicalDisk') ? w.answers.disks : joined.includes('NumberOfLogicalProcessors') ? w.answers.machine : joined.includes('PerfDisk') ? (w.perfAt ? w.perfAt(clock.now()) : w.answers.perf ? (w.answers.perf.length > 1 ? w.answers.perf.shift() ?? null : w.answers.perf[0] ?? null) : w.answers.readings) : joined.includes('Win32_OperatingSystem') ? w.answers.readings : null)
     if (argv[0] === 'nvidia-smi') return answered(joined.includes('index,utilization.gpu') ? w.answers.gpus : w.answers.nvidia)
     if (argv[0] === 'lsblk') return answered(w.answers.lsblk)
     if (argv[0] === 'nproc') return answered(w.answers.nproc)

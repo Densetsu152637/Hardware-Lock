@@ -8,7 +8,9 @@ import { fieldsOf } from './io'
 import { layout, resLayout, snapshot } from './lockfs'
 import { holderOf, legacyHolder, sameOwner, staleNow, tick } from './judge'
 import { readWaiters } from './waiterfs'
-import { labelOf, readNow, validIds } from './probes'
+import { labelOf, readNow, sessionCwd, validIds } from './probes'
+import { volumeView, volumesOf } from './freespace'
+import { NET_DISK_ID } from './disks'
 import { leaseRows } from './leasestatus'
 import type { LeaseRow } from './leasestatus'
 import { ownerOfLease } from './leaseviews'
@@ -104,7 +106,9 @@ export async function statusOf(c: Ctx, $: EngineInterface, who: Who) {
     rows.push({ id, label: labelOf(c, id), holder, isStale: staleNow(c, snap, now), waiters: queueOf(all.filter(w => w.resources.includes(id)), now), ...(lease ? { lease } : {}) })
   }
   const readings = await readNow(c, $, l, ['cpu', 'ram', 'gpu', 'vram'])
-  return { l, now, rows, legacy, readings, who }
+  const mounted = c.s.disks.filter(d => d.id !== NET_DISK_ID).flatMap(d => (l.isWindows ? d.letters.map(x => `${x}:/`) : d.mounts))
+  const volumes = await volumesOf($, l.isWindows, mounted.length > 0 ? mounted : [await sessionCwd(c, $)])
+  return { l, now, rows, legacy, readings, volumes, who }
 }
 
 /** One resource row of the status answer. */
@@ -163,5 +167,6 @@ export async function statusAnswer(c: Ctx, $: EngineInterface, who: Who): Promis
     legacyLock: st.legacy ? holderView('all', st.legacy, st.now) : undefined,
     disks: c.s.disks.map(d => ({ id: d.id, label: d.label })), disksDetected: !c.s.disksFailed,
     load: readingsLine(st.readings),
+    freeSpace: st.volumes.map(v => volumeView(v, c.cfg.minFreeDiskGiB)),
   })
 }

@@ -22,12 +22,17 @@ import { liveFor, startSampler } from './sampler'
 import { planOf } from './plan'
 import { readProfiles } from './profilesio'
 import { seekPenalized } from './seek'
+import { busyRule } from './busylive'
+import { barredBy, barredWaiter, busyCaps, isOwners, placeTaken } from './busygate'
+import type { BusyRule } from './busygate'
+import { capacityIn } from './capacity'
 import type { Plan, Want } from './plan'
 import type { Capacity } from './capacity'
 import type { Ctx } from './state'
 
 // One admission in lease mode (docs/semaphores.md section 7): outside the guard, the 0.1.x lock, the capacities, fresh
 // readings, the 0.3 locks and the absent bridges; then the serial step decides against the ledger and the live clause.
+// The owner's switch (busygate.ts) is read first: while it is on it narrows the cpu and refuses by its own rules.
 
 /** What an admission asks: the owner, the resource ids its job needs, what it wants of them, the lease's fields, the deadline and a lease it replaces. */
 export type AdmitAsk = {
@@ -40,9 +45,9 @@ export type AdmitAsk = {
 export type AdmitResult =
   | { ok: true; name: string; lease: Lease; bridges: BridgeRef[]; ledgerOnly: string[] }
   /** Refused: the shortfalls, the leases active then (holders), and 0.3 or 0.1 locks that refused it. */
-  | { ok: false; kind: 'refused'; short: Shortfall[]; active: Lease[]; locks: LockHeld[]; caps: Record<string, Capacity>; fitsWith?: number; asked: Record<string, Amount>; claimants?: Record<string, Waiter> }
+  | { ok: false; kind: 'refused'; short: Shortfall[]; active: Lease[]; locks: LockHeld[]; caps: Record<string, Capacity>; fitsWith?: number; asked: Record<string, Amount>; claimants?: Record<string, Waiter>; /** The owner's switch is on: what every refusal then says. */ ownerBusy?: string }
   /** Not decided now: no guard in time, a lease unreadable, or a reading missing; the owner may queue. */
-  | { ok: false; kind: 'busy'; why: string; waiting?: string[]; asked?: Record<string, Amount> }
+  | { ok: false; kind: 'busy'; why: string; waiting?: string[]; asked?: Record<string, Amount>; ownerBusy?: string }
 
 /** The live 0.3 locks (not bridges) on `ids`: each counts as the whole resource. */
 async function lockedByOld(c: Ctx, $: EngineInterface, l: Layout, ids: readonly string[], now: number): Promise<{ id: string; holder: Owner }[]> {
@@ -106,33 +111,39 @@ const answerOf = (step: StepResult, plan: Plan, caps: Record<string, Capacity>, 
   if (step.kind === 'busy') return { ok: false, kind: 'busy', why: step.why, asked }
   if (step.kind === 'locked') return { ok: false, kind: 'refused', short: [], active: [], locks: step.held, caps, asked }
   const active = step.active.map(e => e.lease)
-  return { ok: false, kind: 'refused', short: step.short, active, locks, caps, asked, claimants, fitsWith: fitsWithOf(plan, ledgerUsed(active, caps, locks.map(x => x.id)), caps) }
+  return { ok: false, kind: 'refused', short: step.short, active, locks, caps, asked, claimants, fitsWith: isOwners(step.short) ? undefined : fitsWithOf(plan, ledgerUsed(active, caps, locks.map(x => x.id)), caps) }
 }
 
 /**
  * Admits a lease for `ask` (docs/semaphores.md section 7, steps 1-9): a live 0.1.x lock refuses everything; the ledger
  * and live clauses decide inside the guard, where the readings' age is judged again at decision time: one older than
  * READING_GATE_MS grants nothing, and the admission resamples outside the guard and tries again while the deadline
- * allows. The 0.3 locks of its resources are bridged. Never throws.
+ * allows. The 0.3 locks of its resources are bridged. The owner's switch is read once, here: while it is on the cpu is
+ * its core limit, a graphics card lease and a second heavy job are refused, and every refusal carries `ownerBusy`.
+ * Never throws.
  */
 export async function admit(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk): Promise<AdmitResult> {
+  const busy = await busyRule(c, $)
   for (;;) {
-    const res = await admitOnce(c, $, l, ask)
-    if (res.ok || res.kind !== 'busy' || res.why !== STALE_READING || res.waiting || (await $.clock.now()) >= ask.deadline) return res
+    const res = await admitOnce(c, $, l, ask, busy)
+    if (res.ok || res.kind !== 'busy' || res.why !== STALE_READING || res.waiting || (await $.clock.now()) >= ask.deadline) return res.ok || !busy ? res : { ...res, ownerBusy: busy.note }
   }
 }
 
 /** One attempt of `admit`: readings, locks and bridges outside the guard, then the serial step. */
-async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk): Promise<AdmitResult> {
+async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, busy: BusyRule | null): Promise<AdmitResult> {
   const v = v2Of(l)
   const now = await $.clock.now()
   await sweepV2($, v, now)
-  const caps = await capacitiesFor(c, $, l, ask.ids)
+  const machine = await capacitiesFor(c, $, l, ask.ids)
+  const caps = busyCaps(machine, busy)
   startSampler(c, $, v, caps)
   const profiles = c.cfg.learn ? await readProfiles($, v) : undefined
   const plan = planOf(ask.want, ask.ids, caps, profiles)
   const legacy = await legacyHolder(c, $, l)
   if (legacy) return { ok: false, kind: 'refused', short: [], active: [], locks: plan.ids.map(id => ({ id, holder: legacy })), caps, asked: askedOf(plan) }
+  const barred = busy ? barredBy(busy.sw, ask.want, plan.ids, capacityIn(machine, 'cpu').cap) : []
+  if (barred.length > 0) return { ok: false, kind: 'refused', short: barred, active: [], locks: [], caps, asked: askedOf(plan), ...(barred.some(s => s.id === 'cpu') ? { fitsWith: fitsWithOf(plan, {}, caps) } : {}) }
   const list = await readWaitersSettled($, l, now)
   if (list.kind === 'failed') return { ok: false, kind: 'busy', why: 'the waiting list could not be read', asked: askedOf(plan) }
   // The waiters ahead are judged on their own resources too: a head refused on one the asker does not use must not claim.
@@ -145,13 +156,17 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk): 
   const bridgeIds = bridgeIdsFor(plan.ids)
   const holders = holdersText(ask.who, ask.info.hardware)
   const precreated = await precreate(c, $, l, bridgeIds, holders)
+  // A waiter the owner's switch bars claims nothing: capacity held back for it would idle for as long as the switch is on.
+  const ahead = busy ? list.waiters.filter(w => !barredWaiter(busy.sw, w)) : list.waiters
   let claimants: Record<string, Waiter> = {}
   const decide = (active: readonly Lease[], at: number): Decided => {
     if (inputs.at !== undefined && at - inputs.at > READING_GATE_MS) return { ok: false, stale: true }
+    const taken = busy ? placeTaken(ask.who, active, at) : []
+    if (taken.length > 0) return { ok: false, short: taken }
     const used = ledgerUsed(active, caps, old.map(o => o.id))
     // Only the leases the readings already saw are subtracted from a load's reading; later grants count in full.
     const sampled = ledgerUsed(active.filter(x => (inputs.leaseIds ?? []).includes(x.leaseId)), caps, [])
-    const claims = claimsOf({ waiters: list.waiters, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps: capsAll, exempt: ask.exempt ?? [], live: inputs.live, sampled, leases: active })
+    const claims = claimsOf({ waiters: ahead, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps: capsAll, exempt: ask.exempt ?? [], live: inputs.live, sampled, leases: active })
     claimants = claims.by
     const d = decideWith(seekPenalized(plan, active, c.s.disks, profiles), { used, claimed: claims.claimed, caps, live: inputs.live, sampled })
     if (!d.fit.ok || !d.req) return { ok: false, short: d.fit.ok ? [] : d.fit.short }

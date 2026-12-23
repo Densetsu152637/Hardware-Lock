@@ -24,7 +24,7 @@ export type LiveReading = {
 }
 
 /** Why a resource refused a request. */
-export type Shortfall = { id: string; reason: 'ledger' | 'live' | 'exclusive'; need: number; free: number }
+export type Shortfall = { id: string; reason: 'ledger' | 'live' | 'exclusive' | 'owner'; need: number; free: number; /** `owner`: the rule of the owner's switch that refused it, in words. */ why?: string; /** `owner`: the lease id of the job that has the machine's one place. */ holder?: string }
 
 /** Whether a request fits: yes, or the resources that refused it. */
 export type Fit = { ok: true } | { ok: false; short: Shortfall[] }
@@ -45,9 +45,6 @@ export const ledgerUsed = (leases: readonly Lease[], caps: Readonly<Record<strin
   const sums = leases.map(l => leaseUsage(l, caps)).reduce(addUsage, {})
   return { ...sums, ...Object.fromEntries(lockedWhole.map(id => [id, capacityIn(caps, id).cap])) }
 }
-
-/** The ids any of `leases` holds exclusively. */
-export const exclusiveIds = (leases: readonly Lease[]): Set<string> => new Set(leases.flatMap(l => l.exclusive))
 
 /**
  * The outside use of a measured resource, estimated (not bounded). Memory: what is used beyond the active grants, or the
