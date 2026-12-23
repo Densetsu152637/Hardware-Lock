@@ -3,13 +3,25 @@ import type { EngineInterface } from 'claude-code'
 import { reopenWidget, setBusy, syncBusy } from './busylive'
 import type { BusyChange } from './busylive'
 import { MAX_BUSY_CORES, busyFor, isCoreLimit } from './ownerbusy'
-import type { BusyRead } from './ownerbusy'
-import { TYPED_ORIGINS } from './state'
+import type { BusyRead, BusySwitch } from './ownerbusy'
+import { HAND_ORIGINS, TYPED_ORIGINS } from './state'
 import type { Ctx } from './state'
 
 // `/hwlock busy [on|off|status|widget]`: the owner's switch "I'm using the PC" from the prompt.
+//
+// Who may turn it. A prompt the engine did not stamp as typed (a notification, a peer session, a schedule) changes
+// nothing. An SDK host's turn (`sdk`) is how a prompt typed in the desktop app arrives, and also `claude -p` and a
+// message a program sends to a session: it may turn the switch on and tighten it, never turn it off or loosen it. Off
+// and looser limits take the pane's button, a prompt typed at the terminal, or Remote Control. This is a guard, not a
+// wall: the record is a plain file in the lock folder.
 
 const USAGE = 'Use /hwlock busy on, off, status or widget; on takes cores=N (1 or more) and gpu=block or gpu=allow.'
+
+const BY_HAND = 'Press the button of the widget (/hwlock busy widget shows it), or type the command at a terminal prompt or over Remote Control.'
+
+/** Whether a change would let more through than the switch as stored: more cores, or the graphics card allowed. */
+const isLooser = (change: Omit<BusyChange, 'on'>, sw: BusySwitch): boolean =>
+  (change.cores !== undefined && change.cores > sw.cores) || (change.gpuBlocked === false && sw.gpuBlocked)
 
 /** The options after `on`, or the word that is none. */
 const optionsOf = (words: readonly string[]): { ok: true; change: Omit<BusyChange, 'on'> } | { ok: false; error: string } => {
@@ -39,7 +51,8 @@ const report = (c: Ctx, got: BusyRead, now: number): string => {
 
 /**
  * Answers `/hwlock busy <words>`: status (the default) reads the switch; on and off turn it for the whole machine and
- * widget brings its widget back, each only from a prompt the person typed. Throws when the switch cannot be saved.
+ * widget brings its widget back, each only from a typed prompt; off and looser limits not from an SDK host's turn (see
+ * the top of this file). Throws when the switch cannot be saved.
  */
 export async function busyVerb(c: Ctx, $: EngineInterface, words: readonly string[], origin: string): Promise<string> {
   const [verb = 'status', ...rest] = words.map(w => w.trim()).filter(Boolean)
@@ -50,6 +63,10 @@ export async function busyVerb(c: Ctx, $: EngineInterface, words: readonly strin
   if (word === 'widget') return reopenWidget(c, $)
   const options = word === 'on' ? optionsOf(rest) : { ok: true as const, change: {} }
   if (!options.ok) return `${options.error} ${USAGE}`
+  if (!HAND_ORIGINS.has(origin)) {
+    if (word === 'off') return `/hwlock busy off is not taken from this kind of prompt, which a program can send as well as a person. ${BY_HAND}`
+    if (isLooser(options.change, (await syncBusy(c, $)).sw)) return `Limits looser than the ones set are not taken from this kind of prompt, which a program can send as well as a person. ${BY_HAND}`
+  }
   await setBusy(c, $, { on: word === 'on', ...options.change })
   return report(c, await syncBusy(c, $), await $.clock.now())
 }

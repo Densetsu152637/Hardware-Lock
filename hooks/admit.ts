@@ -23,7 +23,7 @@ import { planOf } from './plan'
 import { readProfiles } from './profilesio'
 import { seekPenalized } from './seek'
 import { busyRule } from './busylive'
-import { barredBy, busyCaps, isOwners, placeTaken } from './busygate'
+import { barredBy, barredWaiter, busyCaps, isOwners, placeTaken } from './busygate'
 import type { BusyRule } from './busygate'
 import { capacityIn } from './capacity'
 import type { Plan, Want } from './plan'
@@ -156,15 +156,17 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   const bridgeIds = bridgeIdsFor(plan.ids)
   const holders = holdersText(ask.who, ask.info.hardware)
   const precreated = await precreate(c, $, l, bridgeIds, holders)
+  // A waiter the owner's switch bars claims nothing: capacity held back for it would idle for as long as the switch is on.
+  const ahead = busy ? list.waiters.filter(w => !barredWaiter(busy.sw, w)) : list.waiters
   let claimants: Record<string, Waiter> = {}
   const decide = (active: readonly Lease[], at: number): Decided => {
     if (inputs.at !== undefined && at - inputs.at > READING_GATE_MS) return { ok: false, stale: true }
-    const taken = busy ? placeTaken(ask.who, active) : []
+    const taken = busy ? placeTaken(ask.who, active, at) : []
     if (taken.length > 0) return { ok: false, short: taken }
     const used = ledgerUsed(active, caps, old.map(o => o.id))
     // Only the leases the readings already saw are subtracted from a load's reading; later grants count in full.
     const sampled = ledgerUsed(active.filter(x => (inputs.leaseIds ?? []).includes(x.leaseId)), caps, [])
-    const claims = claimsOf({ waiters: list.waiters, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps: capsAll, exempt: ask.exempt ?? [], live: inputs.live, sampled, leases: active })
+    const claims = claimsOf({ waiters: ahead, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps: capsAll, exempt: ask.exempt ?? [], live: inputs.live, sampled, leases: active })
     claimants = claims.by
     const d = decideWith(seekPenalized(plan, active, c.s.disks, profiles), { used, claimed: claims.claimed, caps, live: inputs.live, sampled })
     if (!d.fit.ok || !d.req) return { ok: false, short: d.fit.ok ? [] : d.fit.short }

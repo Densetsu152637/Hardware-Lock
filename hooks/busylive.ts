@@ -4,9 +4,9 @@ import { POLL_MS } from './logic'
 import { TOAST_BRIEF_MS, TOAST_WARN_MS, messageOf, toast } from './io'
 import { layout } from './lockfs'
 import { setStatus } from './panelive'
-import { BUSY_PANE, BUSY_TITLE, TOGGLE_KEY, registerBusyPane, showBusy } from './busypane'
-import { busyNote, readBusy, writeBusy } from './ownerbusy'
-import type { BusyRead, BusySwitch } from './ownerbusy'
+import { BUSY_PANE, BUSY_TITLE, OFF_KEY, ON_KEY, registerBusyPane, showBusy } from './busypane'
+import { busyNote, changeBusy, readBusy } from './ownerbusy'
+import type { BusyEdit, BusyRead, BusySwitch } from './ownerbusy'
 import type { BusyRule } from './busygate'
 import { PLUGIN, minutesOf } from './state'
 import type { Ctx } from './state'
@@ -57,18 +57,18 @@ export async function busyRule(c: Ctx, $: EngineInterface): Promise<BusyRule | n
   return sw.on ? { sw, note: busyNote(sw, await $.clock.now()) } : null
 }
 
-/** Stores a change of the record and brings this session up to it. Throws when the record could not be saved. */
-async function store(c: Ctx, $: EngineInterface, change: (now: BusySwitch, at: number) => BusySwitch): Promise<BusySwitch> {
-  const l = await layout(c, $)
-  const next = change((await readBusy($, l)).sw, await $.clock.now())
-  await writeBusy($, l, next)
+/** Stores a change of the record (made again on a newer record when another window wrote meanwhile) and brings this session up to it. Throws when the record could not be saved. */
+async function store(c: Ctx, $: EngineInterface, edit: BusyEdit): Promise<BusySwitch> {
+  const next = await changeBusy($, await layout(c, $), edit)
   await syncBusy(c, $)
   return next
 }
 
 /**
- * Turns the switch for the whole machine. Turned on, it counts from now unless it was on already; a limit left out
- * stays as it was last set. Jobs that run go on: the switch only decides admissions. Throws when it could not be saved.
+ * Turns the switch for the whole machine to what `change` says, whatever it was: turned on, it counts from now unless
+ * it was on already (then nothing changes); a limit left out stays as it was last set. Jobs that run go on: the switch
+ * only decides admissions. Turned off, waiters it barred are ordinary waiters again and are served at their sessions'
+ * next look at the queue (within POLL_MS). Throws when it could not be saved.
  */
 export function setBusy(c: Ctx, $: EngineInterface, change: BusyChange): Promise<BusySwitch> {
   return store(c, $, (cur, at) => ({
@@ -113,11 +113,14 @@ export function stopBusy(c: Ctx, reason: string): void {
   c.busy.timer = null
 }
 
-/** `ui.press` on the switch's pane: its one button turns the switch, and a toast says what it is now. */
+/**
+ * `ui.press` on the switch's pane: its one button turns the switch to what its label said (its key names that: on or
+ * off), not to the opposite of whatever the record holds by then; a toast says what it is now.
+ */
 async function onToggle(c: Ctx, $: EngineInterface, e: Args<'ui.press'>[1], next: Args<'ui.press'>[2]): Promise<EventResult<'ui.press'>> {
-  if (e.element !== TOGGLE_KEY) return next(e)
+  if (e.element !== ON_KEY && e.element !== OFF_KEY) return next(e)
   try {
-    const sw = await setBusy(c, $, { on: !(await syncBusy(c, $)).sw.on })
+    const sw = await setBusy(c, $, { on: e.element === ON_KEY })
     toast($, sw.on ? 'Hardware Lock: you are using the PC. One heavy job at a time until you switch it off.' : 'Hardware Lock: the PC is free for heavy jobs again.', TOAST_BRIEF_MS)
   } catch (err) { toast($, `Hardware Lock could not turn the switch (${messageOf(err)}).`, TOAST_WARN_MS) }
   return { element: e.element }

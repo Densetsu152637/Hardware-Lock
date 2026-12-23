@@ -4,14 +4,17 @@ import { capacityIn } from './capacity'
 import type { Capacity } from './capacity'
 import type { Shortfall } from './ledger'
 import { kindOfId } from './demand'
+import type { RuleDemand } from './demand'
 import { jobsCount } from './jobs'
 import type { Want } from './plan'
-import { GPU_REFUSED, ONE_AT_A_TIME } from './ownerbusy'
+import { choosableDemand } from './adjust'
+import { GPU_REFUSED, ONE_AT_A_TIME, busyFor } from './ownerbusy'
 import type { BusySwitch } from './ownerbusy'
 
 // What the owner's switch changes in an admission while it is on (lease mode): the cpu capacity is the core limit, a
 // graphics card lease and a build that asks for more jobs than the limit are refused, and one heavy job runs at a
-// time. Pure: admit.ts reads the switch and applies these.
+// time. A waiter it bars claims nothing and is given no reservation until the switch lets it run. The switch only ever
+// lowers what a command would use. Pure: admit.ts, waiting.ts and leaseguard.ts read the switch and apply these.
 
 /** The switch as an admission meets it: on, with the sentence every refusal carries. */
 export type BusyRule = { sw: BusySwitch; note: string }
@@ -25,17 +28,20 @@ export const busyCaps = (caps: Readonly<Record<string, Capacity>>, rule: BusyRul
   return rule && !cpu.mutex ? { ...caps, cpu: { ...cpu, cap: Math.min(cpu.cap, rule.sw.cores) } } : { ...caps }
 }
 
-/** The largest job count a command's own flags ask for on a machine of `cores` cores (0: none asks for one). */
-const jobsAsked = (want: Want, cores: number): number =>
-  want.kind === 'rules' ? Math.max(0, ...want.demands.flatMap(d => (d.jobs && d.jobs.ask.kind !== 'default' ? [jobsCount(d.jobs.ask, cores, 0)] : []))) : 0
+/** The largest job or test thread count a command's own flags ask for on a machine of `cores` cores (0: none asks for one). */
+export const jobsAskedBy = (demands: readonly RuleDemand[], cores: number): number =>
+  Math.max(0, ...demands.flatMap(d => (d.jobs ? [d.jobs.ask.kind === 'default' ? 0 : jobsCount(d.jobs.ask, cores, 0), typeof d.jobs.testThreads === 'number' ? d.jobs.testThreads : 0] : [])))
+
+/** Whether a resource id is a graphics card's (its compute or its memory). */
+const isCard = (id: string): boolean => kindOfId(id) === 'gpu' || kindOfId(id) === 'vram'
 
 /**
  * What the switch refuses whatever else runs: each graphics card resource of `ids` while the card is blocked, and the
  * cpu of a build whose flags ask for more jobs than the limit (`cores` is the machine's own count, for `-j` alone).
  */
 export const barredBy = (sw: BusySwitch, want: Want, ids: readonly string[], cores: number): Shortfall[] => {
-  const cards = sw.gpuBlocked ? ids.filter(id => kindOfId(id) === 'gpu' || kindOfId(id) === 'vram').map(id => owner(id, GPU_REFUSED)) : []
-  const asked = jobsAsked(want, cores)
+  const cards = sw.gpuBlocked ? ids.filter(isCard).map(id => owner(id, GPU_REFUSED)) : []
+  const asked = want.kind === 'rules' ? jobsAskedBy(want.demands, cores) : 0
   const jobs = asked > sw.cores ? [owner('cpu', `it asks for ${asked} jobs, and the limit is ${sw.cores} while the owner uses the PC`)] : []
   return [...cards, ...jobs]
 }
@@ -47,12 +53,35 @@ const takesPlace = (lease: Lease, who: Who): boolean => {
   return !(own && (lease.kind === 'tool' || lease.kind === 'reservation'))
 }
 
-/** The refusal of a second heavy job while one runs, named on a resource that job holds; none when the place is free. */
-export const placeTaken = (who: Who, active: readonly Lease[]): Shortfall[] => {
-  const running = active.find(lease => takesPlace(lease, who))
+/**
+ * The refusal of a second heavy job while one runs: named on a resource the job that has had the place longest holds,
+ * with that job as its holder, how long it has run, and the way out a person has. None when the place is free.
+ */
+export const placeTaken = (who: Who, active: readonly Lease[], now: number): Shortfall[] => {
+  const running = active.filter(lease => takesPlace(lease, who)).sort((a, b) => a.acquiredAt - b.acquiredAt)[0]
   if (!running) return []
   const ids = Object.keys(running.amounts).sort()
-  return [owner(ids.includes('cpu') ? 'cpu' : ids[0] ?? 'cpu', ONE_AT_A_TIME)]
+  const why = `${ONE_AT_A_TIME}, running for ${busyFor({ since: running.acquiredAt }, now)}; if it is stuck, the person at the keyboard can clear it with /hwlock break`
+  return [{ ...owner(ids.includes('cpu') ? 'cpu' : ids[0] ?? 'cpu', why), holder: running.leaseId }]
+}
+
+/** What the switch needs to know of a waiter: the resources it wants and the job count its command asks for. */
+export type WaiterAsk = { resources: readonly string[]; amounts?: Readonly<Record<string, unknown>>; jobs?: number }
+
+/**
+ * Whether the switch bars a waiter whatever else runs (a graphics card while the card is blocked, more jobs than the
+ * limit): such a waiter claims nothing and is given no reservation, and is an ordinary waiter again once it is not.
+ */
+export const barredWaiter = (sw: BusySwitch, w: WaiterAsk): boolean =>
+  (sw.gpuBlocked && [...w.resources, ...Object.keys(w.amounts ?? {})].some(isCard)) || (w.jobs ?? 0) > sw.cores
+
+/**
+ * Whether the switch alone may choose a build's job count: only where that lowers it. A tool that runs one job when
+ * none is given (make) is left as written; one that takes every core, or more than the limit, is run at the limit.
+ */
+export const lowersJobs = (sw: BusySwitch, demands: readonly RuleDemand[]): boolean => {
+  const fallback = choosableDemand(demands)?.jobs?.fallback
+  return fallback === 'cores' || (typeof fallback === 'number' && fallback > sw.cores)
 }
 
 /** Whether a refusal is the switch's own (then no job count is advised: none would be admitted). */

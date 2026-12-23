@@ -10,6 +10,9 @@ import { coveringHold } from './judge'
 import { loadCheck } from './probes'
 import type { RunKind } from './holds'
 import { queueWithin } from './waiting'
+import { jobsAskedBy } from './busygate'
+import { capacityIn } from './capacity'
+import { capacitiesFor } from './machine'
 import type { Ctx } from './state'
 
 // What the shell guard's two lock models share: the job a command is, its refusal text (and queueing), the advisory
@@ -52,7 +55,9 @@ export async function refusal(c: Ctx, $: EngineInterface, who: Who, job: LockJob
   if (!ownMain) {
     try {
       const look = { l: await layout(c, $), now: await $.clock.now() }
-      await queueWithin(c, $, look, { who, ids: missing.length > 0 ? missing : [...ids], hardware: labels, reason: job.command.slice(0, REASON_MAX), ...(res.amounts ? { amounts: res.amounts } : {}) }, 0)
+      // The job count the command's own flags ask for goes with the waiter: the owner's switch bars one above its limit.
+      const jobs = leases ? jobsAskedBy(job.demands, capacityIn(await capacitiesFor(c, $, look.l, ['cpu']), 'cpu').cap) : 0
+      await queueWithin(c, $, look, { who, ids: missing.length > 0 ? missing : [...ids], hardware: labels, reason: job.command.slice(0, REASON_MAX), ...(res.amounts ? { amounts: res.amounts } : {}), ...(jobs > 0 ? { jobs } : {}) }, 0)
     } catch { /* the refusal stands */ }
   }
   const owner = res.ownerBusy ? ` ${res.ownerBusy}` : ''

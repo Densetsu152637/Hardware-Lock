@@ -12,8 +12,9 @@ import type { BusyView } from '../types'
 export const BUSY_PANE = 'hardware-lock-busy'
 /** The pane's title. */
 export const BUSY_TITLE = 'PC use'
-/** The key of the pane's one button, which the `ui.press` hook answers. */
-export const TOGGLE_KEY = 'busy:toggle'
+/** The keys of the pane's one button, which the `ui.press` hook answers: the key says what the press asks for, as the label does. */
+export const ON_KEY = 'busy:on'
+export const OFF_KEY = 'busy:off'
 
 const EMPTY: BusyView = { on: false, minutes: 0, cores: 0, gpuBlocked: true, damaged: false, enforced: true }
 // Change the tag when the value's fields change: it declines what an earlier version stored.
@@ -57,7 +58,7 @@ export function registerBusyPane(on: On): void {
         <Text dimColor wrap={isWidget ? 'truncate-end' : 'wrap'}>{v.on ? limits : idle}</Text>
         {v.damaged ? <Text color="red" wrap={isWidget ? 'truncate-end' : 'wrap'}>{isWidget ? '⚠ record damaged: off' : '⚠ The saved switch is damaged and counts as off; a press writes it anew.'}</Text> : null}
         {v.enforced ? null : <Text color="red" wrap={isWidget ? 'truncate-end' : 'wrap'}>{isWidget ? '⚠ not enforced here' : '⚠ Not enforced in this session: its lockModel is mutex.'}</Text>}
-        <Button key={TOGGLE_KEY} {...(v.on ? { variant: 'primary' as const } : {})} label={toggleLabel(v.on)} onPress={() => undefined} />
+        <Button key={v.on ? OFF_KEY : ON_KEY} {...(v.on ? { variant: 'primary' as const } : {})} label={toggleLabel(v.on)} onPress={() => undefined} />
         {isWidget ? null : <Text dimColor wrap="wrap">Limits: /hwlock busy on cores=N gpu=allow|block</Text>}
       </Box>
     )

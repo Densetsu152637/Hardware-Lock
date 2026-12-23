@@ -30,7 +30,7 @@ export const shortText = (s: Shortfall, cap: Capacity | undefined): string => {
 export const heldViewsOf = (refused: { short: readonly Shortfall[]; active: readonly Lease[]; locks: readonly LockHeld[]; caps: Readonly<Record<string, Capacity>>; claimants?: Readonly<Record<string, Waiter>> }): HeldView[] => {
   const locked = new Set(refused.locks.map(x => x.id))
   const fromShort = refused.short.filter(s => !locked.has(s.id)).map((s): HeldView => {
-    const top = holdersOn(refused.active, s.id)[0]
+    const top = (s.holder ? refused.active.find(l => l.leaseId === s.holder) : undefined) ?? holdersOn(refused.active, s.id)[0]
     const claimant = refused.claimants?.[s.id]
     if (claimant && s.reason !== 'live') return { resource: s.id, holder: null, queuedFor: claimant }
     return { resource: s.id, holder: top ? ownerOfLease(top) : null, note: shortText(s, refused.caps[s.id]) }

@@ -177,3 +177,119 @@ test('busy: mutex mode says plainly that it does not enforce the switch', MUTEX,
   expect((await bash($, 'nvidia-smi -pl 200')).deny).toBeUndefined()
   expect(seen.ran).toHaveLength(1)
 })
+
+// ---- review round 1 -------------------------------------------------------------------------------------------------
+
+const waiterAs = (w: World, sessionId: string, record: Record<string, unknown>): void => {
+  w.dirs.set(w.root, w.clock.now())
+  w.dirs.set(w.waiters, w.clock.now())
+  w.files.set(`${w.waiters}/${sessionId}.json`, JSON.stringify({ sessionId, agentId: '', hardware: 'job', reason: 'other', registeredAt: w.clock.now() - 10 * 60_000, heartbeatAt: w.clock.now(), ...record }))
+}
+
+test('busy: the switch only lowers a job count: plain make and make -j 2 run as written', LEASES, async ($, on) => {
+  const seen = shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  switchOn(w)
+  expect((await bash($, 'make')).deny).toBeUndefined()
+  expect((await bash($, 'make -j 2')).deny).toBeUndefined()
+  expect(seen.ran).toEqual(['make', 'make -j 2'])
+})
+
+test('busy: cargo test runs its tests on no more threads than the limit, unless the command says how many', LEASES, async ($, on) => {
+  const seen = shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  switchOn(w)
+  expect((await bash($, 'cargo test')).deny).toBeUndefined()
+  expect(seen.ran[0]).toContain('CARGO_BUILD_JOBS=4')
+  expect(seen.ran[0]).toContain('RUST_TEST_THREADS:-4')
+  expect((await bash($, 'cargo test -j 2')).deny).toBeUndefined()
+  expect(seen.ran[1]).toContain('RUST_TEST_THREADS:-4')
+  expect(seen.ran[1]).not.toContain('CARGO_BUILD_JOBS')
+  expect((await bash($, 'cargo test', 'PowerShell')).deny).toBeUndefined()
+  expect(seen.ran[2]).toContain("if (-not $env:RUST_TEST_THREADS) { $env:RUST_TEST_THREADS='4' }")
+  expect((await bash($, 'cargo test -- --test-threads=2')).deny).toBeUndefined()
+  expect(seen.ran[3]).not.toContain('RUST_TEST_THREADS')
+  const many = await bashLater($, w, 'cargo test -- --test-threads=16')
+  expect(many.deny).toContain('16 jobs')
+  expect(seen.ran).toHaveLength(4)
+  // A build is not a test run: no test threads are set for it.
+  expect((await bash($, 'cargo build')).deny).toBeUndefined()
+  expect(seen.ran[4]).not.toContain('RUST_TEST_THREADS')
+})
+
+test('busy: with the switch off no command is given test threads', LEASES, async ($, on) => {
+  const seen = shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  expect((await bash($, 'cargo test')).deny).toBeUndefined()
+  expect(seen.ran).toEqual(['cargo test'])
+})
+
+test('busy: a waiter the switch bars claims nothing from the others', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  switchOn(w)
+  waiterAs(w, 'card-user', { resources: ['cpu', 'gpu', 'ram', 'vram'], amounts: { cpu: 2, ram: 4096, gpu: 60, vram: 'all' } })
+  waiterAs(w, 'big-build', { resources: ['cpu', 'disk-0', 'ram'], amounts: { cpu: 4, ram: 4096, 'disk-0': 30 }, jobs: 8 })
+  expect((await bashLater($, w, 'cargo build -j 4')).deny).toBeUndefined()
+})
+
+test('busy: a barred job is queued without a reservation, and is served at the next look once the switch is off', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  switchOn(w)
+  expect((await bashLater($, w, 'cargo build -j 8')).deny).toContain('8 jobs')
+  expect(waiterFile(w, SID)).toMatchObject({ jobs: 8 })
+  await w.clock.advance(31_000)
+  expect(leasesOn(w)).toEqual([])
+  expect(waiterFile(w, SID)).toBeDefined()
+  // Another build is not held back by it meanwhile.
+  expect((await bash($, 'make -j 2')).deny).toBeUndefined()
+  w.files.set(statePath(w), JSON.stringify({ v: 1, on: false, since: 0, cores: 4, gpuBlocked: true }))
+  await w.clock.advance(16_000)
+  expect(leasesOn(w).map(l => l.lease.kind)).toEqual(['reservation'])
+  expect(waiterFile(w, SID)).toBeUndefined()
+})
+
+test('busy: a refusal for the one place names its holder, how long it has run, and /hwlock break', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  switchOn(w)
+  leaseAs(w, 'big', { cpu: 3, ram: 512 })
+  w.clock.advance(1)
+  leaseAs(w, 'holder-one', { cpu: 1 }, { ageMs: 60_000 })
+  const next = await bashLater($, w, 'cargo build -j 2')
+  expect(next.deny).toContain('session holder-one')
+  expect(next.deny).toContain('running for 1 min')
+  expect(next.deny).toContain('/hwlock break')
+})
+
+test('busy: a prompt a program can send turns it on or tightens it, never off or looser', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  const sdk = { kind: 'sdk' }
+  expect(await runCommand($, 'hwlock', 'busy on', sdk)).toContain('is on')
+  expect(await runCommand($, 'hwlock', 'busy off', sdk)).toContain('button')
+  expect(await runCommand($, 'hwlock', 'busy on cores=8', sdk)).toContain('looser')
+  expect(await runCommand($, 'hwlock', 'busy on gpu=allow', sdk)).toContain('looser')
+  expect(stateOf(w)).toMatchObject({ on: true, cores: 4, gpuBlocked: true })
+  await runCommand($, 'hwlock', 'busy on cores=2', sdk)
+  expect(stateOf(w)).toMatchObject({ on: true, cores: 2, gpuBlocked: true })
+  expect(await runCommand($, 'hwlock', 'busy off', { kind: 'bridge' })).toContain('is off')
+})
+
+test('busy: a change made in another window while this one writes is kept', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  await runCommand($, 'hwlock', 'busy on cores=2')
+  // While this window saves "off", another one closes its widget.
+  w.onWrite = { match: 'owner-busy-', run: () => { w.files.set(statePath(w), JSON.stringify({ ...stateOf(w), widgetClosed: true })) } }
+  await runCommand($, 'hwlock', 'busy off')
+  expect(stateOf(w)).toMatchObject({ on: false, cores: 2, widgetClosed: true })
+  expect([...w.files.keys()].filter(k => k.includes('owner-busy'))).toEqual([statePath(w)])
+})

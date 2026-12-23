@@ -52,3 +52,20 @@ export const rewriteJobs = (command: string, demands: readonly RuleDemand[], k: 
     }
   }
 }
+
+/** A command line that says how many test threads it wants, by flag or by variable. */
+const NAMES_TEST_THREADS = /--test-threads\b|\bRUST_TEST_THREADS\b/
+
+/**
+ * A `cargo test` command with the test threads bounded at `k`, for the owner's switch: `RUST_TEST_THREADS` is set in
+ * front when the environment has none (cargo's own job count bounds the build, not the tests it then runs). Null when it
+ * is no cargo test, when the command already says how many threads, or when it may not be rewritten (unbalanced quotes,
+ * several build commands).
+ */
+export const limitTestThreads = (command: string, demands: readonly RuleDemand[], k: number, shell: Shell): string | null => {
+  const isTest = demands.length === 1 && demands[0]?.cls === 'cargo' && demands[0].jobs?.testThreads === 'cores'
+  if (!isTest || NAMES_TEST_THREADS.test(command) || !balanced(command) || [...command.matchAll(BUILDS)].length !== 1 || !Number.isInteger(k) || k < 1) return null
+  return shell === 'PowerShell'
+    ? `if (-not $env:RUST_TEST_THREADS) { $env:RUST_TEST_THREADS='${k}' }; ${command}`
+    : `export RUST_TEST_THREADS="\${RUST_TEST_THREADS:-${k}}"; ${command}`
+}

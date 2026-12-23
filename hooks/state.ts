@@ -25,6 +25,8 @@ export const TOOL = `mcp__${PLUGIN}__hardware_lock`
 export const COMMAND = 'hwlock'
 /** The origins a command for the person alone accepts (`/hwlock break`, `/hwlock busy on`): their own prompt at the terminal, over Remote Control, or through an SDK host such as the desktop app. */
 export const TYPED_ORIGINS: ReadonlySet<string> = new Set(['composer', 'bridge', 'sdk'])
+/** The origins only the person's own hand makes: a prompt typed at the terminal or sent over Remote Control. An SDK host's turn (`sdk`) is the desktop app's prompt, and also `claude -p` or a message a program sends. */
+export const HAND_ORIGINS: ReadonlySet<string> = new Set(['composer', 'bridge'])
 /** The error of a take or a status when the waiting list cannot be read (no caller takes that for an empty queue). */
 export const WAITERS_UNREADABLE = 'the waiting list could not be read'
 
@@ -62,7 +64,7 @@ export type Hold = {
 export type LeaseHold = { name: string; who: Who; lease: Lease; refs: number; pinned: boolean; bridges: string[] }
 
 /** One owner of this session in line for a set. This record, not the file, says what it waits for and since when. */
-export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount> }
+export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number }
 
 /** Runs work one item at a time, in the order asked; a failed item does not stop the next. */
 const makeQueue = () => {
