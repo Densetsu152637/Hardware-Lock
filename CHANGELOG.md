@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Builds, full test suites, archives and large copies are refused on a nearly full disk: below `minFreeDiskGiB` (default 30), or 10 percent of a disk under 300 GB. Commands that delete or clean, and light commands, are not refused; unreadable free space blocks nothing. `status` shows the free space per volume.
 - A `release` from the main loop, by the tool or `/hwlock release`, no longer frees the locks and leases of its subagents: each agent frees only its own. A lease taken with `shareWithSubagents` is the main loop's and is freed by it, and the session's end still frees everything (#18).
 
 ## 0.4.6

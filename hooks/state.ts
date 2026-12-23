@@ -33,6 +33,9 @@ export const minutesOf = (ms: number): number => Math.round(ms / MINUTE_MS)
 /** The load check's thresholds when the options do not set them. */
 export const DEFAULT_THRESHOLDS: Readonly<Thresholds> = { minFreeRamPercent: 10, minFreeVramMiB: 1024, maxCpuPercent: 90 }
 
+/** The free space (GiB) a disk must keep for builds, archives and large copies when the option does not set it. */
+export const DEFAULT_MIN_FREE_DISK_GIB = 30
+
 /** One look at the locks: their layout and the time it is taken at. */
 export type Look = { l: Layout; now: number }
 
@@ -155,6 +158,8 @@ export type Config = {
   cpuMarginCores: number
   /** Learn per-workload profiles from measurements. */
   learn: boolean
+  /** Builds, archives and large copies are refused on a disk with less free space than this (GiB); 0: no check. */
+  minFreeDiskGiB: number
 }
 
 /** How resources are held: `mutex` (0.3 locks, a 0.3 client) or `leases` (weighted leases, 0.4). */
@@ -201,6 +206,7 @@ export const newCtx = (): Ctx => ({
     cpuMaxUtil: LEASE_DEFAULTS.cpuMaxUtil,
     cpuMarginCores: LEASE_DEFAULTS.cpuMarginCores,
     learn: LEASE_DEFAULTS.learn,
+    minFreeDiskGiB: DEFAULT_MIN_FREE_DISK_GIB,
   },
   layoutCache: null,
   agentNames: new Map<string, string>(),

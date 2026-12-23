@@ -35,6 +35,12 @@
       "description": "Folder that holds the locks and the waiter queue: an absolute local path (C:/dir on Windows, /dir elsewhere; not relative, not ~, not a network path). Empty: .claude/hardware-lock under your home folder. Every session that should share the locks needs the same value; a path with spaces is fine.",
       "default": ""
     },
+    "minFreeDiskGiB": {
+      "type": "string",
+      "title": "Minimum free disk space (GiB)",
+      "description": "Builds, full test suites, archives and large copies are refused on a disk with less free space than this; a disk under 300 GB needs only 10 percent of its size when that is less. Commands that delete or clean, and light commands, are never refused. 0: no check.",
+      "default": "30"
+    },
     "resourcePatterns": {
       "type": "string",
       "title": "Extra resource rules",

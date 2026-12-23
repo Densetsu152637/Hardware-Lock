@@ -13,6 +13,7 @@ import { setStatus } from './panelive'
 import { claimHolds, unclaim } from './holds'
 import type { Claim, RunKind } from './holds'
 import { busy, claimOnChain } from './acquire-set'
+import { lowVolumes } from './freespace'
 import type { ClaimAsk, ClaimResult } from './acquire-set'
 import { whoOf } from './toolviews'
 import { BUDGET_MARGIN_MS, IN_HOOK_POLL_MS, IN_HOOK_SAFE_MS, IN_HOOK_WAIT_MS, REASON_MAX, notesFor, refusal, withNotes } from './shelljob'
@@ -27,7 +28,7 @@ const SHELLS = new Set(['Bash', 'PowerShell'])
 /** What a command needs: nothing, a set of resources, or not known (the classification or the disk lookup failed). */
 type Need =
   | { kind: 'none' }
-  | { kind: 'needs'; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[] }
+  | { kind: 'needs'; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** A build, archive or large copy: the volumes it writes to below their free space limit. */ low: string }
   | { kind: 'unclassified'; error: string }
   | { kind: 'unresolved'; error: string; labels: string }
 
@@ -44,8 +45,10 @@ async function needFor(c: Ctx, $: EngineInterface, command: string): Promise<Nee
   const labels = cls.labels.join(', ')
   try {
     const l = await layout(c, $)
-    const disks = cls.wantsDisk ? await disksFor(c, $, l, await sessionCwd(c, $), { command, withCwd: cls.wantsCwdDisk }) : []
-    return { kind: 'needs', ids: sortIds([...cls.resources, ...disks]), labels, buildOnly: cls.buildOnly, demands: cls.demands }
+    const cwd = cls.wantsDisk ? await sessionCwd(c, $) : ''
+    const disks = cls.wantsDisk ? await disksFor(c, $, l, cwd, { command, withCwd: cls.wantsCwdDisk }) : []
+    const low = cls.wantsDisk ? await lowVolumes($, l.isWindows, { command, cwd, cwdToo: cls.wantsCwdDisk }, c.cfg.minFreeDiskGiB) : ''
+    return { kind: 'needs', ids: sortIds([...cls.resources, ...disks]), labels, buildOnly: cls.buildOnly, demands: cls.demands, low }
   } catch (err) {
     return { kind: 'unresolved', error: messageOf(err), labels }
   }
@@ -110,9 +113,13 @@ const verdictFor = (enforce: Config['enforce'], need: Need): Verdict => {
     case 'unresolved': return enforce === 'warn'
       ? { kind: 'run', notes: [warnUnlocked(need.labels)] }
       : { kind: 'deny', reason: `${TAG} The hardware lock could not be checked (${need.error}); this command looks like ${need.labels || 'a heavy run'} and is not run without it.` }
-    case 'needs': return enforce === 'warn'
-      ? { kind: 'run', notes: [warnUnlocked(`${need.labels}: ${need.ids.join(', ')}`)] }
-      : { kind: 'lock', ids: need.ids, labels: need.labels, buildOnly: need.buildOnly, demands: need.demands }
+    case 'needs': {
+      const full = need.low && `${TAG} Disk nearly full: ${need.low}. This command looks like ${need.labels}, which writes to disk`
+      if (enforce === 'warn') return { kind: 'run', notes: [warnUnlocked(`${need.labels}: ${need.ids.join(', ')}`), ...(full ? [`${full}.`] : [])] }
+      // Refused before anything is taken or queued: waiting frees no space.
+      if (full) return { kind: 'deny', reason: `${full}, so it was not run. Free space first (commands that delete or clean are not refused) or write to another disk; the limit is the minFreeDiskGiB option.` }
+      return { kind: 'lock', ids: need.ids, labels: need.labels, buildOnly: need.buildOnly, demands: need.demands }
+    }
   }
 }
 

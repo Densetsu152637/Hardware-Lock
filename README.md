@@ -70,6 +70,15 @@ A resource whose capacity is not detected (no `nvidia-smi`, an unknown OS) falls
 
 **On disk**, under the lock root: `v2/guard/` (the ledger guard, stale after 10 s), `v2/leases/<owner>-<ms>-<rand>/lease.json` (built in `v2/tmp/` and committed by renaming the directory), `v2/samples.json`, `v2/profiles.json`. While a lease holds a resource, its 0.3 lock directory `locks/<id>` holds a **bridge** record (`sessionId: hardware-lock-v2`, label `shared leases (0.4)`), so 0.3 sessions see it held; a lease on GPU 0 bridges both `gpu` and `vram`. Leases heartbeat every 30 s and are reclaimed after 2 minutes without one. See the [lease contract](docs/lease-contract.md) for the schema and lock root rules.
 
+## Nearly full disks
+
+A command that would take a lock on a disk (a build or full test suite, an archive, a large copy, `git clone`, `docker build`, `dd`, `fio`, `diskspd`, and a `disk` rule of `resourcePatterns`) is refused when a volume it touches has less free space than `minFreeDiskGiB` (30), or less than 10 percent of a volume under 300 GB when that is smaller. The volumes are those of the absolute paths in the command, plus that of the session's directory for a build or a command that names none. The refusal names the volume, its free space and the limit; nothing is taken or queued, since waiting frees nothing. In `warn` mode the command runs with a note.
+
+- A command line with a part that frees space is never refused: `rm`, `del`, `Remove-Item` and the like, `clean` and `prune` targets (`cargo clean`, `npm run clean`, `docker system prune`), `--remove-source-files`, `robocopy /MOVE`. So `rm -rf target && cargo build` runs.
+- Light commands, and jobs that take no disk lock, are not checked. With `lockBuilds` `off` neither are builds; the `hardware_lock` tool's own acquires are not checked.
+- A copy from a nearly full volume is refused too; `mv` and `robocopy /MOVE` are not.
+- Free space is one query of the file system (`df -kP`, or .NET `DriveInfo` on Windows); no folder is scanned. When it cannot be read (a UNC path has no drive letter), nothing is refused and `status` says `unknown`.
+
 ## External holders
 
 A program that is not a Claude session can hold hardware in lease mode: Imperium's model runtime keeps a model resident in VRAM between sessions, and without a record the lock sees that memory only as unexplained outside use. The holder writes one JSON file, `<lock folder>/v2/external/<id>.json` (the lock folder is `~/.claude/hardware-lock`, or the `lockRoot` option):
@@ -102,6 +111,7 @@ Set in the plugin's settings.
 | `capacity` | empty | JSON object replacing detected capacities: `{"cpu": 12, "ram": 24576, "disk-2": 100, "gpu": 100}`. |
 | `defaultShares` | empty | JSON object with `cpu` (cores) and `ram`, `vram`, `gpu`, `disk` (percent): the share of a names-only acquire. Default cpu 1, ram 25, vram 25, gpu 50, disk 25. |
 | `adjustJobs` | `off` | `on`: rewrite builds without a job count to the count that fits (see above). |
+| `minFreeDiskGiB` | `30` | Free space a disk must keep for builds, archives and large copies (see "Nearly full disks"). `0`: no check. |
 | `diskMaxUtil` | `95` | Lease mode: the disk load ceiling, percent. |
 | `gpuMaxUtil` | `100` | Lease mode: the GPU compute ceiling, percent. |
 | `cpuMaxUtil` | `100` | Lease mode: the CPU ceiling, percent of the logical cores. |

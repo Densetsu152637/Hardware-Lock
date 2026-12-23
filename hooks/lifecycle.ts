@@ -21,7 +21,7 @@ import { scanLeases } from './leasefs'
 import { v2Of } from './ledgerguard'
 import { bridgeIdsFor } from './bridge'
 import { TOOL_DESCRIPTION, TOOL_DESCRIPTION_LEASES, TOOL_SCHEMA } from './toolviews'
-import { COMMAND, DEFAULT_THRESHOLDS, LEASE_DEFAULTS, freshState, holdKey } from './state'
+import { COMMAND, DEFAULT_MIN_FREE_DISK_GIB, DEFAULT_THRESHOLDS, LEASE_DEFAULTS, freshState, holdKey } from './state'
 import type { Ctx, Look } from './state'
 
 // The session's life: register (a reset and the options), session start and end, turns, and the pane's buttons.
@@ -71,6 +71,7 @@ export const applyOptions = (c: Ctx, options: PluginOptions) => {
   c.cfg.gpuMaxUtil = percentOption(options.gpuMaxUtil, LEASE_DEFAULTS.gpuMaxUtil)
   c.cfg.cpuMaxUtil = percentOption(options.cpuMaxUtil, LEASE_DEFAULTS.cpuMaxUtil)
   c.cfg.cpuMarginCores = numberOption(options.cpuMarginCores, LEASE_DEFAULTS.cpuMarginCores)
+  c.cfg.minFreeDiskGiB = numberOption(options.minFreeDiskGiB, DEFAULT_MIN_FREE_DISK_GIB)
   c.cfg.lockRoot = String(options.lockRoot ?? '').trim()
   c.cfg.th = {
     minFreeRamPercent: numberOption(options.minFreeRamPercent, DEFAULT_THRESHOLDS.minFreeRamPercent),
