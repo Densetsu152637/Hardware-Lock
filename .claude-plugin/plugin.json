@@ -22,7 +22,7 @@
     "lockBuilds": {
       "type": "string",
       "title": "Lock builds and test suites",
-      "description": "on: builds and full test suites (cargo build/test, npm run build/test, pytest without -k or a single file, dotnet build/test, gradle, mvn, msbuild, make, cmake --build, go test ./...) take the cpu and the disk of the project. off: they are not locked; benchmarks, GPU jobs, emulators, flashing and disk-heavy copies still are.",
+      "description": "on: builds and full test suites (cargo build/test, npm run build/test, pytest without -k or a single file, dotnet build/test, gradle, mvn, msbuild, make, ninja, cmake --build, go test ./...) take the cpu and the disk of the project. off: they are not locked; benchmarks, GPU jobs, emulators, flashing and disk-heavy copies still are.",
       "default": "on",
       "options": [
         "on",
@@ -50,13 +50,13 @@
     "minFreeRamPercent": {
       "type": "string",
       "title": "Load check: minimum free RAM (%)",
-      "description": "mutex mode: a locked job that needs RAM gets a note when less than this percentage of RAM is free (advisory). Lease mode: the RAM kept free by admission (an enforced margin; the RAM capacity also keeps at least 2 GiB back).",
+      "description": "A locked job that needs RAM gets a note when less than this percentage of RAM is free (advisory, in both lock models). Lease mode also: the RAM kept free by admission (an enforced margin; the RAM capacity also keeps at least 2 GiB back).",
       "default": "10"
     },
     "minFreeVramMiB": {
       "type": "string",
       "title": "Load check: minimum free VRAM (MiB)",
-      "description": "mutex mode: a locked job that needs the GPU gets a note when the fullest GPU has less than this much memory free (advisory). Lease mode: the VRAM kept free on each GPU by admission (an enforced margin).",
+      "description": "A locked job that needs the GPU gets a note when the fullest GPU has less than this much memory free (advisory, in both lock models). Lease mode also: the VRAM kept free on each GPU by admission (an enforced margin).",
       "default": "1024"
     },
     "maxCpuPercent": {
