@@ -1,32 +1,18 @@
 import type { EngineInterface } from 'claude-code'
 
-import { AT, stripProse } from './logic'
 import { diskOfPath } from './disks'
 import { writtenPaths } from './destination'
 import type { Where } from './destination'
 import { runOut } from './io'
 
 // Free space per volume, asked of the file system (no folder is scanned, which would load a full disk further), and the
-// limit under which builds, archives and large copies are refused.
+// limit under which Cargo builds are refused.
 
 const GIB = 1024 ** 3
 /** Disks smaller than this (bytes) are held to SMALL_SHARE of their size, when that is less than the option. */
 const SMALL_DISK = 300e9
 const SMALL_SHARE = 0.1
 const QUERY_TIMEOUT_MS = 3_000
-
-/** A command line with a part that frees space is never refused: deleting, cleaning, pruning or moving away. */
-const FREES_SPACE = new RegExp(
-  [
-    String.raw`${AT}(?:rm|rmdir|rd|del|erase|unlink|Remove-Item|ri|Clear-RecycleBin)(?=\s|$)`,
-    String.raw`(?:\bxargs|\s-exec)\s+(?:-\S+\s+)*rm\b`,
-    String.raw`(?<=\s|:)(?:dist)?clean(?=\s|$|[;&|)])`,
-    String.raw`(?<![\w-])prune(?![\w-])`,
-    String.raw`\b(?:docker|podman)\s+(?:\S+\s+)?(?:rm|rmi)\b`,
-    String.raw`\s(?:-delete|--remove-files|--remove-source-files|\/MOVE?)(?=\s|$)`,
-  ].join('|'),
-  'i',
-)
 
 /** One volume (a drive letter or mount point); without `free` and `total` (bytes) its space could not be read. */
 export type Volume = { name: string; free?: number; total?: number }
@@ -73,12 +59,13 @@ export function volumesOf($: EngineInterface, isWindows: boolean, paths: readonl
 }
 
 /**
- * The volumes a command writes to that are below their limit, for people; empty when there is none, when the command frees
- * space, when the check is off (`minGiB` 0), or when free space cannot be read.
+ * The volumes a command's Cargo builds write to that are below their limit, for people; empty when there is none, when the
+ * folder cannot be told, when the check is off (`minGiB` 0), or when free space cannot be read.
  */
 export async function lowVolumes($: EngineInterface, w: Where, minGiB: number): Promise<string> {
-  if (minGiB <= 0 || FREES_SPACE.test(stripProse(w.command))) return ''
-  const paths = writtenPaths(w)
+  if (minGiB <= 0) return ''
+  const env = { targetDir: (await $.env.get('CARGO_TARGET_DIR')) ?? undefined, buildTargetDir: (await $.env.get('CARGO_BUILD_TARGET_DIR')) ?? undefined }
+  const paths = writtenPaths(w, env)
   if (paths.length === 0) return ''
   const volumes = await volumesOf($, w.isWindows, paths)
   return volumes.flatMap(v => (v.free !== undefined && v.total !== undefined && v.free < limitOf(v.total, minGiB)

@@ -72,20 +72,11 @@ A resource whose capacity is not detected (no `nvidia-smi`, an unknown OS) falls
 
 ## Nearly full disks
 
-A command that would take a lock on a disk (a build or full test suite, an archive, a large copy, `git clone`, `docker build`, `dd`, `fio`, `diskspd`, and a `disk` rule of `resourcePatterns`) is refused when a volume it writes to has less free space than `minFreeDiskGiB` (30), or less than 10 percent of a volume under 300 GB when that is smaller. The refusal names the volume, its free space and the limit; nothing is taken or queued, since waiting frees nothing. In `warn` mode the command runs with a note.
+A Cargo build or test run (`cargo build`, `cargo test`) is refused when the volume of its target folder has less free space than `minFreeDiskGiB` (30), or less than 10 percent of a volume under 300 GB when that is smaller. The refusal names the volume, its free space and the limit; nothing is taken or queued, since waiting frees nothing, and in `warn` mode the command runs with a note.
 
-Which volumes are judged. A job is judged only by what the command text clearly says it writes to; what the text does not tell refuses nothing.
+Checked is the folder `--target-dir` names, else `CARGO_TARGET_DIR` as the line or the session's environment sets it, else the folder the build runs in, where the line holds only `cd`, `CARGO_TARGET_DIR` settings and Cargo commands up to the build. Nothing else is refused (no other build tool, `docker build`, copy or archive, and no line with another program, shell or variable before the build, `--manifest-path`, `--config` or `cargo clean`), and a target folder set in Cargo's config files is not read.
 
-- A copy, archive or clone is judged by its destination only, so a full disk can be emptied: the last operand of `cp` and `rsync`, the second of `robocopy` and `xcopy`, `-Destination` or `-DestinationPath`, the archive being made, the `-C`, `-o` or `-d` folder of an extraction, the folder of `git clone`, `of=` of `dd`, or the file the output is redirected to. A relative or missing destination is taken from the folder the command runs in.
-- A build or test run is judged by one folder: the one it runs in (the session's directory, or that of an earlier `cd` in the line), or the project it names instead (`cargo --manifest-path`, `cmake --build`, `make -C`, `ninja -C`, `npm --prefix`, `pnpm -C` or `--dir`, `yarn --cwd`, `go -C`, `gradle -p`, `mvn -f`, the project of `dotnet`, `msbuild` or `pytest`). `CARGO_TARGET_DIR` is judged too when the line sets it. No other path counts: not tools on `PATH`, sourced scripts, log redirects or `tee`.
-- `docker build` is judged by its context folder, `diskspd` by its target file, `fio` by `--filename` and `--directory`.
-- A `disk` rule of `resourcePatterns` (and `fio` without those options) is judged by the folder it runs in when it names no absolute path; with one, the text does not tell which is written and nothing is refused.
-- A destination or folder the text does not tell (a variable, `~`, a pipe to another program, a remote host, or anything after a `cd` to such a folder) refuses nothing. The same holds for a build run through `ssh`, `docker`, `podman` or `kubectl`.
-
-- A command line with a part that frees space is never refused: `rm`, `del`, `Remove-Item` and the like, `clean` and `prune` targets (`cargo clean`, `npm run clean`, `docker system prune`), `--remove-source-files`, `robocopy /MOVE`. So `rm -rf target && cargo build` runs.
-- Light commands, and jobs that take no disk lock, are not checked. With `lockBuilds` `off` neither are builds; the `hardware_lock` tool's own acquires are not checked.
-- The paths are read from the command text: a link or mount inside the destination is not followed.
-- Free space is one query of the file system (`df -kP`, or .NET `DriveInfo` on Windows); no folder is scanned. When it cannot be read (a UNC path has no drive letter), nothing is refused and `status` says `unknown`.
+Free space is one query of the file system (`df -kP`, or .NET `DriveInfo` on Windows); when it cannot be read, nothing is refused and `status` says `unknown`. With `lockBuilds` `off` builds are not checked.
 
 ## External holders
 
@@ -119,7 +110,7 @@ Set in the plugin's settings.
 | `capacity` | empty | JSON object replacing detected capacities: `{"cpu": 12, "ram": 24576, "disk-2": 100, "gpu": 100}`. |
 | `defaultShares` | empty | JSON object with `cpu` (cores) and `ram`, `vram`, `gpu`, `disk` (percent): the share of a names-only acquire. Default cpu 1, ram 25, vram 25, gpu 50, disk 25. |
 | `adjustJobs` | `off` | `on`: rewrite builds without a job count to the count that fits (see above). |
-| `minFreeDiskGiB` | `30` | Free space a disk must keep for builds, archives and large copies (see "Nearly full disks"). `0`: no check. |
+| `minFreeDiskGiB` | `30` | Free space a disk must keep for a Cargo build (see "Nearly full disks"). `0`: no check. |
 | `diskMaxUtil` | `95` | Lease mode: the disk load ceiling, percent. |
 | `gpuMaxUtil` | `100` | Lease mode: the GPU compute ceiling, percent. |
 | `cpuMaxUtil` | `100` | Lease mode: the CPU ceiling, percent of the logical cores. |

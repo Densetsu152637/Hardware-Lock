@@ -100,7 +100,7 @@ const parentsOf = (p: string): string[] => {
   return out
 }
 
-export type Options = { home?: string; start?: boolean; toolName?: string; lockRoot?: string; cwd?: string }
+export type Options = { home?: string; start?: boolean; toolName?: string; lockRoot?: string; cwd?: string; env?: Record<string, string> }
 
 export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World> => {
   const home = opts.home ?? HOME_WIN
@@ -118,7 +118,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   const touch = (d: string | undefined) => { if (d && w.dirs.has(d)) w.dirs.set(d, clock.now()) }
   const under = (p: string) => (k: string) => k === p || k.startsWith(`${p}/`)
 
-  mock.env(on, home.includes('\\') ? { USERPROFILE: home } : { HOME: home })
+  mock.env(on, { ...(home.includes('\\') ? { USERPROFILE: home } : { HOME: home }), ...opts.env })
   on('session.id', async () => { if (w.stall) await clock.sleep(10 * MIN); return { value: SID } as never })
   on('session.start', async () => ({ cwd: '/repo' }) as never)
   on('session.send', (_$, e) => { w.sent.push({ to: e.to, text: e.text }); return { isDelivered: true } as never })

@@ -28,7 +28,7 @@ const SHELLS = new Set(['Bash', 'PowerShell'])
 /** What a command needs: nothing, a set of resources, or not known (the classification or the disk lookup failed). */
 type Need =
   | { kind: 'none' }
-  | { kind: 'needs'; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** A build, archive or large copy: the volumes it writes to below their free space limit. */ low: string }
+  | { kind: 'needs'; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** A Cargo build: the volumes it writes to below their free space limit. */ low: string }
   | { kind: 'unclassified'; error: string }
   | { kind: 'unresolved'; error: string; labels: string }
 
@@ -47,7 +47,7 @@ async function needFor(c: Ctx, $: EngineInterface, command: string): Promise<Nee
     const l = await layout(c, $)
     const cwd = cls.wantsDisk ? await sessionCwd(c, $) : ''
     const disks = cls.wantsDisk ? await disksFor(c, $, l, cwd, { command, withCwd: cls.wantsCwdDisk }) : []
-    const low = cls.wantsDisk ? await lowVolumes($, { command, cwd, isWindows: l.isWindows, rules: c.cfg.rules, builds: c.cfg.builds }, c.cfg.minFreeDiskGiB) : ''
+    const low = cls.wantsDisk && cls.labels.includes('cargo') ? await lowVolumes($, { command, cwd, isWindows: l.isWindows }, c.cfg.minFreeDiskGiB) : ''
     return { kind: 'needs', ids: sortIds([...cls.resources, ...disks]), labels, buildOnly: cls.buildOnly, demands: cls.demands, low }
   } catch (err) {
     return { kind: 'unresolved', error: messageOf(err), labels }
