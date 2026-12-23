@@ -9,7 +9,7 @@
 - `cargo build` and `cargo test` are refused when their target folder is on a nearly full disk: below `minFreeDiskGiB` (default 30), or 10 percent of a disk under 300 GB. When the line does not tell the folder, nothing is refused; no other command is checked. `status` shows the free space per volume.
 - A `ninja` build is now a build like the others: it takes the cpu and the disk of the project, and with `adjustJobs` on it gets a `-j` that fits. Dry runs (`-n`), tools (`-t`), `clean`, `help` and `-h` need nothing.
 - A `release` from the main loop, by the tool or `/hwlock release`, no longer frees the locks and leases of its subagents: each agent frees only its own. A lease taken with `shareWithSubagents` is the main loop's and is freed by it, and the session's end still frees everything (#18).
-- Known limits: a built test program started directly gets no lease (#23); text that only mentions a test command can be taken for a test run (#24); the disk of the session's start folder is counted even when a command does not touch it (#25).
+- Known limits: a built test program started directly gets no lease (#25); text that only mentions a test command can be taken for a test run (#24); the disk of the session's start folder is counted even when a command does not touch it (#23).
 
 ## 0.4.6
 
