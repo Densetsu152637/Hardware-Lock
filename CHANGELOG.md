@@ -4,6 +4,7 @@
 
 - A `ninja` build is now a build like the others: it takes the cpu and the disk of the project, and with `adjustJobs` on it gets a `-j` that fits. Dry runs (`-n`), tools (`-t`), `clean`, `help` and `-h` need nothing.
 - A `release` from the main loop, by the tool or `/hwlock release`, no longer frees the locks and leases of its subagents: each agent frees only its own. A lease taken with `shareWithSubagents` is the main loop's and is freed by it, and the session's end still frees everything (#18).
+- A switch for the person at the machine, "I'm using the PC": while it is on, every session admits one heavy job at a time, sized to a core limit (4 unless set), and refuses graphics card leases; jobs already running go on, refused jobs are queued, and light commands are never held. It has a pane of its own that opens as a widget on the desktop app, with one button, and `/hwlock busy [on [cores=N] [gpu=block|allow] | off | status | widget]`; the line under the prompt shows it while it is on. It only lowers what a command would use (only cargo and ninja builds are given a job count; make, `cmake --build` and the others are left as written; `cargo test` also gets its test threads bounded), a job it bars claims nothing while it waits, and it is turned off by the button, a terminal prompt or Remote Control, not by a prompt a program can send. The state is one file in the lock folder, so it holds for all sessions and outlives restarts; a damaged file counts as off, with a notice. Lease mode only: mutex mode says that it does not enforce it.
 
 ## 0.4.6
 

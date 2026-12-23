@@ -45,11 +45,18 @@ export type PaneRow = {
 /** `legacy` is what holds the 0.1.x single lock, `error` why the locks could not be read; each absent (or '') when there is none. */
 export type LockView = { at: number; rows: PaneRow[]; legacy?: string; error?: string }
 
+/**
+ * The owner's switch "I'm using the PC" as its pane shows it: on or off, for how many minutes, the core limit, whether
+ * graphics card leases are refused, whether its saved record is damaged (it then counts as off), and whether this
+ * session enforces it (lease mode does; mutex mode does not).
+ */
+export type BusyView = { on: boolean; minutes: number; cores: number; gpuBlocked: boolean; damaged: boolean; enforced: boolean }
+
 /** How the pane groups the locks. */
 export type PaneMode = 'holder' | 'resource'
 
 declare module 'claude-code' {
   interface PluginState {
-    'hardware-lock': { view: Shaped<LockView>; mode: Shaped<PaneMode> }
+    'hardware-lock': { view: Shaped<LockView>; mode: Shaped<PaneMode>; busy: Shaped<BusyView> }
   }
 }

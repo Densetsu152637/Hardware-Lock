@@ -15,6 +15,7 @@ import { layout, resLayout, snapshot } from './lockfs'
 import { holderOf, legacyHolder, staleNow, tick } from './judge'
 import { readWaiters } from './waiterfs'
 import { labelOf, validIds } from './probes'
+import { busyStatus } from './ownerbusy'
 import { holdKey, minutesOf } from './state'
 import type { Ctx } from './state'
 
@@ -22,12 +23,14 @@ import type { Ctx } from './state'
 
 const PANE_REFRESH_MS = 5_000
 
-/** Shows what this session holds or waits for in the status line, and redraws the pane. */
+/** Shows what this session holds or waits for in the status line, and beside it the owner's switch while it is on; redraws the pane. */
 export function setStatus(c: Ctx, $: EngineInterface) {
   try {
     const mine = [...[...c.s.holds.values()].filter(h => h.pinned || h.refs > 0).map(h => h.id), ...[...c.s.leases.values()].flatMap(h => Object.keys(h.lease.amounts))]
     const waiting = [...c.s.waits.values()].flatMap(w => w.resources)
-    $.ui.status(mine.length > 0 ? `🔒 Hardware lock held: ${sortIds(mine).join(', ')}` : waiting.length > 0 ? `⏳ Waiting for hardware lock: ${sortIds(waiting).join(', ')}` : undefined)
+    const locks = mine.length > 0 ? `🔒 Hardware lock held: ${sortIds(mine).join(', ')}` : waiting.length > 0 ? `⏳ Waiting for hardware lock: ${sortIds(waiting).join(', ')}` : ''
+    const owner = c.busy.sw.on ? `${busyStatus(c.busy.sw)}${c.cfg.lockModel === 'leases' ? '' : ' (not enforced here: lockModel mutex)'}` : ''
+    $.ui.status([locks, owner].filter(Boolean).join(' · ') || undefined)
   } catch { /* no status line on this surface */ }
   void refreshPane(c, $)
 }

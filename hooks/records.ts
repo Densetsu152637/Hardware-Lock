@@ -45,6 +45,8 @@ export type Waiter = {
   agentName?: string
   /** Lease mode: what it waits for on each resource. Absent (a 0.3 waiter): it waits for each resource whole. */
   amounts?: Record<string, Amount>
+  /** Lease mode: the job count its command's own flags ask for, when they ask for one (the owner's switch bars one above its limit). */
+  jobs?: number
 }
 
 /** How a lease is used: by one command, kept for a background command, taken with the tool, or reserved for a waiter. */
@@ -165,6 +167,7 @@ export const parseWaiter = (text: string): Waiter | null => {
     resources: Array.isArray(resources) ? resources.filter(str) : [],
     agentName: nameOf(w.get('agentName')),
     ...(amounts ? { amounts } : {}),
+    ...(num(w.get('jobs')) ? { jobs: Number(w.get('jobs')) } : {}),
   }
 }
 

@@ -80,10 +80,10 @@ export async function acquireLeased(c: Ctx, $: EngineInterface, who: Who, input:
   await queueWithin(c, $, look, queue, 1_000)
   if (res.kind === 'busy') {
     const why = res.why === 'waiting for a reading' ? 'waiting for a reading' : 'busy'
-    return answer({ acquired: false, queued: true, error: why, note: why === 'busy' ? 'The lease could not be decided in time (the ledger guard or other lock work held it up). Nothing was taken and this owner is queued: it will be told when the resources are reserved for it; do other ready work meanwhile.' : 'A fresh memory reading is needed before admitting this lease and could not be had in time. Nothing was taken and this owner is queued; do other ready work meanwhile.' })
+    return answer({ acquired: false, queued: true, error: why, note: why === 'busy' ? 'The lease could not be decided in time (the ledger guard or other lock work held it up). Nothing was taken and this owner is queued: it will be told when the resources are reserved for it; do other ready work meanwhile.' : 'A fresh memory reading is needed before admitting this lease and could not be had in time. Nothing was taken and this owner is queued; do other ready work meanwhile.', ownerBusy: res.ownerBusy })
   }
   const base = JSON.parse((await heldAnswer($, look, who, all, heldViewsOf(res))).result) as Record<string, unknown>
-  return answer({ ...base, fitsWith: res.fitsWith })
+  return answer({ ...base, fitsWith: res.fitsWith, ownerBusy: res.ownerBusy })
 }
 
 /** The leases a release picks: the owner's own pinned ones (a subagent's are not the main loop's), each with the named ids it holds. */

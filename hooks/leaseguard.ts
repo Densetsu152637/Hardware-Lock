@@ -7,7 +7,9 @@ import { setStatus } from './panelive'
 import { claimLease, unclaimLease } from './leaseclaim'
 import type { LeaseAsk, LeaseClaim, LeaseClaimResult, LeaseRefusal } from './leaseclaim'
 import { heldViewsOf } from './leaseviews'
-import { rewriteJobs } from './adjust'
+import { limitTestThreads, rewriteJobs } from './adjust'
+import { busyRule } from './busylive'
+import { lowersJobs } from './busygate'
 import { whoOf } from './toolviews'
 import { BUDGET_MARGIN_MS, IN_HOOK_POLL_MS, IN_HOOK_SAFE_MS, IN_HOOK_WAIT_MS, REASON_MAX, notesFor, refusal, withNotes } from './shelljob'
 import type { CallResult, LockJob, Refusal, ToolCallArgs } from './shelljob'
@@ -21,7 +23,7 @@ const busyClaim = (): LeaseClaimResult => ({ ok: false, kind: 'busy', why: 'busy
 
 /** A lease refusal as the shell guard's refusal. */
 export const refusalOfLease = (res: LeaseRefusal): Refusal => {
-  const amounts = res.asked ? { amounts: res.asked } : {}
+  const amounts = { ...(res.asked ? { amounts: res.asked } : {}), ...(res.ownerBusy ? { ownerBusy: res.ownerBusy } : {}) }
   if (res.kind === 'busy') return { held: [], error: res.why === 'waiting for a reading' ? 'waiting for a reading' : 'busy', ...amounts }
   return { held: heldViewsOf(res), ...amounts, ...(res.fitsWith !== undefined ? { fitsWith: res.fitsWith } : {}) }
 }
@@ -64,8 +66,11 @@ function withCommand(e: ToolCallArgs[1], command: string | null): ToolCallArgs[1
 export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2], job: LockJob, budget: Budget): Promise<CallResult> {
   const who = await whoOf($, job.agentId)
   const shell = String(e.tool) === 'PowerShell' ? 'PowerShell' : 'Bash'
-  // adjustJobs sizes a build only when its command can be rewritten to the count chosen.
-  const adjust = c.cfg.adjustJobs && rewriteJobs(job.command, job.demands, 1, shell) !== null
+  // adjustJobs sizes a build only when its command can be rewritten to the count chosen. So does the owner's switch
+  // while it is on, whatever the option says, but only for a tool that uses every core by itself (cargo, ninja), where
+  // a count can only lower it: every other command is left as written.
+  const busy = await busyRule(c, $)
+  const adjust = (c.cfg.adjustJobs || (busy !== null && lowersJobs(job.demands))) && rewriteJobs(job.command, job.demands, 1, shell) !== null
   const gpu = Number(/\bCUDA_VISIBLE_DEVICES\s*=\s*['"]?(\d+)/.exec(job.command)?.[1] ?? 0)
   const ask = { who, ids: job.ids, want: { kind: 'rules' as const, demands: job.demands, adjustJobs: adjust, gpu }, hardware: job.labels, reason: job.command.slice(0, REASON_MAX), minutes: DEFAULT_EXPECTED_MIN, shared: false }
   const got = await leaseFor(c, $, ask, job, budget).catch((err: unknown) => ({ thrown: messageOf(err) }))
@@ -76,7 +81,9 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   const kept = claim.hold.who.agentId === who.agentId ? Object.keys(claim.hold.lease.amounts).sort() : []
   const notes = await notesFor(c, $, job, kept, ledgerNote)
   const k = claim.hold.lease.jobs
-  const rewritten = adjust && k !== undefined && claim.hold.refs === 1 ? rewriteJobs(job.command, job.demands, k, shell) : null
+  const sized = adjust && k !== undefined && claim.hold.refs === 1 ? rewriteJobs(job.command, job.demands, k, shell) : null
+  // While the switch is on a cargo test also runs its tests on no more threads than the limit.
+  const rewritten = busy ? limitTestThreads(sized ?? job.command, job.demands, Math.min(k ?? busy.sw.cores, busy.sw.cores), shell) ?? sized : sized
   let ran = false
   try {
     const result = await budget.beneath(() => next(withCommand(e, rewritten)))
