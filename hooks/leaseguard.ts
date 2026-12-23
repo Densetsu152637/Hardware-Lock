@@ -67,10 +67,10 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   const who = await whoOf($, job.agentId)
   const shell = String(e.tool) === 'PowerShell' ? 'PowerShell' : 'Bash'
   // adjustJobs sizes a build only when its command can be rewritten to the count chosen. So does the owner's switch
-  // while it is on, whatever the option says, but only where that lowers the count: a tool that would run one job is
-  // left as written.
+  // while it is on, whatever the option says, but only for a tool that uses every core by itself (cargo, ninja), where
+  // a count can only lower it: every other command is left as written.
   const busy = await busyRule(c, $)
-  const adjust = (c.cfg.adjustJobs || (busy !== null && lowersJobs(busy.sw, job.demands))) && rewriteJobs(job.command, job.demands, 1, shell) !== null
+  const adjust = (c.cfg.adjustJobs || (busy !== null && lowersJobs(job.demands))) && rewriteJobs(job.command, job.demands, 1, shell) !== null
   const gpu = Number(/\bCUDA_VISIBLE_DEVICES\s*=\s*['"]?(\d+)/.exec(job.command)?.[1] ?? 0)
   const ask = { who, ids: job.ids, want: { kind: 'rules' as const, demands: job.demands, adjustJobs: adjust, gpu }, hardware: job.labels, reason: job.command.slice(0, REASON_MAX), minutes: DEFAULT_EXPECTED_MIN, shared: false }
   const got = await leaseFor(c, $, ask, job, budget).catch((err: unknown) => ({ thrown: messageOf(err) }))

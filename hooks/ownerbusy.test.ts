@@ -293,3 +293,30 @@ test('busy: a change made in another window while this one writes is kept', LEAS
   expect(stateOf(w)).toMatchObject({ on: false, cores: 2, widgetClosed: true })
   expect([...w.files.keys()].filter(k => k.includes('owner-busy'))).toEqual([statePath(w)])
 })
+
+// Which tools the switch may give a job count: only those that use every core when none is given, so the count can
+// only lower them. Every other one is left as written and runs one at a time, at its own parallelism.
+const AS_WRITTEN = 'as written'
+const TOOLS: ReadonlyArray<readonly [command: string, runs: string, why: string]> = [
+  ['cargo build', 'export CARGO_BUILD_JOBS=4; cargo build', 'cargo uses every core by itself'],
+  ['ninja', 'ninja -j4', 'ninja uses every core by itself'],
+  ['make', AS_WRITTEN, 'make runs one job by itself'],
+  ['cmake --build build', AS_WRITTEN, 'cmake passes no count on: one job with Makefiles'],
+  ['ctest', AS_WRITTEN, 'ctest runs one test at a time by itself'],
+  ['msbuild app.sln', AS_WRITTEN, 'msbuild builds one project at a time without -m'],
+  ['dotnet build', AS_WRITTEN, 'its count is not the plugin\'s to set'],
+  ['npm run build', AS_WRITTEN, 'the script decides; no count to set'],
+  ['gradle build', AS_WRITTEN, 'its workers are not the plugin\'s to set'],
+  ['mvn package', AS_WRITTEN, 'one thread without -T'],
+  ['go test ./...', AS_WRITTEN, 'its count is not the plugin\'s to set'],
+  ['pytest', AS_WRITTEN, 'one process without -n'],
+]
+
+test('busy: the switch gives a job count only to tools that use every core by themselves', LEASES, async ($, on) => {
+  const seen = shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  switchOn(w)
+  for (const [command] of TOOLS) expect((await bash($, command)).deny).toBeUndefined()
+  expect(seen.ran).toEqual(TOOLS.map(([command, runs]) => (runs === AS_WRITTEN ? command : runs)))
+})

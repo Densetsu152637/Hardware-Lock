@@ -75,13 +75,17 @@ export type WaiterAsk = { resources: readonly string[]; amounts?: Readonly<Recor
 export const barredWaiter = (sw: BusySwitch, w: WaiterAsk): boolean =>
   (sw.gpuBlocked && [...w.resources, ...Object.keys(w.amounts ?? {})].some(isCard)) || (w.jobs ?? 0) > sw.cores
 
+/** The classes whose tool uses every core by itself when no job count is given: a count the switch sets can only lower them. */
+const USES_EVERY_CORE: ReadonlySet<string> = new Set(['cargo', 'ninja'])
+
 /**
- * Whether the switch alone may choose a build's job count: only where that lowers it. A tool that runs one job when
- * none is given (make) is left as written; one that takes every core, or more than the limit, is run at the limit.
+ * Whether the switch alone may choose a build's job count: only for a tool that would use every core by itself (cargo,
+ * ninja). Every other is left as written: make runs one job, and `cmake --build` passes no count on, so with Makefiles
+ * it runs one job too and a count would raise it.
  */
-export const lowersJobs = (sw: BusySwitch, demands: readonly RuleDemand[]): boolean => {
-  const fallback = choosableDemand(demands)?.jobs?.fallback
-  return fallback === 'cores' || (typeof fallback === 'number' && fallback > sw.cores)
+export const lowersJobs = (demands: readonly RuleDemand[]): boolean => {
+  const cls = choosableDemand(demands)?.cls
+  return cls !== undefined && USES_EVERY_CORE.has(cls)
 }
 
 /** Whether a refusal is the switch's own (then no job count is advised: none would be admitted). */
