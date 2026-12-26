@@ -11,7 +11,7 @@ export type CargoEnv = { targetDir?: string; buildTargetDir?: string }
 export type Written = { target: string; project?: string }
 
 /** One simple command: its words with quotes removed, and whether what follows it still runs in the same shell state. */
-type Segment = { words: string[]; ends: boolean }
+type Segment = { words: string[]; ends: boolean; /** What follows is `||`. */ or?: boolean }
 
 /** The simple commands of a line; undefined when it cannot be split: an open quote or a here-document. */
 function split(command: string, isWindows: boolean): Segment[] | undefined {
@@ -26,9 +26,9 @@ function split(command: string, isWindows: boolean): Segment[] | undefined {
     word = ''
     has = false
   }
-  const endSegment = (ends: boolean) => {
+  const endSegment = (ends: boolean, or = false) => {
     endWord()
-    if (words.length > 0) segments.push({ words, ends })
+    if (words.length > 0) segments.push({ words, ends, ...(or ? { or } : {}) })
     words = []
     redirected = false
   }
@@ -61,7 +61,7 @@ function split(command: string, isWindows: boolean): Segment[] | undefined {
       i++
     } else if (c === '|' || c === '&') {
       // After a pipe, `||` or `&` the folder and the variables are not certain.
-      endSegment(true)
+      endSegment(true, c === '|' && text[i + 1] === '|')
     } else {
       has = true
       word += c
@@ -167,4 +167,40 @@ export function writtenPaths(w: Where, env: CargoEnv): Written[] {
     if (ends) break
   }
   return written
+}
+
+/** Builtins that only set or print: where they run says nothing about the folder a job runs in. */
+const NEUTRAL = /^(?:export|set|unset|echo|printf|true|:|exit|return|Write-Host|Write-Output)$/i
+const LEAVES = /^(?:exit|return|die|throw)$/i
+
+/**
+ * The folders the commands of a line run in, seen from the shell's folder `cwd`, following plain `cd`, `pushd` and
+ * `Set-Location`. Undefined when that cannot be told: a here-document or open quote, `popd`, a subshell or block, a `cd`
+ * to a variable or a substitution.
+ */
+export function runFolders(command: string, cwd: string, isWindows: boolean): string[] | undefined {
+  const segments = split(command, isWindows)
+  if (!segments || !cwd) return undefined
+  let base: string = cwd
+  const folders = new Set<string>()
+  for (let i = 0; i < segments.length; i++) {
+    const { words, ends, or } = segments[i] as Segment
+    const at = words.findIndex(x => !/^\w+=/.test(x))
+    const program = words[at]
+    if (program === undefined || /^\$(?:env:)?\w+=/i.test(program) || (/^\$(?:env:)?\w+$/i.test(program) && words[at + 1] === '=')) continue
+    if (CD.test(program) || /^(?:pushd|push-location)$/i.test(program)) {
+      // In a pipe or behind `&` the change stays in its subshell.
+      if (ends && !or) continue
+      const to = words.slice(at + 1).filter(x => !(x.length > 1 && x.startsWith('-')) && !(isWindows && /^\/d$/i.test(x)))
+      const next = to.length === 1 ? resolve(to[0] as string, base, isWindows) : undefined
+      if (next === undefined) return undefined
+      // `cd x || something` goes on where it was when the cd fails, unless that something leaves.
+      if (or && !LEAVES.test(segments[i + 1]?.words[0] ?? '')) folders.add(base)
+      base = next
+      continue
+    }
+    if (/^(?:popd|pop-location|source|\.)$/i.test(program) || /^[({]|^(?:case|function)$/.test(program)) return undefined
+    if (!NEUTRAL.test(program)) folders.add(base)
+  }
+  return folders.size > 0 ? [...folders] : [base]
 }
