@@ -57,7 +57,7 @@ export const queueOf = (waiters: readonly Waiter[], now: number): Waiter[] =>
 // ---- heavy-run patterns -----------------------------------------------------------------------------------------
 
 /** Where a command starts: the line start or after ; & | (, past spaces, VAR=value prefixes and wrappers such as sudo, time, nohup, nice, env, timeout N. */
-export const AT = String.raw`(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:(?:sudo|time|nohup|nice(?:\s+-n\s+\S+)?|env|timeout\s+\S+)\s+(?:\w+=\S*\s+)*)*`
+export const AT = String.raw`(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:(?:do|then|else|sudo|time|nohup|nice(?:\s+-n\s+\S+)?|env|timeout(?:\s+-{1,2}[A-Za-z][\w-]*(?:=\S+)?(?:\s+\d+[smhd]?(?=\s+\d))?)*\s+\S+)\s+(?:\w+=\S*\s+)*)*`
 
 // A line that writes its here-document to a file or prints it is data; one that names or pipes into a shell, an
 // interpreter or an evaluator (or runs the text some other way) is a command. The name is a whole word that starts a

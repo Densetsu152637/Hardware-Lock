@@ -44,6 +44,8 @@ export const PRIORS: Readonly<Record<string, Prior>> = {
   'go test': { terms: { cpu: linear(0, 1), ram: linear(1024, 256), disk: fixed(30) }, tool: 'go', fallback: 'cores' },
   'npm build or test': { terms: { cpu: fixed(2), ram: fixed(2048), disk: fixed(20) } },
   pytest: { terms: { cpu: linear(0, 1), ram: fixed(1024), disk: fixed(20) }, tool: 'pytest', fallback: 1 },
+  // A built test program: its test threads are its cores; nothing is compiled.
+  'cargo test binary': { terms: { cpu: linear(0, 1), ram: fixed(2048) } },
   benchmark: { terms: { cpu: ALL, ram: fixed(1024) } },
   'load generator': { terms: { cpu: ALL, ram: fixed(1024) } },
   stress: { terms: { cpu: ALL, ram: ALL } },
@@ -68,7 +70,7 @@ const CLASS_OF_LABEL: Readonly<Record<string, string>> = {
   'cargo flash': 'flashing', 'fastboot flash': 'flashing', 'flash image': 'flashing',
   'bulk copy or disk benchmark': 'bulk io', dd: 'disk benchmark', 'recursive copy': 'bulk io', archive: 'bulk io',
   'PowerShell copy or archive': 'bulk io', 'docker build': 'bulk io', 'git clone': 'bulk io',
-  cargo: 'cargo', 'npm build or test': 'npm build or test', pytest: 'pytest', dotnet: 'dotnet', msbuild: 'dotnet',
+  cargo: 'cargo', 'cargo test binary': 'cargo test binary', 'npm build or test': 'npm build or test', pytest: 'pytest', dotnet: 'dotnet', msbuild: 'dotnet',
   'gradle or maven': 'gradle', make: 'make', ninja: 'ninja', 'cmake --build': 'cmake --build', 'go test ./...': 'go test',
 }
 
@@ -106,6 +108,10 @@ export const demandOf = (m: MatchedRule): RuleDemand => {
   const prior = cls === undefined ? undefined : PRIORS[cls]
   if (cls === undefined || !prior) return { cls: m.label, terms: wholeTerms(m.resources) }
   const terms = { ...wholeTerms(m.resources.filter(r => !(r in prior.terms))), ...prior.terms }
+  if (cls === 'cargo test binary') {
+    const threads = testThreadsOf(m.segment)
+    return { cls, terms, jobs: { ask: threads === undefined ? { kind: 'default' } : { kind: 'given', j: threads }, fallback: 'cores', adjustable: false } }
+  }
   if (!prior.tool) return { cls, terms }
   const isTest = cls === 'cargo' && /\bcargo\s+(?:\+\S+\s+)?test\b/.test(m.segment)
   const jobs: Elastic = {

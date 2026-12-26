@@ -2,6 +2,7 @@ import { AT, stripProse } from './logic'
 import { amountMap } from './records'
 import type { Amount } from './records'
 import { demandOf } from './demand'
+import { testBinaryRuns, usesGpu } from './testbins'
 import type { RuleDemand } from './demand'
 
 // Classifying commands: the built-in and user rules, what a command needs, and the canonical order of lock ids. Pure.
@@ -178,22 +179,34 @@ const realMatch = (text: string, r: Compiled): string | null => {
   return null
 }
 
+/** The rule of a built test program started directly: a test run like `cargo test`, on the processor and memory. */
+const TEST_BINARY = { resources: ['cpu', 'ram'], label: 'cargo test binary', kind: 'build' as const, demand: undefined, isUser: false }
+
+/** A test run that uses the graphics card needs it and its memory too. */
+const withGpu = <R extends { label: string; resources: string[]; isUser: boolean }>(hit: { r: R; segment: string }, command: string) =>
+  !hit.r.isUser && (hit.r.label === 'cargo test binary' || (hit.r.label === 'cargo' && /\bcargo\s+(?:\+\S+\s+)?test\b/.test(hit.segment))) && usesGpu(hit.segment, command)
+    ? { segment: hit.segment, r: { ...hit.r, resources: [...new Set([...hit.r.resources, ...GPU_JOB])] } }
+    : hit
+
 /** What a command needs, from its text with prose removed (quoted words, heredoc bodies and the like never count). `options.builds` false skips build rules. */
 export const classify = (command: string, rules: Rules, options: { builds: boolean }): Classified => {
   const text = stripProse(command)
-  const hits = rules.compiled.flatMap(r => {
-    const segment = r.kind !== 'build' || options.builds ? realMatch(text, r) : null
-    return segment === null ? [] : [{ r, segment }]
-  })
+  const hits = [
+    ...rules.compiled.flatMap(r => {
+      const segment = r.kind !== 'build' || options.builds ? realMatch(text, r) : null
+      return segment === null ? [] : [{ r, segment }]
+    }),
+    ...(options.builds ? testBinaryRuns(text, command).map(segment => ({ r: TEST_BINARY, segment })) : []),
+  ].map(hit => withGpu(hit, command))
   const matched = hits.map(x => x.r)
   if (matched.some(r => r.resources.length === 0)) return { resources: [], wantsDisk: false, wantsCwdDisk: false, buildOnly: false, labels: [], isExempt: true, demands: [] }
-  const wantsCwdDisk = matched.some(r => r.kind === 'build')
+  const wantsCwdDisk = matched.some(r => r.kind === 'build' && r.resources.includes('disk'))
   const labels = [...new Set(matched.map(r => r.label))]
   return {
     resources: sortIds(matched.flatMap(r => r.resources.filter(x => x !== 'disk'))),
     wantsDisk: matched.some(r => r.resources.includes('disk')) || wantsCwdDisk,
     wantsCwdDisk,
-    buildOnly: labels.length > 0 && matched.every(r => r.kind === 'build'),
+    buildOnly: labels.length > 0 && matched.every(r => r.kind === 'build' && !r.resources.includes('gpu')),
     labels,
     isExempt: false,
     demands: hits.map(({ r, segment }) => demandOf({ label: r.label, resources: r.resources, demand: r.demand, segment, isUser: r.isUser })),
