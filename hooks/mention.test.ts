@@ -76,6 +76,22 @@ test('mention: a program that may run what it does not show counts whole', () =>
   for (const command of rows) expect(labels(command), command).toContain('cargo')
 })
 
+test('mention: a program whose output or file is run elsewhere, or that hands a command to rg, git or gh, counts whole', () => {
+  const printed = 'print("cargo test")'
+  const rows = [
+    doc("python - <<'EOF'", 'open("r.py","w").write("import os; os.system(\'cargo test\')")') + '\npython r.py',
+    `C="$(python - <<'EOF'\n${printed}\nEOF\n)"; $C`,
+    `$(python - <<'EOF'\n${printed}\nEOF\n)`,
+    doc("python - <<'EOF' | ssh h", printed),
+    doc("python - <<'EOF' | wsl", printed),
+    doc("python - <<'EOF' > r && /tmp/r", printed),
+    doc(PY, 'import subprocess', 'subprocess.run(["rg","--pre","cargo test","x"])'),
+    doc(PY, 'import subprocess', 'subprocess.run(["git","-c","core.pager=cargo test","log"])'),
+    doc(PY, 'import subprocess', 'subprocess.run(["gh","alias","set","x","!cargo test"])'),
+  ]
+  for (const command of rows) expect(labels(command), command).toContain('cargo')
+})
+
 test('mention: a substitution with a quoted or case parenthesis, and text that is produced and then run, count', () => {
   const printed = 'print("cargo test")'
   const rows = [

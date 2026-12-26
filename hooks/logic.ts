@@ -121,7 +121,13 @@ const substitutions = (text: string): string | null => {
 }
 
 /** What may run what a program on standard input printed or wrote. */
-const RUNS_OUTPUT = /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|iex|Invoke-Expression|eval|source)(?:\.exe)?(?![\w.-])|<\(|\.\/|(?:^|[;&|\n])[ \t]*\.[ \t]|\bwhile\s+read\b/i
+const RUNS_OUTPUT = /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|iex|Invoke-Expression|eval|source|ssh|wsl)(?:\.exe)?(?![\w.-])|<\(|\.\/|(?:^|[;&|\n])[ \t]*\.[ \t]|\bwhile\s+read\b/i
+/** An interpreter given a script file, which the program may have written. */
+const RUNS_SCRIPT = /(?<![\w.-])(?:python[\d.]*|py|node|deno|perl|ruby)(?:\.exe)?(?:[ \t]+-[\w-]+)*[ \t]+[^\s;&|<>-][^\s;&|<>]*\.(?:py|js|mjs|cjs|ts|pl|rb)\b/i
+/** A command word the text does not name: a variable, a substitution or an absolute path. */
+const RUNS_UNNAMED = /(?:^|[;&|\n]|\b(?:do|then|else)\b)[ \t]*["']?(?:\$\(|\$\{?\w+\}?(?![\w:}]*[ \t]*\+?=)|[\\/]|[A-Za-z]:[\\/])/
+/** The command that reads the here-document, at the end of the text before the `<<`. */
+const OWN_PROGRAM = /[^\s;&|()$"'`]*(?<![\w.-])(?:python[\d.]*|py|node)(?:\.exe)?(?![\w.-])[^;&|()\n]*$/i
 /** A quoted word of a test run, or of HWLOCK_GPU: it says what runs, so it is kept. */
 const TEST_WORD = /^[\w:.,=+\/\\ -]+$/
 const TEST_CONTEXT = /(?:(?<![\w-])cargo(?:\.exe)?\s[^;&|\n]*|[\\/]deps[\\/][^;&|\n]*\s|\bHWLOCK_GPU[ \t]*=[ \t]*)$/
@@ -136,7 +142,7 @@ const heredocRuns = (before: string, after: string, body: string, isQuoted: bool
   const isRun = INTERP.test(header)
   if (!isRun && (TEXT_TAKER.test(owner) || WRITES.test(header) || STDIN_DATA.test(header))) return isQuoted ? '' : substitutions(body)
   const program = PROGRAM_ON_STDIN.exec(owner)
-  if (!program || RUNS_OUTPUT.test(around) || INTERP.test(after) || PIPED_INTO_RUN.test(after) || (!isQuoted && /\$\(|`/.test(body))) return null
+  if (!program || [RUNS_OUTPUT, RUNS_SCRIPT, RUNS_UNNAMED].some(r => r.test(around)) || INTERP.test(after) || PIPED_INTO_RUN.test(after) || (!isQuoted && /\$\(|`/.test(body))) return null
   const lines = body.split('\n').slice(0, -1).join('\n')
   const calls = programCalls(lines, (program[1] as string).toLowerCase() === 'node' ? 'node' : 'python', stripProse)
   return calls === null ? null : calls.join('\n')
@@ -169,7 +175,7 @@ export const stripProse = (command: string): string => {
     const header = text.slice(text.lastIndexOf('\n', m.index) + 1, bodyAt)
     const at = m.index - (text.lastIndexOf('\n', m.index) + 1)
     // The lines around the here-document: before it, the rest of its line, and after its end.
-    const around = `${text.slice(0, m.index)}\n${header.slice(at + m[0].length)}\n${text.slice(bodyAt + 1 + body.length)}`
+    const around = `${text.slice(0, m.index).replace(OWN_PROGRAM, '')}\n${header.slice(at + m[0].length)}\n${text.slice(bodyAt + 1 + body.length)}`
     const before = text.slice(text.lastIndexOf('\n', m.index) + 1, m.index)
     const runs = heredocRuns(before, header.slice(at + m[0].length), body, m[2] !== '', around)
     const marker = runs === '' ? '' : `${hold(runs ?? body)}\n`

@@ -46,7 +46,7 @@ const NOT_RUN = /(?:^|\s)(?:--skip|--exclude|--manifest-path|--target-dir)(?:=|\
 const REDIRECT = /\d*(?:>>?|<)\s*&?\s*\S+/g
 const CARGO_TEST = /(?<![\w-])cargo(?:\.exe)?\s+(?:\+\S+\s+)?test(?![\w-])/i
 const SAID = /(?:^|\s)HWLOCK_GPU[ \t]*=[ \t]*([01])(?=\s|$)/i
-const EXPORTED = /^\s*(?:export\s+HWLOCK_GPU|\$env:HWLOCK_GPU)[ \t]*=[ \t]*([01])(?![\w.])/i
+const EXPORTED = /^\s*(?:export(?:\s+\w+=\S*)*\s+HWLOCK_GPU|\$env:HWLOCK_GPU)[ \t]*=[ \t]*([01])(?![\w.])/i
 
 /** The name and arguments of the test run in a simple command, or undefined when it has none. */
 const testWords = (segment: string, command: string): string | undefined => {

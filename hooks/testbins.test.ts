@@ -80,6 +80,7 @@ test('test runs: what is skipped, a folder, a redirect or --no-run names no card
     'bash -c "HWLOCK_GPU=1 cargo test"',
     'HWLOCK_GPU=0 cargo test parse; cargo test gpu_math',
     'export HWLOCK_GPU=1; cargo test',
+    'export A=1 HWLOCK_GPU=1; cargo test',
   ]
   for (const command of withCard) expect(card(command), command).toBe(true)
   expect(card('HWLOCK_GPU=1 pytest'), 'only cargo test and built test programs').toBe(false)

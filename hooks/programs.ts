@@ -33,7 +33,11 @@ const hides = (words: readonly string[]): boolean => {
   if (rest.some(w => SHELL.test(w))) return true
   // A shell given no command text reads it from somewhere else.
   if (SHELL.test(first) && !rest.some(w => COMMAND_OPTION.test(w))) return true
-  return /^(?:.*[\\/])?git(?:\.exe)?$/i.test(first) && RUNS_ARGUMENT.test(rest.join(' '))
+  const program = /^(?:.*[\\/])?(git|rg|gh)(?:\.exe)?$/i.exec(first)?.[1]?.toLowerCase()
+  // A search preprocessor, a configuration value that names a command, a shell alias.
+  if (program === 'rg') return rest.some(w => /^--pre(?:=|$)/.test(w))
+  if (program === 'gh') return rest[0] === 'alias' && rest.some(w => w.startsWith('!'))
+  return program === 'git' && (RUNS_ARGUMENT.test(rest.join(' ')) || rest.some(w => /^(?:core|pager|diff|merge|filter|credential|sequence|gpg)\.[\w.-]+=/i.test(w)))
 }
 
 type Text = { value: string; isFormatted: boolean }
