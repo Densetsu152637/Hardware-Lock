@@ -28,7 +28,7 @@ const SHELLS = new Set(['Bash', 'PowerShell'])
 /** What a command needs: nothing, a set of resources, or not known (the classification or the disk lookup failed). */
 type Need =
   | { kind: 'none' }
-  | { kind: 'needs'; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** A Cargo build: the volumes it writes to below their free space limit. */ low: string }
+  | { kind: 'needs'; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** A Cargo build: the volumes it writes to below their free space limit. */ low: string; /** Why each disk is counted. */ disks: string }
   | { kind: 'unclassified'; error: string }
   | { kind: 'unresolved'; error: string; labels: string }
 
@@ -46,9 +46,10 @@ async function needFor(c: Ctx, $: EngineInterface, command: string): Promise<Nee
   try {
     const l = await layout(c, $)
     const cwd = cls.wantsDisk ? await sessionCwd(c, $) : ''
-    const disks = cls.wantsDisk ? await disksFor(c, $, l, cwd, { command, withCwd: cls.wantsCwdDisk }) : []
+    const use = cls.wantsDisk ? await disksFor(c, $, l, cwd, { command, withCwd: cls.wantsCwdDisk }) : { ids: [], why: {} }
+    const why = use.ids.map(id => `${id} (${use.why[id] ?? 'named'})`).join('; ')
     const low = cls.wantsDisk && cls.labels.includes('cargo') ? await lowVolumes($, { command, cwd, isWindows: l.isWindows }, c.cfg.minFreeDiskGiB) : ''
-    return { kind: 'needs', ids: sortIds([...cls.resources, ...disks]), labels, buildOnly: cls.buildOnly, demands: cls.demands, low }
+    return { kind: 'needs', ids: sortIds([...cls.resources, ...use.ids]), labels, buildOnly: cls.buildOnly, demands: cls.demands, low, disks: why }
   } catch (err) {
     return { kind: 'unresolved', error: messageOf(err), labels }
   }
@@ -102,7 +103,7 @@ const shellCallOf = (e: { tool: unknown; agentId?: unknown }): { command: string
 type Verdict =
   | { kind: 'run'; notes: string[] }
   | { kind: 'deny'; reason: string }
-  | { kind: 'lock'; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[] }
+  | { kind: 'lock'; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; disks: string }
 
 /** The verdict on a command from what it needs and the enforcement mode (never 'off': the guard does not look then). */
 const verdictFor = (enforce: Config['enforce'], need: Need): Verdict => {
@@ -118,7 +119,7 @@ const verdictFor = (enforce: Config['enforce'], need: Need): Verdict => {
       if (enforce === 'warn') return { kind: 'run', notes: [warnUnlocked(`${need.labels}: ${need.ids.join(', ')}`), ...(full ? [`${full}.`] : [])] }
       // Refused before anything is taken or queued: waiting frees no space.
       if (full) return { kind: 'deny', reason: `${full}, so it was not run. Free space first (commands that delete or clean are not refused) or write to another disk; the limit is the minFreeDiskGiB option.` }
-      return { kind: 'lock', ids: need.ids, labels: need.labels, buildOnly: need.buildOnly, demands: need.demands }
+      return { kind: 'lock', ids: need.ids, labels: need.labels, buildOnly: need.buildOnly, demands: need.demands, disks: need.disks }
     }
   }
 }
@@ -164,7 +165,7 @@ export async function guardShell(c: Ctx, $: EngineInterface, e: ToolCallArgs[1],
     case 'run': return withNotes(await next(e), verdict.notes)
     case 'deny': return { deny: verdict.reason }
     case 'lock': {
-      const job: LockJob = { command: call.command, run: call.run, agentId: call.agentId, ids: verdict.ids, labels: verdict.labels, buildOnly: verdict.buildOnly, demands: verdict.demands }
+      const job: LockJob = { command: call.command, run: call.run, agentId: call.agentId, ids: verdict.ids, labels: verdict.labels, buildOnly: verdict.buildOnly, demands: verdict.demands, disks: verdict.disks }
       return c.cfg.lockModel === 'leases' ? runLeased(c, $, e, next, job, budget) : runLocked(c, $, e, next, job, budget)
     }
   }
