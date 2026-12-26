@@ -183,8 +183,8 @@ const realMatch = (text: string, r: Compiled): string | null => {
 const TEST_BINARY = { resources: ['cpu', 'ram'], label: 'cargo test binary', kind: 'build' as const, demand: undefined, isUser: false }
 
 /** A test run that uses the graphics card needs it and its memory too. */
-const withGpu = <R extends { label: string; resources: string[]; isUser: boolean }>(hit: { r: R; segment: string }, command: string) =>
-  !hit.r.isUser && (hit.r.label === 'cargo test binary' || (hit.r.label === 'cargo' && /\bcargo\s+(?:\+\S+\s+)?test\b/.test(hit.segment))) && usesGpu(hit.segment, command)
+const withGpu = <R extends { label: string; resources: string[]; isUser: boolean }>(hit: { r: R; segment: string }, isCard: boolean) =>
+  isCard && !hit.r.isUser && (hit.r.label === 'cargo test binary' || (hit.r.label === 'cargo' && /\bcargo\s+(?:\+\S+\s+)?test\b/.test(hit.segment)))
     ? { segment: hit.segment, r: { ...hit.r, resources: [...new Set([...hit.r.resources, ...GPU_JOB])] } }
     : hit
 
@@ -197,8 +197,10 @@ export const classify = (command: string, rules: Rules, options: { builds: boole
       return segment === null ? [] : [{ r, segment }]
     }),
     ...(options.builds ? testBinaryRuns(text, command).map(segment => ({ r: TEST_BINARY, segment })) : []),
-  ].map(hit => withGpu(hit, command))
-  const matched = hits.map(x => x.r)
+  ]
+  const isCard = usesGpu(text, command)
+  const counted = hits.map(hit => withGpu(hit, isCard))
+  const matched = counted.map(x => x.r)
   if (matched.some(r => r.resources.length === 0)) return { resources: [], wantsDisk: false, wantsCwdDisk: false, buildOnly: false, labels: [], isExempt: true, demands: [] }
   const wantsCwdDisk = matched.some(r => r.kind === 'build' && r.resources.includes('disk'))
   const labels = [...new Set(matched.map(r => r.label))]
@@ -209,7 +211,7 @@ export const classify = (command: string, rules: Rules, options: { builds: boole
     buildOnly: labels.length > 0 && matched.every(r => r.kind === 'build' && !r.resources.includes('gpu')),
     labels,
     isExempt: false,
-    demands: hits.map(({ r, segment }) => demandOf({ label: r.label, resources: r.resources, demand: r.demand, segment, isUser: r.isUser })),
+    demands: counted.map(({ r, segment }) => demandOf({ label: r.label, resources: r.resources, demand: r.demand, segment, isUser: r.isUser })),
   }
 }
 

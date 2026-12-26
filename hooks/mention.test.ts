@@ -59,3 +59,38 @@ test('mention: what a shell or a started process runs still counts', () => {
   ]
   for (const command of rows) expect(labels(command), command).toContain('cargo')
 })
+
+test('mention: a program that may run what it does not show counts whole', () => {
+  const py = (...lines: string[]) => doc(PY, 'import subprocess, os', ...lines)
+  const wraps = [['timeout', '9'], ['env'], ['sudo'], ['time'], ['uv', 'run'], ['wsl'], ['docker', 'run', 'img']]
+  const rows = [
+    ...wraps.map(w => py(`subprocess.run([${[...w, 'bash', '-c', 'cargo test'].map(x => `"${x}"`).join(',')}])`)),
+    py('subprocess.run(["cargo test"],shell=True)'),
+    py('subprocess.run(["bash"],input="cargo test",text=True)'),
+    py('p=subprocess.Popen("sh",stdin=subprocess.PIPE)', 'p.stdin.write(b"cargo test")'),
+    py('os.execvp("bash",["bash","-c","cargo test"])'),
+    py('os.execlp("bash","bash","-c","cargo test")'),
+    py('subprocess.run(["git","bisect","run","sh","-c","cargo test"])'),
+    py('subprocess.run(["git","rebase","-x","cargo test"])'),
+  ]
+  for (const command of rows) expect(labels(command), command).toContain('cargo')
+})
+
+test('mention: a substitution with a quoted or case parenthesis, and text that is produced and then run, count', () => {
+  const printed = 'print("cargo test")'
+  const rows = [
+    `out="$(sed 's/)//' f; cargo test 2>&1)"`,
+    `out="$(grep -E '^[a-z]+\\)' f; cargo test --workspace)"`,
+    'x="$(case $1 in a) cargo test;; esac)"',
+    `eval "$(python - <<'EOF'\n${printed}\nEOF\n)"`,
+    `bash <(python - <<'EOF'\n${printed}\nEOF\n)`,
+    doc("python - <<'EOF' | while read c; do $c; done", printed),
+    doc("python - <<'EOF' > run.sh && . ./run.sh", printed),
+    doc("python - <<'EOF'", 'open("x.sh","w").write("cargo test")') + '\nbash x.sh',
+    'echo cargo test | head -1 | env bash',
+    'echo cargo test | sort | wsl bash',
+    'echo cargo test | tail -1 | sudo -u me bash',
+    'echo cargo test | head -1 > r.sh; ./r.sh',
+  ]
+  for (const command of rows) expect(labels(command), command).toContain('cargo')
+})

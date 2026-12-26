@@ -20,6 +20,21 @@ const HARMLESS = /^(?:git|gh|rg|grep|ls|cat|where|which)(?:\.exe)?$/i
 const SHELL = /^(?:.*[\\/])?(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd)(?:\.exe)?$/i
 /** A script the program may itself have written: what it runs is in the program's text. */
 const SCRIPT = /^\.{1,2}[\\/]|\.(?:sh|bash|ps1|bat|cmd|py|js|mjs|ts)$/i
+/** A shell's option that is followed by the command text. */
+const COMMAND_OPTION = /^(?:-[a-z]*c|-command|\/[ck])$/i
+/** Arguments by which a program that otherwise runs nothing runs one of them. */
+const RUNS_ARGUMENT = /(?:^|\s)(?:bisect\s+run|submodule\s+foreach|filter-branch|-x|--exec(?:=|\s|-path|$)|--pre(?:=|\s|$)|alias\.|!)|\brebase\b.*\s-[a-z]*x/
+/** Call arguments that hand the program text or another program to run. */
+const FEEDS = /^(?:input|stdin|executable|args)\s*=|^\*/
+
+/** Whether `words` may run something this reading of them does not show. */
+const hides = (words: readonly string[]): boolean => {
+  const [first = '', ...rest] = words
+  if (rest.some(w => SHELL.test(w))) return true
+  // A shell given no command text reads it from somewhere else.
+  if (SHELL.test(first) && !rest.some(w => COMMAND_OPTION.test(w))) return true
+  return /^(?:.*[\\/])?git(?:\.exe)?$/i.test(first) && RUNS_ARGUMENT.test(rest.join(' '))
+}
 
 type Text = { value: string; isFormatted: boolean }
 
@@ -76,6 +91,12 @@ function commandOf(code: string, at: number, texts: readonly Text[], strip: (com
     const t = m ? texts[Number(m[1])] : undefined
     return t && !(t.isFormatted && t.value.includes('{')) ? t.value : null
   }
+  // The whole call: what else it is given decides what the first argument means.
+  const call = items(code, at - 1)
+  if (!call) return null
+  const extras = call.parts.slice(1)
+  if (extras.some(p => FEEDS.test(p))) return null
+  const inShell = extras.some(p => /^shell\s*=(?!\s*False\b)/.test(p))
   const rest = code.slice(at)
   const start = at + rest.length - rest.trimStart().length
   const single = /^\u0001\d+\u0001/.exec(code.slice(start))?.[0]
@@ -89,14 +110,17 @@ function commandOf(code: string, at: number, texts: readonly Text[], strip: (com
   } else {
     const list = code[start] === '[' || code[start] === '(' ? items(code, start) : null
     const first = list ? literal(list.parts[0] ?? '') : null
-    if (!list || first === null) return null
+    if (!list || first === null || inShell) return null
     const values = list.parts.map(literal)
     if (values.includes(null) && !HARMLESS.test(first)) return null
     words = values.map(v => v ?? '_')
+    // An argument with spaces is one word here, so what a wrapper in front would make of it is not shown.
+    if (!SHELL.test(first) && !HARMLESS.test(first) && words.some(w => /\s/.test(w))) return null
     line = (SHELL.test(first) ? words : words.map(w => w.replace(/\s+/g, '_'))).join(' ')
     end = list.end
   }
   if (!/^\s*[,)]/.test(code.slice(end))) return null
+  if (hides(words)) return null
   return words.some(w => SCRIPT.test(w)) && !HARMLESS.test(words[0] ?? '') ? null : line
 }
 
@@ -127,6 +151,7 @@ function pythonCalls(body: string, strip: (command: string) => string): string[]
   if (/(?<![\w.])os\b(?!\s*\.)|\bos\s*\.\s*(?:system|popen|startfile|exec\w*|spawn\w*|posix_spawn\w*)\b(?!\s*\()/.test(code)) return null
   const lines: string[] = []
   for (const m of code.matchAll(new RegExp(PYTHON_CALL, 'g'))) {
+    if (/\b(?:exec|spawn|posix_spawn)\w*\s*\($/.test(m[0]) && m[0].startsWith('os')) return null
     const line = commandOf(code, m.index + m[0].length, texts, strip)
     if (line === null) return null
     lines.push(line)

@@ -63,6 +63,28 @@ test('test binaries: the graphics card, by the test name, the arguments or HWLOC
   for (const command of [BIN, `HWLOCK_GPU=0 ${GPU}`, 'D:/gpu/target/debug/deps/parse-0123456789abcdef', 'cargo test', 'cargo build --features gpu', 'HWLOCK_GPU=0 cargo test gpu_math']) expect(card(command), command).toBe(false)
 })
 
+test('test runs: what is skipped, a folder, a redirect or --no-run names no card; quoted words and HWLOCK_GPU do', () => {
+  const card = (command: string) => needs(command).resources.includes('gpu')
+  const without = [
+    'cargo test -- --skip gpu',
+    'cargo test --workspace --exclude gpu-tests',
+    'cargo test --manifest-path F:/gpu/Cargo.toml',
+    'cargo test --target-dir D:/cuda/t',
+    'cargo test > gpu.log',
+    'cargo test --no-run --features cuda',
+  ]
+  for (const command of without) expect(card(command), command).toBe(false)
+  const withCard = [
+    'cargo test --features "cuda"',
+    'cargo test "gpu_render"',
+    'bash -c "HWLOCK_GPU=1 cargo test"',
+    'HWLOCK_GPU=0 cargo test parse; cargo test gpu_math',
+    'export HWLOCK_GPU=1; cargo test',
+  ]
+  for (const command of withCard) expect(card(command), command).toBe(true)
+  expect(card('HWLOCK_GPU=1 pytest'), 'only cargo test and built test programs').toBe(false)
+})
+
 test('test binaries: refused and queued while another session holds the card', MUTEX, async ($, on: On) => {
   const ran = shell(on)
   const w = await rig($, on)
