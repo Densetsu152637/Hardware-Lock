@@ -262,6 +262,8 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `busycommand.ts` | `/hwlock busy`. |
 | `resources.ts` | Public boundary of `rules.ts` (command classification), `disks.ts` (paths, disks, resource names) and `readings.ts` (load readings and the load check). |
 | `logic.ts` | Paths and commands of the lock folder, staleness, queue order, the texts the model reads. |
+| `programs.ts` | What a Python or Node program given on standard input starts. |
+| `testbins.ts` | Built test programs started directly; whether a test run uses the graphics card. |
 | `records.ts` | Owner, waiter and lease records and their parsers. |
 | `demand.ts` | Lease mode: priors per workload class, default shares, checking a tool call's amounts. |
 | `jobs.ts` | The parallelism a build command gives in its own flags. |

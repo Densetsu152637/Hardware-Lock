@@ -6,7 +6,7 @@ const BINARY = /(?:(?:^|[\\/])deps[\\/][\w-]+-(?:[0-9a-f]{16}|[0-9a-f]*[*?][0-9a
 /** A `deps` folder somewhere in a text. */
 const IN_DEPS = /(?:^|[\\/\s"'])deps[\\/]/
 /** Words that stand before the program without being it. */
-const BEFORE = /^(?:do|then|else|elif|if|while|until|!|sudo|time|nohup|nice|env|timeout|gtimeout|stdbuf|command|exec|start|setsid|measure-command|start-process|-filepath|\.|(?:bash|sh|zsh|dash|pwsh|powershell|cmd)(?:\.exe)?|\/[ck]|[A-Za-z_]\w*=.*|\$(?:env:)?\w+=.*|-{1,2}[\w=.:-]*|\d+(?:\.\d+)?[smhd]?)$/i
+const BEFORE = /^(?:do|then|else|elif|if|while|until|!|sudo|time|nohup|nice|env|timeout|gtimeout|stdbuf|command|exec|start|setsid|measure-command|start-process|-filepath|\.|(?:SIG)?(?:KILL|TERM|INT|HUP|QUIT|ABRT)|(?:bash|sh|zsh|dash|pwsh|powershell|cmd)(?:\.exe)?|\/[ck]|[A-Za-z_]\w*=.*|\$(?:env:)?\w+=.*|-{1,2}[\w=.:-]*|\d+(?:\.\d+)?[smhd]?)$/i
 
 /** The names of the variables the line sets to something in a `deps` folder (the raw text: the value may be quoted). */
 const variablesOf = (command: string): Set<string> => new Set([

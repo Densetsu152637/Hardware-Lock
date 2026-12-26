@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.8
+
+- The disk of the session's start folder counts only when a command uses it: the disks are those of the paths in the command and of the folder it runs in, following its `cd`, `pushd` and `Set-Location`. When that folder cannot be told, the session's folder is assumed, and a refusal says why each disk is counted (#23).
+- Text that only mentions a test command takes no lease: unquoted words of `echo`, `printf`, `grep` and `rg`, here-documents handed to `gh` or `git commit`, and strings a Python program on standard input only edits. What a shell, `$(...)` or a started process runs counts as before (#24).
+- A test program Cargo built, started directly from a `deps` folder, is a test run: it takes the cpu (`--test-threads` sets the cores) and RAM. It and `cargo test` also take the graphics card when the test's name or arguments name one, or with `HWLOCK_GPU=1`; `HWLOCK_GPU=0` says they use none (#25).
+- `timeout` with options before a command, and `do`, `then` and `else`, no longer hide the command from the rules that look at the command word.
+- Reading a long command with many quoted strings no longer takes time that grows with the square of its length.
+
 ## 0.4.7
 
 - **"I'm using the PC"**, a switch for the person at the machine. In the desktop app a small widget titled `PC use` opens by itself at the start of a session; if you closed it, `/hwlock busy widget` brings it back. In a terminal, `/hwlock busy on` turns the switch on and `/hwlock busy` shows it.
