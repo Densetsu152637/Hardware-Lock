@@ -1,3 +1,4 @@
+import { programCalls } from './programs'
 import type { Owner, Waiter } from './records'
 
 // Pure logic of Hardware Lock: staleness, the queue order, pattern matching, paths and the texts the model reads. No engine
@@ -79,6 +80,59 @@ const QUOTE_RUNS = [
   /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|python[\d.]*|py|node|deno|perl|ruby)(?:\.exe)?(?:\s+-\S+)*\s*$/i,
 ]
 
+// Commands that take a here-document as text: they publish or record it and run nothing.
+const TEXT_TAKER = /^\s*(?:\w+=\S*\s+)*(?:gh\s+(?:issue|pr|release|api|gist)\b|git(?:\s+-[Cc]\s+\S+)*\s+(?:commit|tag|notes)\b)/
+/** The quoted value of an option that holds words (a title, a message): no part of what the line runs. */
+const WORDS_OPTION = /(\s(?:--title|--body|--message|--subject|--notes|-t|-m|-b)(?:=|\s+))(["'])(?:(?!\2)[^$`])*\2/g
+/** An interpreter that reads its program from the here-document: flags, then nothing or `-` and its arguments. */
+const PROGRAM_ON_STDIN = /^\s*(?:\w+=\S*\s+)*(?:[^\s;&|()]*[\\/])?(python[\d.]*|py|node)(?:\.exe)?(?:\s+(?!-[A-Za-z]*[cmep]\b)--?[A-Za-z][\w-]*(?:=\S+)?)*(?:\s+-(?:\s+[^\s<>-][^\s<>]*)*)?\s*$/i
+/** Commands whose unquoted arguments are words to print or to search for. */
+const PRINTS = new RegExp(`(${AT}(?:echo|printf|grep|egrep|fgrep|rg|findstr|Write-Host|Write-Output|Select-String))(?=[ \\t])[^;&|\\n\`$()<>{}\\u0000]*?(?=[ \\t]*(?:2>(?:&1|/dev/null)[ \\t]*)?(?:$|;|\\n|&&|\\|\\||\\|[ \\t]*(?:head|tail|wc|sort|uniq)\\b))`, 'gi')
+/** Somewhere output is run: nothing printed is then taken for data. */
+const PIPED_INTO_RUN = /\|&?\s*(?:sudo\s+)?(?:[^\s|;&]*[\\/])?(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|python[\d.]*|py|node|perl|ruby|iex|Invoke-Expression|xargs|parallel|source)\b/i
+/** How much of the text before a quote says whether it is run. */
+const QUOTE_CONTEXT = 2_000
+
+/** The command substitutions of a text (`$(...)` and backticks), the only parts of it a shell runs; null when one is open. */
+const substitutions = (text: string): string | null => {
+  const found: string[] = []
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\') { i++; continue }
+    if (text[i] === '`') {
+      const end = text.indexOf('`', i + 1)
+      if (end < 0) return null
+      found.push(text.slice(i, end + 1))
+      i = end
+    } else if (text.startsWith('$(', i)) {
+      let depth = 0, j = i + 1
+      for (; j < text.length; j++) {
+        if (text[j] === '(') depth++
+        else if (text[j] === ')' && --depth === 0) break
+      }
+      if (j >= text.length) return null
+      found.push(text.slice(i, j + 1))
+      i = j
+    }
+  }
+  return found.join(' ')
+}
+
+/**
+ * What of the body of a here-document counts, when the line's `before` and `after` the `<<` say who reads it: null for all
+ * of it (it is run, or it cannot be told), else only the given text. `isQuoted`: the shell expands nothing in the body.
+ */
+const heredocRuns = (before: string, after: string, body: string, isQuoted: boolean): string | null => {
+  const header = `${before}${after}`.replace(WORDS_OPTION, '$1""')
+  const owner = before.split(/&&|[;|(]|(?<![<>])&(?![\d>])/).pop() ?? ''
+  const isRun = INTERP.test(header)
+  if (!isRun && (TEXT_TAKER.test(owner) || WRITES.test(header) || STDIN_DATA.test(header))) return isQuoted ? '' : substitutions(body)
+  const program = PROGRAM_ON_STDIN.exec(owner)
+  if (!program || INTERP.test(after) || PIPED_INTO_RUN.test(after) || (!isQuoted && /\$\(|`/.test(body))) return null
+  const lines = body.split('\n').slice(0, -1).join('\n')
+  const calls = programCalls(lines, (program[1] as string).toLowerCase() === 'node' ? 'node' : 'python', stripProse)
+  return calls === null ? null : calls.join('\n')
+}
+
 /**
  * The command with prose removed, so that words in text do not look like a run. Removed: the body of a here-document or
  * PowerShell here-string whose line only writes it to a file or prints it, and the contents of quoted strings. Kept: a
@@ -104,8 +158,9 @@ export const stripProse = (command: string): string => {
     if (end < 0) return command
     const body = lines.slice(0, end + 1).join('\n')
     const header = text.slice(text.lastIndexOf('\n', m.index) + 1, bodyAt)
-    const isData = (WRITES.test(header) || STDIN_DATA.test(header)) && !INTERP.test(header)
-    const marker = isData ? '' : `${hold(body)}\n`
+    const at = m.index - (text.lastIndexOf('\n', m.index) + 1)
+    const runs = heredocRuns(header.slice(0, at), header.slice(at + m[0].length), body, m[2] !== '')
+    const marker = runs === '' ? '' : `${hold(runs ?? body)}\n`
     text = text.slice(0, bodyAt + 1) + marker + text.slice(bodyAt + 1 + body.length + 1)
     from = bodyAt + 1 + marker.length
   }
@@ -128,6 +183,8 @@ export const stripProse = (command: string): string => {
   }
   // Quoted strings.
   let out = ''
+  // A quote with a word stuck to it ('it's) reads as a slip of the pen: nothing printed is then taken for data.
+  let isOdd = false
   for (let i = 0; i < text.length; i++) {
     const c = text[i] as string
     if (c !== '"' && c !== "'") { out += c; continue }
@@ -137,10 +194,14 @@ export const stripProse = (command: string): string => {
     while (j < text.length && text[j] !== c) j += text[j] === '\\' && escapes ? 2 : 1
     if (j >= text.length) return command
     const inner = text.slice(i + 1, j)
-    if (QUOTE_RUNS[0]?.test(out)) out += inner.replace(/\s+/g, '_') // a path with spaces stays one word
-    else if (QUOTE_RUNS.slice(1).some(r => r.test(out)) || (c === '"' && /\$\(|`/.test(inner))) out += inner
+    const context = out.slice(-QUOTE_CONTEXT)
+    if (QUOTE_RUNS[0]?.test(context)) out += inner.replace(/\s+/g, '_') // a path with spaces stays one word
+    else if (QUOTE_RUNS.slice(1).some(r => r.test(context))) out += inner
+    else if (c === '"' && /\$\(|`/.test(inner)) out += substitutions(inner) ?? inner
+    else if (/\w/.test(text[j + 1] ?? '')) isOdd = true
     i = j
   }
+  if (!isOdd && !PIPED_INTO_RUN.test(out)) out = out.replace(PRINTS, '$1')
   return out.replace(/\u0000(\d+)\u0000/g, (_, n: string) => kept[Number(n)] ?? '')
 }
 
