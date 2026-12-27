@@ -163,6 +163,8 @@ const heredocRuns = (before: string, after: string, body: string, isQuoted: bool
  */
 export const stripProse = (command: string, shell: Shell = 'Bash'): string => {
   let text = command.replace(/\r\n/g, '\n')
+  // PowerShell reads typographic quotes as quotes, so they are read as the plain ones.
+  if (shell === 'PowerShell') text = text.replace(/[\u2018-\u201B]/g, "'").replace(/[\u201C-\u201E]/g, '"')
   // Kept bodies sit behind a marker while quotes are processed, so quotes inside them are not parsed.
   const kept: string[] = []
   const hold = (body: string) => `\u0000${kept.push(body) - 1}\u0000`

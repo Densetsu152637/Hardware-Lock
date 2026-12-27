@@ -45,6 +45,14 @@ const startsCase = (text: string, i: number): boolean => {
   return word.test(text)
 }
 
+/** How many `case` commands are open after the position `i`, with `open` before it: their arms' parens pair with nothing. */
+const openCases = (text: string, i: number, open: number): number => {
+  if (startsCase(text, i)) return open + 1
+  const esac = /(?<=[;&\n)][ \t]*)esac(?![\w-])/y
+  esac.lastIndex = i
+  return open > 0 && esac.test(text) ? open - 1 : open
+}
+
 /**
  * Where the substitution or expansion that starts at `i` ends (the index of its last character), `i` when none starts
  * there, or -1 when it is open or its end cannot be told.
@@ -59,7 +67,7 @@ const nestedEnd = (text: string, i: number, shell: Shell): number => {
   }
   if (text[i] !== '$' || (text[i + 1] !== '(' && text[i + 1] !== '{')) return i
   const isCode = text[i + 1] === '('
-  let depth = 0
+  let depth = 0, cases = 0
   for (let j = i + 2; j < text.length; j++) {
     const c = text[j] as string
     if (c === (shell === 'PowerShell' ? '`' : '\\')) { j++; continue }
@@ -67,11 +75,17 @@ const nestedEnd = (text: string, i: number, shell: Shell): number => {
     const comment = isCode ? commentEnd(text, j, shell, false) : j
     if (inner !== j) j = inner
     else if (comment > j) j = comment - 1
-    // In "${x:-'}" the quote is a plain character, in "${x#'}'}" it is not.
-    else if (c === "'" && !isCode) return -1
+    // In "${x:-'a'}" a quote is a plain character or opens a string, by operator and shell version: only a pair around
+    // nothing that either reading would see differently is read.
+    else if (c === "'" && !isCode) {
+      const end = text.indexOf("'", j + 1)
+      if (end < 0 || /[{}()"`$\\\n]/.test(text.slice(j + 1, end))) return -1
+      j = end
+    }
     else if (c === '"' || c === "'") j = closingQuote(text, j, shell)
     // The `)` of a case arm does not end the substitution.
-    else if (isCode && startsCase(text, j)) return -1
+    else if (isCode && openCases(text, j, cases) !== cases) cases = openCases(text, j, cases)
+    else if (cases > 0 && (c === '(' || c === ')')) continue
     else if (isCode && c === '(') depth++
     else if (c === (isCode ? ')' : '}') && depth-- === 0) return j
     if (j < 0) return -1
@@ -122,33 +136,54 @@ export const commentEnd = (text: string, i: number, shell: Shell, inTicks: boole
 
 /**
  * Whether the position `at` lies inside a quoted string or a comment, so that a `<<` or `@'` there is only text. Inside
- * a command substitution of a double-quoted string it is code again.
+ * a command substitution of a double-quoted string it is code again, with its own strings and comments.
  */
 export const isInData = (text: string, at: number, shell: Shell): boolean => {
-  let inTicks = false
-  for (let i = 0; i < at; i++) {
-    const c = text[i] as string
-    if (escapesNext(text, i, shell)) { i++; continue }
-    if (c === '`' && shell === 'Bash') { inTicks = !inTicks; continue }
-    const comment = commentEnd(text, i, shell, inTicks)
-    if (comment > i) {
-      if (comment > at) return true
-      i = comment - 1
-    } else if (c === '"') {
-      const escape = shell === 'PowerShell' ? '`' : /^(?:[A-Za-z]:[\\/]|\\\\)/.test(text.slice(i + 1, i + 4)) ? '' : '\\'
-      let depth = 0, j = i + 1
-      for (; j < at; j++) {
-        if (text[j] === escape) j++
-        else if (text.startsWith('$(', j)) { depth++; j++ } else if (depth > 0 && text[j] === ')') depth--
-        else if (depth === 0 && text[j] === '"') break
-      }
-      if (j >= at) return depth === 0
-      i = j
-    } else if (c === "'") {
-      const end = closingQuote(text, i, shell)
-      if (end < 0 || end >= at) return true
-      i = end
+  const esc = shell === 'PowerShell' ? '`' : '\\'
+  // Both walks read up to `at` and no further (what follows may be a here-document's body): they return the answer when
+  // `at` is reached, else the index of the character that ends the substitution or the string.
+  const code = (from: number, isNested: boolean): boolean | number => {
+    let inTicks = false, depth = 0, cases = 0
+    for (let i = from; i < at; i++) {
+      const c = text[i] as string
+      if (escapesNext(text, i, shell) || (isNested && c === esc)) { i++; continue }
+      if (c === '`' && shell === 'Bash') { inTicks = !inTicks; continue }
+      const comment = commentEnd(text, i, shell, inTicks)
+      if (comment > i) {
+        if (comment > at) return true
+        i = comment - 1
+      } else if (c === '"') {
+        const end = doubleQuoted(i)
+        if (typeof end === 'boolean') return end
+        i = end
+      } else if (c === "'") {
+        const end = closingQuote(text, i, shell)
+        if (end < 0 || end >= at) return true
+        i = end
+      } else if (!isNested) continue
+      else if (openCases(text, i, cases) !== cases) cases = openCases(text, i, cases)
+      else if (cases > 0) continue
+      else if (c === '(') depth++
+      else if (c === ')' && depth-- === 0) return i
     }
+    return false
   }
-  return false
+  const doubleQuoted = (open: number): boolean | number => {
+    const escape = shell === 'PowerShell' ? '`' : /^(?:[A-Za-z]:[\\/]|\\\\)/.test(text.slice(open + 1, open + 4)) ? '' : '\\'
+    for (let j = open + 1; j < at; j++) {
+      if (text[j] === escape) j++
+      else if (text[j] === '"') return j
+      else if (text.startsWith('$(', j)) {
+        const end = code(j + 2, true)
+        if (typeof end === 'boolean') return end
+        j = end
+      } else {
+        // A `${...}` or a backtick substitution has quotes of its own too.
+        const end = nestedEnd(text, j, shell)
+        if (end > j && end < at) j = end
+      }
+    }
+    return true
+  }
+  return code(0, false) === true
 }
