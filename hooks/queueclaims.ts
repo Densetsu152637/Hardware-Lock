@@ -100,23 +100,48 @@ const claimantsAhead = (line: readonly InLine[], key: string, ids: readonly stri
   return line.slice(0, at < 0 ? line.length : at).filter(x => ids.some(id => id in x.req.amounts)).slice(0, QUEUE_SCAN).filter(x => x.claims)
 }
 
+/** The line, and the answers of waitsForAsker that hold for it. */
+type Line = { line: readonly InLine[]; known: Map<string, boolean> }
+
+/** After so many judgements of the line a claim once found waived stays waived. */
+const WAIVED_STAY_AFTER = 4
+
 /**
- * The line, first to last. Each waiter is judged beside the claims ahead of it on its own resources, whatever the asker
- * wants, and also those waived for the asker: they still hold that waiter back.
+ * The line, first to last. Each waiter is judged on its own resources, whatever the asker wants, beside the claims ahead that
+ * are really made against it, exactly as its own request is: one held back only by a claim waived for it must reserve its
+ * demand, or small jobs pass it for ever. What is waived for it can depend on waiters behind it (one ahead waits for a lease
+ * they keep, and they for a lease of its), so the whole line is judged again until nothing changes: mostly twice. The answers
+ * can go round: a waiter runs because a claim is waived for it, then holds nobody back, so that claim no longer seems to wait
+ * for it. A waived claim therefore stays waived after WAIVED_STAY_AFTER rounds; there are only so many claims, so it ends.
  */
-const lineOf = (q: ClaimsInput): InLine[] => {
-  const line: InLine[] = []
-  for (const w of queueOf(q.waiters, q.now)) {
-    const key = ownerKeyOf(w), req = waiterRequest(w, q.caps)
-    const before = claimantsAhead(line, key, Object.keys(req.amounts)).map(x => x.req).reduce(plus, {})
+const lineOf = (q: ClaimsInput): Line => {
+  const line: InLine[] = queueOf(q.waiters, q.now).map(w => ({ w, key: ownerKeyOf(w), req: waiterRequest(w, q.caps), servable: false, claims: false }))
+  let known = new Map<string, boolean>()
+  for (let pass = 1; judgeLine(q, line, known); pass++) known = new Map(pass < WAIVED_STAY_AFTER ? [] : [...known].filter(([, waits]) => waits))
+  return { line, known }
+}
+
+/** Judges every waiter of the line once more, first to last; whether any answer changed. */
+const judgeLine = (q: ClaimsInput, line: readonly InLine[], known: Map<string, boolean>): boolean => {
+  let isChanged = false
+  for (const x of line) {
+    const { w, key, req } = x
+    const before = claimsAgainst(q, { line, known }, key, Object.keys(req.amounts), keptIds(q, key)).map(c => c.kept).reduce(plus, {})
     const servable = fits({ req, used: q.used, claimed: before, caps: q.caps, live: q.live ?? {}, sampled: q.sampled ?? {} }).ok
     // Only capacity that others' leases hold back is worth reserving: with every lease gone but the waiter's own and its session's
     // (which it cannot wait out) it must fit beside the outside use.
     const claims = servable || (isAged(w, q.now) && fitsBeside(q, req, (q.leases ?? []).filter(l => holdsBack(l, key)), before).ok)
-    line.push({ w, key, req, servable, claims })
+    if (servable === x.servable && claims === x.claims) continue
+    isChanged = true
+    x.servable = servable
+    x.claims = claims
   }
-  return line
+  return isChanged
 }
+
+/** The resources owner `key` holds under a tool lease of its own: an aged claim on them is waived for it (F7). */
+const keptIds = (q: ClaimsInput, key: string): string[] =>
+  (q.leases ?? []).filter(l => l.kind === 'tool' && ownerKeyOf(l) === key).flatMap(l => Object.keys(l.amounts))
 
 /** A request without `ids`. */
 const without = (r: Request, ids: readonly string[]): Request =>
@@ -159,7 +184,7 @@ const findsAsker = (q: ClaimsInput, line: readonly InLine[], asker: string, firs
   const found = new Set([first])
   // A Set is walked in insertion order, those added on the way included.
   for (const x of found) {
-    const own = leases.filter(l => l.kind === 'tool' && ownerKeyOf(l) === x.key).flatMap(l => Object.keys(l.amounts))
+    const own = keptIds(q, x.key)
     const rivals = claimantsAhead(line, x.key, Object.keys(x.req.amounts))
       .filter(r => !r.servable && !(isAhead(x) && waitsForAsker(q, line, x.key, r, known)))
       .map(r => ({ r, amounts: without(r.req, own).amounts }))
@@ -176,6 +201,12 @@ const findsAsker = (q: ClaimsInput, line: readonly InLine[], asker: string, firs
   return false
 }
 
+/** The claims really made against owner `key`: none of a waiter that waits for it, and none of an aged one on what it keeps itself (`exempt`). */
+const claimsAgainst = (q: ClaimsInput, { line, known }: Readonly<Line>, key: string, ids: readonly string[], exempt: readonly string[]): { x: InLine; kept: Request }[] =>
+  claimantsAhead(line, key, ids)
+    .filter(x => x.servable || !waitsForAsker(q, line, key, x, known))
+    .map(x => ({ x, kept: x.servable ? x.req : without(x.req, exempt) }))
+
 /**
  * The claims of the waiters ahead of `me` (queue order, at most QUEUE_SCAN that share a resource with the request): a
  * servable waiter (its demand fits beside the ledger and the claims before it) claims its demand; an aged one claims it
@@ -184,12 +215,8 @@ const findsAsker = (q: ClaimsInput, line: readonly InLine[], asker: string, firs
  */
 export const claimsOf = (q: ClaimsInput): Claims => {
   const out: Claims = { claimed: {}, by: {}, olderOn: [], slowOn: [] }
-  const line = lineOf(q), known = new Map<string, boolean>()
-  for (const x of claimantsAhead(line, q.me, q.ids)) {
-    const { w, req, servable } = x
-    if (!servable && waitsForAsker(q, line, q.me, x, known)) continue
+  for (const { x: { w, req }, kept } of claimsAgainst(q, lineOf(q), q.me, q.ids, q.exempt)) {
     if (w.askedAt === undefined) (w.idleShares === true ? out.slowOn : out.olderOn).push(...Object.keys(req.amounts).filter(id => kindOfId(id) === 'disk'))
-    const kept = servable ? req : without(req, q.exempt)
     out.claimed = plus(out.claimed, kept)
     for (const id of Object.keys(kept.amounts)) if (!out.by[id]) out.by[id] = w
   }

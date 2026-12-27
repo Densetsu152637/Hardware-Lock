@@ -258,9 +258,10 @@ test('claims: a head that waits for the asker through others in line waives its 
   const half = head({ cpu: 12, 'disk-0': 60 }, 141 * MIN), rest = head({ cpu: 12, 'disk-1': 60 }, 130 * MIN, 'third')
   expect(against('a', [half, rest, head({ cpu: 13 }, MIN, 'a')], chain)).toBe(12)
   expect(against('me', [half, rest, head({ cpu: 13 }, MIN, 'a')], chain)).toBe(0)
-  // Behind a claim on every core third claims nothing, so nothing refuses a its core: it does not wait for me.
+  // Behind a claim on every core third claims nothing, so nothing refuses a its core: it does not wait for me. It can run
+  // now, because the claim of big is waived for it, so its core is claimed beside those of big.
   expect(against('a', [big, third, head({ cpu: 1 }, MIN, 'a')], chain)).toBe(0)
-  expect(against('me', [big, third, head({ cpu: 1 }, MIN, 'a')], chain)).toBe(24)
+  expect(against('me', [big, third, head({ cpu: 1 }, MIN, 'a')], chain)).toBe(25)
 })
 
 test('claims: a waiter behind one that claims nothing, or nothing against it, does not wait for what that one waits for', () => {
@@ -286,6 +287,34 @@ test('claims: a waiter is judged with every claim that holds it back, also one o
   expect(against('me', [y, x(140 * MIN)], card)).toBe(0)
   expect(against('other', [y, x(140 * MIN)], card)).toBe(0)
   expect(against('other', [x(140 * MIN)], card)).toBe(24)
+})
+
+test('claims: a waiter is judged without the claims waived for it, so it reserves what only commands hold back', () => {
+  // y waits for the graphics card of x, so its claim is waived for x, who lacks only the cores of commands: x must reserve
+  // them, or small jobs pass it for ever and y waits for x as long.
+  const jobs = tool('other', { cpu: 16 }, { kind: 'command' })
+  for (const kind of ['tool', 'background']) {
+    const leases = [tool('x', { gpu: 60 }, { kind, acquiredAt: 0 }), jobs]
+    const disk = [head({ gpu: 60, 'disk-0': 60 }, 141 * MIN, 'y'), head({ cpu: 20, 'disk-0': 60 }, 140 * MIN, 'x')]
+    expect(against('small', disk, leases)).toBe(20)
+    const cores = [head({ gpu: 60, cpu: 8 }, 141 * MIN, 'y'), head({ cpu: 20 }, 140 * MIN, 'x')]
+    expect(against('small', cores, leases)).toBe(28)
+  }
+})
+
+test('claims: a waiter is judged without the claims on what it keeps itself, as its own request is', () => {
+  // y waits for the disk of z, not for x. Its claim on the cores is waived for x, who keeps two of them (F7).
+  const line = [head({ cpu: 8, 'disk-0': 60 }, 141 * MIN, 'y'), head({ cpu: 20 }, 140 * MIN, 'x')]
+  const leases = [tool('z', { 'disk-0': 60 }), tool('x', { cpu: 2 }), tool('other', { cpu: 12 }, { kind: 'command' })]
+  expect(against('small', line, leases)).toBe(28)
+})
+
+test('claims: a claim waived through a waiter further back in line does not keep a waiter from reserving either', () => {
+  // big waits for the disk of a, and a, last in line, for the graphics card of x.
+  const line = [big, head({ cpu: 20 }, 140 * MIN, 'x'), head({ gpu: 50 }, 130 * MIN, 'a')]
+  const leases = [tool('a', { 'disk-0': 60 }), tool('x', { gpu: 100 }), tool('other', { cpu: 16 }, { kind: 'command' })]
+  expect(against('x', line, leases)).toBe(0)
+  expect(against('small', line, leases)).toBe(44)
 })
 
 test('claims: a long line of owners that each keep something is judged in reasonable time', () => {

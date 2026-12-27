@@ -587,9 +587,16 @@ leases: both last until their owner releases them, mostly once its job is done. 
 judged with only the kept leases and the waiter's own left, and with the claims that are made against it: a waiter waits,
 on each resource it then lacks, for the owners of the kept leases there and for those claimants, and they in turn, when in line, for others.
 
-- *One line for all*: each waiter is judged once, beside the claims ahead of it on its own resources (`lineOf`), and that answer
-  counts for every asker and in the walk above. Before, it was judged beside the claims on the asker's resources only. A waiter held
-  back by a claim on another resource then passed for one that can run now, and no waiver was looked for.
+- *One line for all*: each waiter is judged on its own resources (`lineOf`), and that answer counts for every asker and in the
+  walk above. Before, it was judged beside the claims on the asker's resources only. A waiter held back by a claim on another
+  resource then passed for one that can run now, and no waiver was looked for.
+- *Judged as its own request is*: beside the claims that are really made against it, not those waived for it, nor (F7) an aged
+  claim on what it keeps with a tool lease. Example: `y` waits for the graphics card of `x`, and both want the disk. The claim of
+  `y` is waived for `x`, who lacks only the cores of running commands. Judged beside that claim `x` would reserve nothing, small jobs
+  would take each core that comes free, and `x` and `y` would wait for ever.
+- *Judged until it settles*: a claim can be waived for a waiter through others behind it in line, so the whole line is judged again
+  until no answer changes, mostly twice. Answers can go round: a waiter that can run thanks to a waiver holds nobody back, and
+  then the claim no longer seems to wait for it. After `WAIVED_STAY_AFTER` rounds a waived claim stays waived, so this ends.
 - *Only real claims count*: a waiter that claims nothing (outside load refuses it, say) refuses nobody, and neither does a claim
   that is waived for the waiter it would hold back. Counted, they would make a waiter that lacks only the room of a command look as if
   it waited for the asker, who could then pass it for as long as they stay in line.
@@ -600,9 +607,8 @@ on each resource it then lacks, for the owners of the kept leases there and for 
   then found to wait for that owner, and the claim is waived.
 - *No starvation*: the waiver holds only while the waiter cannot run anyway. A kept lease that is not in its way waives nothing,
   and once the lease is released its owner is held back like everybody else.
-- Whether a later waiter can run is judged with the waived claims too: they still hold that waiter back.
-- Not covered: two owners that each keep a lease and wait for the other's. No claim is part of that, but a claim of one of them goes
-  on holding others back meanwhile.
+- Not covered: two owners that each keep a lease and wait for the other's, or a waiter for a lease that is never released. No claim
+  is part of that, but the claim of such a waiter goes on holding others back meanwhile.
 - Not covered: a background lease taken in a waiter's way after it could claim, possible while the claim was waived, had lapsed or
   was not made because of outside load. If its owner then needs what the waiter claims, both wait until it releases that lease.
 
