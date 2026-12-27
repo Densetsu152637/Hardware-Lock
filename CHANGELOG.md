@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.4.11
 
+- Text in quotes, in here-documents and in comments no longer counts as a build or other heavy command, read by each shell's own quoting rules.
+- What really runs still counts, also inside `bash -c` and inside a substitution (`$(...)`).
+- Four rare forms stay open: an escaped quote after a Windows path followed by `#`; a `case` inside a substitution with a substitution as its word; an apostrophe inside a quoted default; a here-document body with a substitution that itself holds quotes.
 - The licence changes from MIT + No AI to AGPL + No AI from the next release on; versions already published keep theirs.
 
 ## 0.4.10
