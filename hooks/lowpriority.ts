@@ -16,20 +16,24 @@ const MUST_BE_FIRST = /^\s*(?:(?:#[^\n]*\n|<#[\s\S]*?#>)\s*)*(?:using\s|param\s*
 /** Whether a statement may stand in front of the command. Pure. */
 export const mayPrefix = (command: string, shell: Shell): boolean => shell === 'Bash' || !MUST_BE_FIRST.test(command)
 
+/** The `lowPriority` option: off; on (only where the engine allows the changed text by itself); always (also where it would ask: the question is then about the changed text). */
+export type LowPriority = 'off' | 'on' | 'always'
+
 /** The command with the statement that lowers its shell in front, or null when nothing may stand before it. Pure. */
 export const lowered = (command: string, shell: Shell): string | null =>
   mayPrefix(command, shell) ? `${shell === 'Bash' ? LOWER_POSIX : LOWER_POWERSHELL}${command}` : null
 
 /**
  * The command of an admitted call after the changes nobody asked for: `limited` (its job count bounded while the owner is
- * active; null: none), then its shell lowered where `isLow`. The permission check, a person's prompt and the auto-mode
+ * active; null: none), then its shell lowered unless `low` is off. The permission check, a person's prompt and the auto-mode
  * classifier read the changed text, so it runs only where the engine allows both texts by itself: where it would ask,
- * the question is about the command as written, and that is what runs. Rejects when the engine cannot be asked.
+ * the question is about the command as written, and that is what runs (unless `low` is always). Rejects when the engine cannot be asked.
  */
-export async function runText($: EngineInterface, tool: Shell, input: Readonly<Record<string, unknown>>, command: string, limited: string | null, isLow: boolean): Promise<string> {
+export async function runText($: EngineInterface, tool: Shell, input: Readonly<Record<string, unknown>>, command: string, limited: string | null, low: LowPriority): Promise<string> {
   const bounded = limited ?? command
-  const changed = (isLow ? lowered(bounded, tool) : null) ?? bounded
+  const changed = (low !== 'off' ? lowered(bounded, tool) : null) ?? bounded
   if (changed === command) return command
   const both = await Promise.all([command, changed].map(text => $.tool.check({ tool, input: { ...input, command: text } })))
-  return both.every(x => x.decision === 'allow') ? changed : command
+  const asked = both.map(x => x.decision)
+  return asked.every(d => d === 'allow' || (low === 'always' && d === 'ask' && d === asked[0])) ? changed : command
 }

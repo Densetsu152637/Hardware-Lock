@@ -3,9 +3,9 @@
 ## 0.5.0
 
 - While you use the PC, agents step back: for 5 minutes after the last mouse or keyboard input, new jobs leave 4 of 24 cores free (one in six, at least 2) and the same share of the RAM. Nothing that runs is stopped, and away from the PC the full capacity counts. Windows and macOS; on Linux the last input is not known and nothing is reserved.
-- A `cargo` or `ninja` build without a job count is bounded to the cores left while you are active. A waiting job is sized to what is left, so none waits for cores it cannot get.
-- Every command the lock admits runs below normal priority, with all it starts, in Bash and PowerShell. Where a permission rule covers only the command as written, it runs as written, at normal priority.
-- New options `ownerActive`, `ownerActiveMinutes`, `ownerReserveCores` and `lowPriority`. `status` and refusals say `owner active, 4 cores and 10922 MiB of RAM reserved`.
+- A `cargo` or `ninja` build without a job count, also a line of several `cargo` commands, is held to the cores left while you are active; a lower count in the environment or in Cargo's configuration stays. Every other command that uses every core (`dotnet build`, `pytest -n auto`, `-j 24`) is booked with all of them and runs alone. No job starves: such a job gets its turn once the others are done.
+- Commands the lock admits run below normal priority, with all they start, in Bash and PowerShell, where your permission rules allow the longer text by themselves. Where you or auto mode are asked, the command is shown and run as written, at normal priority; `lowPriority: always` lowers it there too, and the question then shows the longer text.
+- New options `ownerActive`, `ownerActiveMinutes`, `ownerReserveCores` and `lowPriority`. `status` and refusals say `owner active, 4 cores and 10922 MiB of RAM reserved`; `/hwlock status` reads the last input anew after a gap.
 - The Windows sample asks only for the properties it uses and took about 0.16 s less in a comparison on one PC, the last input included.
 - Sessions of an older version on the same lock folder stay correct but know no reserve; reload them to have it everywhere.
 

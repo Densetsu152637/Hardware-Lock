@@ -14,6 +14,7 @@ import { OWNER_ACTIVE_DEFAULTS } from './owneractive'
 import type { OwnerActiveConfig } from './owneractive'
 import { BUSY_OFF } from './ownerbusy'
 import type { BusySwitch } from './ownerbusy'
+import type { LowPriority } from './lowpriority'
 
 // Hardware Lock: machine-wide leases for the resources heavy local jobs compete for: cpu, ram, gpu, vram, attached
 // devices, and each physical disk. A lease is a directory created exclusively, so exactly one owner wins; its holder
@@ -179,7 +180,7 @@ export type Config = {
   /** Lease mode: what admissions leave free while the owner is at the machine. */
   ownerActive: OwnerActiveConfig
   /** Admitted commands run below normal priority. */
-  lowPriority: boolean
+  lowPriority: LowPriority
 }
 
 /** How resources are held: `mutex` (0.3 locks, a 0.3 client) or `leases` (weighted leases, 0.4). */
@@ -232,7 +233,7 @@ export const newCtx = (): Ctx => ({
     learn: LEASE_DEFAULTS.learn,
     minFreeDiskGiB: DEFAULT_MIN_FREE_DISK_GIB,
     ownerActive: { ...OWNER_ACTIVE_DEFAULTS },
-    lowPriority: true,
+    lowPriority: 'on',
   },
   layoutCache: null,
   agentNames: new Map<string, string>(),

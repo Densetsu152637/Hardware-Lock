@@ -78,7 +78,8 @@ export const applyOptions = (c: Ctx, options: PluginOptions) => {
     on: String(options.ownerActive ?? 'on') !== 'off', minutes: numberOption(options.ownerActiveMinutes, OWNER_ACTIVE_DEFAULTS.minutes),
     ...(reserve >= 0 ? { cores: Math.floor(reserve) } : {}),
   }
-  c.cfg.lowPriority = String(options.lowPriority ?? 'on') !== 'off'
+  const low = String(options.lowPriority ?? 'on')
+  c.cfg.lowPriority = low === 'off' || low === 'always' ? low : 'on'
   c.cfg.lockRoot = String(options.lockRoot ?? '').trim()
   c.cfg.th = {
     minFreeRamPercent: numberOption(options.minFreeRamPercent, DEFAULT_THRESHOLDS.minFreeRamPercent),

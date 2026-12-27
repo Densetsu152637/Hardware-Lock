@@ -563,9 +563,13 @@ Learned cpu profiles use the same busy-core readings.
 say. Every version ignores fields it does not know; a version before 0.5.0 drops it when it writes the file. A session
 then uses the value it read last, and measures again at most once a minute when it asks for cores or RAM.
 
-While `now − inputAt` is under `ownerActiveMinutes`, `capacitiesFor` gives the cpu a capacity of cores − reserve. Every
-request, claim and waiter is cut to the capacity in force, so a request for all cores stays servable. The live clause
-keeps the machine's full core count: the owner's own programs use the reserve first. RAM keeps its capacity; its margin
+While `now − inputAt` is under `ownerActiveMinutes`, `capacitiesFor` gives the cpu a capacity of cores − reserve, and
+keeps the full one beside it (`full`). Only a count the lock itself sets or tells is cut to the first: a build whose
+command is rewritten before its admission, `adjustJobs`, and the tool's grant. Every other request, claim and waiter keeps
+the count its command runs with, up to `full`, so a lease never understates its job. The ledger clause admits up to
+`max(capacity, min(request, full))`: a request over the capacity needs a machine with no other grant, and is servable. The
+live clause keeps the machine's full core count: the owner's own programs use the reserve first, and for a request over
+the capacity their use up to the reserve counts as none. RAM keeps its capacity; its margin
 in the live clause becomes `max(margin, min(reserve, total − outside − request))`, so the reserve holds beside other
 grants and gives way to a request that could not run beside it with nothing else granted (an elastic build gets that only
 at its smallest count). An admission whose new reading says that the owner came or went starts again with the other

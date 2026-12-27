@@ -116,6 +116,23 @@ test('the engine would ask: the question is about the command as written, and th
   expect(put).toEqual(['cargo build', 'cargo build'])
 })
 
+test('lowPriority always: where the engine would ask, it asks about the lowered text; a denied text is never put to it', { options: { lockModel: 'leases', lowPriority: 'always' } }, async ($, on) => {
+  const put: string[] = []
+  let changed = 'ask'
+  on('tool.check', (_$, e) => {
+    const command = String((e.input as { command?: string }).command)
+    if (e.tool_use_id === undefined) return { decision: command === 'cargo build' ? 'ask' : changed } as never
+    put.push(command)
+    return { decision: 'allow' } as never
+  })
+  shell(on)
+  machineIs(await rig($, on), 24, 65_536, 2_048)
+  await bash($, 'cargo build')
+  changed = 'deny'
+  await bash($, 'cargo build')
+  expect(put).toEqual([lowered('cargo build', 'Bash'), 'cargo build'])
+})
+
 test('two permission checks per command at most, and a slow engine holds it for 20 ms at most', LEASES, async ($, on) => {
   let asked = 0
   let slow = 0
