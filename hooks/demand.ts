@@ -11,11 +11,14 @@ export type Kind = 'cpu' | 'ram' | 'disk' | 'gpu' | 'vram' | 'device'
 /** One resource's prior: a fixed amount, linear in the parallelism `j`, or the whole resource. */
 export type Term = { kind: 'fixed'; n: number } | { kind: 'linear'; base: number; perJob: number } | { kind: 'all' }
 
+/** A tool's own job count: every core, every core but one, half of them, or a number. */
+export type Fallback = 'cores' | 'cores-1' | 'half' | number
+
 /** How an elastic job's parallelism is read and defaulted. */
 export type Elastic = {
   ask: JobsAsk
   /** The tool's own default when no count is given: every core, or a number. */
-  fallback: 'cores' | number
+  fallback: Fallback
   /** adjustJobs may choose the count (cargo, make, ninja, cmake). */
   adjustable: boolean
   /** cargo test also runs this many test threads (undefined: as many as cores). */
@@ -30,7 +33,7 @@ const linear = (base: number, perJob: number): Term => ({ kind: 'linear', base, 
 const ALL: Term = { kind: 'all' }
 
 /** A static prior: its terms, and the tool whose flags give `j` when it is elastic. */
-type Prior = { terms: Partial<Record<Kind, Term>>; tool?: JobsTool; fallback?: 'cores' | number; adjustable?: boolean }
+type Prior = { terms: Partial<Record<Kind, Term>>; tool?: JobsTool; fallback?: Fallback; adjustable?: boolean }
 
 /** The static priors per workload class *(estimates)*; learned profiles scale them. */
 export const PRIORS: Readonly<Record<string, Prior>> = {
@@ -44,6 +47,14 @@ export const PRIORS: Readonly<Record<string, Prior>> = {
   'go test': { terms: { cpu: linear(0, 1), ram: linear(1024, 256), disk: fixed(30) }, tool: 'go', fallback: 'cores' },
   'npm build or test': { terms: { cpu: fixed(2), ram: fixed(2048), disk: fixed(20) } },
   pytest: { terms: { cpu: linear(0, 1), ram: fixed(1024), disk: fixed(20) }, tool: 'pytest', fallback: 1 },
+  // Test runners: their workers are their cores; memory and disk are fixed.
+  'node test': { terms: { cpu: linear(0, 1), ram: fixed(2048), disk: fixed(20) }, tool: 'node', fallback: 'cores-1' },
+  'jest or vitest': { terms: { cpu: linear(0, 1), ram: fixed(2048), disk: fixed(20) }, tool: 'jest', fallback: 'cores-1' },
+  playwright: { terms: { cpu: linear(0, 1), ram: fixed(4096), disk: fixed(20) }, tool: 'playwright', fallback: 'half' },
+  'deno test': { terms: { cpu: linear(0, 1), ram: fixed(1024), disk: fixed(20) }, tool: 'deno', fallback: 1 },
+  unittest: { terms: { cpu: fixed(1), ram: fixed(1024), disk: fixed(20) } },
+  // A built test program: its test threads are its cores; nothing is compiled.
+  'cargo test binary': { terms: { cpu: linear(0, 1), ram: fixed(2048) } },
   benchmark: { terms: { cpu: ALL, ram: fixed(1024) } },
   'load generator': { terms: { cpu: ALL, ram: fixed(1024) } },
   stress: { terms: { cpu: ALL, ram: ALL } },
@@ -68,8 +79,9 @@ const CLASS_OF_LABEL: Readonly<Record<string, string>> = {
   'cargo flash': 'flashing', 'fastboot flash': 'flashing', 'flash image': 'flashing',
   'bulk copy or disk benchmark': 'bulk io', dd: 'disk benchmark', 'recursive copy': 'bulk io', archive: 'bulk io',
   'PowerShell copy or archive': 'bulk io', 'docker build': 'bulk io', 'git clone': 'bulk io',
-  cargo: 'cargo', 'npm build or test': 'npm build or test', pytest: 'pytest', dotnet: 'dotnet', msbuild: 'dotnet',
+  cargo: 'cargo', 'cargo test binary': 'cargo test binary', 'npm build or test': 'npm build or test', pytest: 'pytest', dotnet: 'dotnet', msbuild: 'dotnet',
   'gradle or maven': 'gradle', make: 'make', ninja: 'ninja', 'cmake --build': 'cmake --build', 'go test ./...': 'go test',
+  'node --test': 'node test', jest: 'jest or vitest', 'vitest run': 'jest or vitest', 'playwright test': 'playwright', 'deno test': 'deno test', unittest: 'unittest',
 }
 
 /** The class a built-in rule's command falls in: its label's class, refined by the command where one label covers two. */
@@ -106,6 +118,10 @@ export const demandOf = (m: MatchedRule): RuleDemand => {
   const prior = cls === undefined ? undefined : PRIORS[cls]
   if (cls === undefined || !prior) return { cls: m.label, terms: wholeTerms(m.resources) }
   const terms = { ...wholeTerms(m.resources.filter(r => !(r in prior.terms))), ...prior.terms }
+  if (cls === 'cargo test binary') {
+    const threads = testThreadsOf(m.segment)
+    return { cls, terms, jobs: { ask: threads === undefined ? { kind: 'default' } : { kind: 'given', j: threads }, fallback: 'cores', adjustable: false } }
+  }
   if (!prior.tool) return { cls, terms }
   const isTest = cls === 'cargo' && /\bcargo\s+(?:\+\S+\s+)?test\b/.test(m.segment)
   const jobs: Elastic = {
@@ -125,7 +141,10 @@ export const termAt = (t: Term, j: number): Amount => {
 }
 
 /** The parallelism a rule runs at when nothing chooses it: its given count, or its tool's default, on `cores` cores. */
-export const defaultJobs = (e: Elastic, cores: number): number => jobsCount(e.ask, cores, e.fallback === 'cores' ? cores : e.fallback)
+export const defaultJobs = (e: Elastic, cores: number): number => jobsCount(e.ask, cores, fallbackCount(e.fallback, cores))
+
+const fallbackCount = (f: Fallback, cores: number): number =>
+  f === 'cores' ? cores : f === 'cores-1' ? Math.max(cores - 1, 1) : f === 'half' ? Math.max(Math.floor(cores / 2), 1) : f
 
 /** The amount per kind of a rule run at `j`; cargo test's cpu is at least its test threads. */
 export const amountsAt = (d: RuleDemand, j: number, cores: number): Partial<Record<Kind, Amount>> => {
@@ -207,4 +226,17 @@ export const checkAmounts = (raw: unknown, isKnown: (id: string) => boolean, cap
   const bad = entries.filter(([id, v]) => v !== 'all' && !(typeof v === 'number' && Number.isFinite(v) && v > 0 && Math.ceil(v) <= capOf(id)))
   if (bad.length > 0) return { ok: false, error: `amounts must be above 0 and at most the capacity: ${bad.map(([id, v]) => `${id}=${String(v)} (capacity ${capOf(id)})`).join(', ')}` }
   return { ok: true, amounts: Object.fromEntries(entries.map(([id, v]) => [id, typeof v === 'number' ? Math.ceil(v) : 'all'])) }
+}
+
+/** The flag that sets a test runner's workers, by class; other elastic classes take `-j`. */
+const WORKER_FLAGS: Readonly<Record<string, string>> = { 'node test': '--test-concurrency=', 'jest or vitest': '--maxWorkers=', playwright: '--workers=' }
+
+/** How a refusal writes a count of `k` for this job: its runner's own flag, else `-j k`; undefined when it has no such flag. */
+export const countFlag = (demands: readonly RuleDemand[], k: number): string | undefined => {
+  const cls = demands.find(d => d.jobs)?.cls
+  if (cls === 'deno test') return undefined
+  const flag = cls === undefined ? undefined : WORKER_FLAGS[cls]
+  if (flag === undefined) return `-j ${k}`
+  // Node ignores the flag after a file.
+  return cls === 'node test' ? `node --test ${flag}${k} <files>, the flag before the files` : `${flag}${k}`
 }

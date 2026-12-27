@@ -3,9 +3,9 @@ import type { EngineInterface } from 'claude-code'
 import type { Layout } from './logic'
 import {
   BASE_RESOURCES, DETECT_LSBLK, DETECT_WINDOWS, FALLBACK_DISK, NET_DISK_ID, NVIDIA_SMI, READ_WINDOWS, UNMAPPED_DISK_ID,
-  loadWarnings, parseLsblk, parseNvidiaSmi, parseProc, parseWindowsDisks, parseWindowsReadings, resolveDisks,
+  loadWarnings, parseLsblk, parseNvidiaSmi, parseProc, parseWindowsDisks, parseWindowsReadings, diskUse,
 } from './resources'
-import type { Disk, Readings } from './resources'
+import type { Disk, DiskUse, Readings } from './resources'
 import { TOAST_WARN_MS, fieldsOf, listDir, runOut, toast } from './io'
 import { layout } from './lockfs'
 import type { Ctx } from './state'
@@ -173,9 +173,10 @@ async function diskLocksPresent($: EngineInterface, l: Layout): Promise<string[]
  * each disk: so a session without a detection also takes every disk lock present, and a session with one also takes the
  * one-for-all lock when it is present; all or none, as always.
  */
-export async function disksFor(c: Ctx, $: EngineInterface, l: Layout, cwd: string, need: { command: string; withCwd: boolean }): Promise<string[]> {
-  const disks = resolveDisks(need.command, cwd, c.s.disks, l.isWindows, need.withCwd)
-  if (disks.length === 0) return disks
+export async function disksFor(c: Ctx, $: EngineInterface, l: Layout, cwd: string, need: { command: string; withCwd: boolean }): Promise<DiskUse> {
+  const use = diskUse(need.command, cwd, c.s.disks, l.isWindows, need.withCwd)
+  const disks = use.ids
+  if (disks.length === 0) return use
   const unknown = disks.filter(id => !c.s.disks.some(d => d.id === id) && id !== FALLBACK_DISK.id && id !== UNMAPPED_DISK_ID)
   if (unknown.length > 0) {
     c.s.disks = [...c.s.disks, ...unknown.map(placeholderDisk)]
@@ -184,5 +185,6 @@ export async function disksFor(c: Ctx, $: EngineInterface, l: Layout, cwd: strin
   }
   const present = await diskLocksPresent($, l)
   const extra = c.s.disksFailed ? present.filter(id => id !== FALLBACK_DISK.id) : present.filter(id => id === FALLBACK_DISK.id)
-  return [...new Set([...disks, ...extra])]
+  const why = { ...Object.fromEntries(extra.map(id => [id, 'a disk lock another session holds under another id'])), ...use.why }
+  return { ids: [...new Set([...disks, ...extra])], why }
 }

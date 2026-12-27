@@ -7,6 +7,12 @@ import { setStatus } from './panelive'
 import { claimLease, unclaimLease } from './leaseclaim'
 import type { LeaseAsk, LeaseClaim, LeaseClaimResult, LeaseRefusal } from './leaseclaim'
 import { heldViewsOf } from './leaseviews'
+import { askedOf } from './admit'
+import { planOf } from './plan'
+import { capacitiesFor } from './machine'
+import { readProfiles } from './profilesio'
+import { v2Of } from './ledgerguard'
+import { layout } from './lockfs'
 import { limitTestThreads, rewriteJobs } from './adjust'
 import { busyRule } from './busylive'
 import { lowersJobs } from './busygate'
@@ -26,6 +32,17 @@ export const refusalOfLease = (res: LeaseRefusal): Refusal => {
   const amounts = { ...(res.asked ? { amounts: res.asked } : {}), ...(res.ownerBusy ? { ownerBusy: res.ownerBusy } : {}) }
   if (res.kind === 'busy') return { held: [], error: res.why === 'waiting for a reading' ? 'waiting for a reading' : 'busy', ...amounts }
   return { held: heldViewsOf(res), ...amounts, ...(res.fitsWith !== undefined ? { fitsWith: res.fitsWith } : {}) }
+}
+
+/**
+ * A refusal with what the command asked for on it. A claim that never got to an admission (this session's lock chain or
+ * the guard was busy for the whole wait) does not say, and a waiter without amounts waits for each resource whole.
+ */
+async function withAsked(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadline'>, res: LeaseRefusal): Promise<LeaseRefusal> {
+  if (res.kind !== 'busy' || res.asked) return res
+  const l = await layout(c, $)
+  const caps = await capacitiesFor(c, $, l, ask.ids)
+  return { ...res, asked: askedOf(planOf(ask.want, ask.ids, caps, c.cfg.learn ? await readProfiles($, v2Of(l)) : undefined)) }
 }
 
 /** Takes a claim's count off again, detached: nobody will use what it took. */
@@ -75,7 +92,7 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   const ask = { who, ids: job.ids, want: { kind: 'rules' as const, demands: job.demands, adjustJobs: adjust, gpu }, hardware: job.labels, reason: job.command.slice(0, REASON_MAX), minutes: DEFAULT_EXPECTED_MIN, shared: false }
   const got = await leaseFor(c, $, ask, job, budget).catch((err: unknown) => ({ thrown: messageOf(err) }))
   if ('thrown' in got) return { deny: `${TAG} The hardware lock could not be checked (${got.thrown}); this command needs ${job.ids.join(', ')}.` }
-  if (!got.ok) return { deny: await refusal(c, $, who, job, refusalOfLease(got)) }
+  if (!got.ok) return { deny: await refusal(c, $, who, job, refusalOfLease(await withAsked(c, $, ask, got).catch(() => got))) }
   const { claim } = got
   const ledgerNote = got.ledgerOnly.length > 0 ? [`${TAG} No reading of ${got.ledgerOnly.join(', ')} is available on this machine: admitted on the ledger alone (ledger only, no probe).`] : []
   const kept = claim.hold.who.agentId === who.agentId ? Object.keys(claim.hold.lease.amounts).sort() : []

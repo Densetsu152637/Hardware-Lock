@@ -2,6 +2,9 @@ import { AGING_MS, QUEUE_SCAN, ownerKeyOf, queueOf } from './logic'
 import type { Lease, Waiter } from './records'
 import { capacityIn } from './capacity'
 import type { Capacity } from './capacity'
+import { kindOfId } from './demand'
+import { countedLeases } from './diskuse'
+import type { CountInput } from './diskuse'
 import { fits, ledgerUsed, outsideOf } from './ledger'
 import type { LiveReading, Request, Usage } from './ledger'
 
@@ -33,8 +36,8 @@ export const waiterRequest = (w: Waiter, caps: Readonly<Record<string, Capacity>
 const plus = (u: Readonly<Usage>, r: Request): Usage =>
   Object.fromEntries([...new Set([...Object.keys(u), ...Object.keys(r.amounts)])].map(id => [id, (u[id] ?? 0) + (r.amounts[id] ?? 0)]))
 
-/** What the waiters ahead claim, and the first claimant of each resource (named in a refusal). */
-export type Claims = { claimed: Usage; by: Record<string, Waiter> }
+/** What the waiters ahead claim, the first claimant of each resource (named in a refusal), and the disks claimed for a waiter of a session before 0.4.10. */
+export type Claims = { claimed: Usage; by: Record<string, Waiter>; olderOn: string[] }
 
 /** What a claim computation needs: the live waiters, the owner asking, the time, the ledger, capacities and the owner's exemption. */
 export type ClaimsInput = {
@@ -73,7 +76,7 @@ const drainedLive = (live: Readonly<Record<string, LiveReading>>, used: Readonly
  */
 export const claimsOf = (q: ClaimsInput): Claims => {
   const ahead = queueOf(q.waiters.filter(w => w.resources.some(r => q.ids.includes(r)) || Object.keys(w.amounts ?? {}).some(r => q.ids.includes(r))), q.now)
-  const out: Claims = { claimed: {}, by: {} }
+  const out: Claims = { claimed: {}, by: {}, olderOn: [] }
   for (const w of ahead.slice(0, QUEUE_SCAN)) {
     if (ownerKeyOf(w) === q.me) break
     const req = waiterRequest(w, q.caps)
@@ -89,10 +92,41 @@ export const claimsOf = (q: ClaimsInput): Claims => {
       const ownSampled = Object.fromEntries(Object.entries(own).map(([id, n]) => [id, Math.min(n, q.sampled?.[id] ?? 0)]))
       if (!fits({ req, used: own, claimed: out.claimed, caps: q.caps, live: drainedLive(live, q.used, q.sampled ?? {}, own, ownSampled), sampled: ownSampled }).ok) continue
     }
+    if (w.idleShares !== true) out.olderOn.push(...Object.keys(req.amounts).filter(id => kindOfId(id) === 'disk'))
     const waived = servable ? [] : q.exempt
     const kept: Request = { exclusive: req.exclusive.filter(id => !waived.includes(id)), amounts: Object.fromEntries(Object.entries(req.amounts).filter(([id]) => !waived.includes(id))) }
     out.claimed = plus(out.claimed, kept)
     for (const id of Object.keys(kept.amounts)) if (!out.by[id]) out.by[id] = w
   }
   return out
+}
+
+/** What a decision on counted leases needs: the claims' input without what is worked out here, the active leases, how to count them, and the locks of the ledger. */
+export type JudgeInput = Omit<ClaimsInput, 'used' | 'sampled' | 'leases'> & {
+  active: readonly Lease[]
+  count: Omit<CountInput, 'inFull'>
+  /** The leases the readings already saw: only they are subtracted from a load's reading, later grants count in full. */
+  sampledIds: readonly string[]
+  /** The capacities the usage is judged with, and the resources 0.3 locks hold. */
+  ledger: { caps: Readonly<Record<string, Capacity>>; locked: readonly string[] }
+}
+
+/** The leases as they count for one asker, their use, and the claims ahead of it. */
+export type Judged = { counting: Lease[]; used: Usage; sampled: Usage; claims: Claims; /** The disks that count in full for an older session's waiter. */ inFull: string[] }
+
+/**
+ * The leases as they count for the owner `me`, and the claims ahead of it. A waiter of a session before 0.4.10 is served
+ * only once the full grants leave it room, and every job admitted into an idle share keeps them high: without limit it
+ * would be passed. So where such a waiter ahead has a claim by the full grants, that disk counts in full for everybody
+ * behind it, exactly as before 0.4.10, and the leases drain for it. Both admission and the poll judge with this.
+ */
+export const judgeLedger = (q: JudgeInput): Judged => {
+  const judge = (inFull: CountInput['inFull']): Omit<Judged, 'inFull'> => {
+    const counting = countedLeases(q.active, { ...q.count, inFull })
+    const used = ledgerUsed(counting, q.ledger.caps, [...q.ledger.locked])
+    const sampled = ledgerUsed(counting.filter(x => q.sampledIds.includes(x.leaseId)), q.ledger.caps, [])
+    return { counting, used, sampled, claims: claimsOf({ ...q, used, sampled, leases: counting }) }
+  }
+  const inFull = [...new Set(judge('all').claims.olderOn)]
+  return { ...judge(inFull), inFull }
 }

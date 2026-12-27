@@ -9,6 +9,7 @@ import type { MachineInfo } from './capacity'
 import type { LeaseTracks } from './profilesio'
 import { DEFAULT_SHARES } from './demand'
 import type { Shares } from './demand'
+import type { DiskUse } from './diskuse'
 import { BUSY_OFF } from './ownerbusy'
 import type { BusySwitch } from './ownerbusy'
 
@@ -131,6 +132,8 @@ export const freshState = () => ({
   overruns: new Map<string, string>(),
   /** Lease mode: resources a 0.3 session took from a bridge while this session's leases on them run (the jobs overlap), with the holder's text. */
   overlaps: new Map<string, string>(),
+  /** Lease mode: what each disk did lately, as this session last read it: kept over a samples file written without it. */
+  diskUse: {} as DiskUse,
   /** Lease mode: the machine-wide sampler timer. */
   sampler: null as Timer | null,
 })

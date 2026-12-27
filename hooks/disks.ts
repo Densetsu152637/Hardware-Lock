@@ -1,4 +1,5 @@
 import { BASE_RESOURCES, sortIds } from './rules'
+import { runFolders } from './destination'
 
 // Disks: the paths a command names, the physical disk each lives on, parsing disk detection output, and resource names. Pure.
 
@@ -69,16 +70,33 @@ export const NET_DISK_ID = 'disk-net'
 /** The one lock for every path that no listed disk mounts. */
 export const UNMAPPED_DISK_ID = 'disk-unmapped'
 
-/** The disks a command touches: those of the absolute paths in it, else the one of the session's directory; `withCwd` adds that one in any case (builds). */
-export const resolveDisks = (command: string, cwd: string, disks: readonly Disk[], isWindows: boolean, withCwd = false): string[] => {
-  const ofPaths = extractPaths(command, isWindows).flatMap(p => {
-    const id = diskOfPath(p, disks, isWindows)
-    return id ? [id] : []
-  })
-  const cwdDisk = (ofPaths.length === 0 || withCwd) && cwd ? diskOfPath(cwd, disks, isWindows) : undefined
-  const ofCwd = cwdDisk ? [cwdDisk] : []
-  return sortIds([...ofPaths, ...ofCwd])
+/** The disks a command uses and, for each, why it is counted. */
+export type DiskUse = { ids: string[]; why: Record<string, string> }
+
+/**
+ * The disks of the absolute paths a command names; with no path, or for a build (`withCwd`), also the disks of the folders
+ * it runs in (`cwd` is the shell's folder, moved by the `cd`s of the line). When those folders cannot be told, the disk of
+ * `cwd` counts, and `why` says that it was assumed.
+ */
+export const diskUse = (command: string, cwd: string, disks: readonly Disk[], isWindows: boolean, withCwd = false): DiskUse => {
+  const why: Record<string, string> = {}
+  const count = (path: string, reason: string) => {
+    const id = diskOfPath(path, disks, isWindows)
+    if (id) why[id] ??= reason
+    return id
+  }
+  let named = false
+  for (const p of extractPaths(command, isWindows)) if (count(p, `the path ${p}`)) named = true
+  if (!named || withCwd) {
+    const folders = runFolders(command, cwd, isWindows)
+    if (folders?.every(f => diskOfPath(f, disks, isWindows) !== undefined)) for (const f of folders) count(f, `the command runs in ${f}`)
+    else if (cwd) count(cwd, `the session's folder ${cwd}, assumed: the folder the command runs in cannot be told from it`)
+  }
+  return { ids: sortIds(Object.keys(why)), why }
 }
+
+export const resolveDisks = (command: string, cwd: string, disks: readonly Disk[], isWindows: boolean, withCwd = false): string[] =>
+  diskUse(command, cwd, disks, isWindows, withCwd).ids
 
 // ---- disk detection output --------------------------------------------------------------------------------------
 

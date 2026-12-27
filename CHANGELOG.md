@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.10
+
+- A disk lease held for more than 5 minutes no longer keeps units of a solid-state disk it does not use: such leases count for admission, together, with the busiest load measured in the last 3 minutes plus 10, each at least 5 and at most its grant. Seen live: 89 of 95 units of an NVMe disk were granted for up to 50 minutes while nothing was read or written, and more than twelve jobs waited. Only a gapless record of 3 minutes that ends in a fresh reading counts as evidence; without one everything is counted as before. Younger leases, whole-disk leases, reservations, external holders, mechanical and unknown disks, and every other resource count in full. No lease is changed or taken away.
+- "Use" is the larger of the busy share and the throughput share here: small synced writes keep an NVMe disk 79 % busy at 8 MB/s, which reads as next to nothing by throughput.
+- `status`, `/hwlock` and the pane show what counts (`counted`) beside what is granted and measured; the tool's `status` also shows the busiest load of the last 3 minutes (`busiestLast3Min`).
+- A command refused with "busy and could not be checked in time" before an admission could size it was queued for the **whole** of each resource, which it was then hardly ever given. It is queued for what it asks. The README says when that message appears and what the place in line is worth.
+- Sessions of 0.4.0 to 0.4.9 on the same lock folder go on counting full grants, so they never overbook, but may see more granted than the capacity. While a waiter of such a session has a claim on a disk, that disk counts in full for everybody behind it, so it is served as before instead of being passed for ever; `status` says so (`countedInFullFor`). Reload older sessions to get the new rule everywhere.
+- A tool lease's 5 minutes start anew whenever a command that needs a disk starts inside it, so a build that begins in a lease held idle for long counts in full. The time is kept in `used.json` in the lease's directory; `lease.json` is unchanged. The command waits at most 1.5 s for that note and is never refused for it.
+- A session that was in line when the plugin was reloaded in it, or that was resumed soon after a crash, came back waiting for the **whole** of each resource, was hardly ever served, and after 5 minutes held up everybody behind it. It now keeps the amounts and the job count it asked for. A session that ends normally or is cleared leaves the line, as before, and has to ask again after a resume.
+
+## 0.4.9
+
+- With `lockBuilds` on, Node's own test runner takes a lease: `node --test` (and `tsx --test`) over no path, a folder, a glob or several files. One named test file stays free, as do `node --watch`, `node script.mjs --test` and `node -e`. It asks for `--test-concurrency` cores (default: all but one), 2048 MiB of RAM and disk load 20, and a refusal names a concurrency that fits.
+- `jest`, `vitest run`, `playwright test`, `deno test` and `python -m unittest` are recognised the same way. `bun test` was already counted.
+- Quoted arguments of these runners are read, so a quoted file name or name pattern is told apart from a glob.
+
+## 0.4.8
+
+- The disk of the session's start folder counts only when a command uses it: the disks are those of the paths in the command and of the folder it runs in, following its `cd`, `pushd` and `Set-Location`. When that folder cannot be told, the session's folder is assumed, and a refusal says why each disk is counted (#23).
+- Text that only mentions a test command takes no lease: unquoted words of `echo`, `printf`, `grep` and `rg`, here-documents handed to `gh` or `git commit`, and strings a Python program on standard input only edits. What a shell, `$(...)` or a started process runs counts as before (#24).
+- A test program Cargo built, started directly from a `deps` folder, is a test run: it takes the cpu (`--test-threads` sets the cores) and RAM. It and `cargo test` also take the graphics card when the test's name or arguments name one, or with `HWLOCK_GPU=1`; `HWLOCK_GPU=0` says they use none (#25).
+- `timeout` with options before a command, and `do`, `then` and `else`, no longer hide the command from the rules that look at the command word.
+- Reading a long command with many quoted strings no longer takes time that grows with the square of its length.
+
 ## 0.4.7
 
 - **"I'm using the PC"**, a switch for the person at the machine. In the desktop app a small widget titled `PC use` opens by itself at the start of a session; if you closed it, `/hwlock busy widget` brings it back. In a terminal, `/hwlock busy on` turns the switch on and `/hwlock busy` shows it.

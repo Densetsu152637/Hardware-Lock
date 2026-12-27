@@ -7,6 +7,7 @@ import type { Lease } from './records'
 import { exists, listDir, mtimeOf, pause, presence, rand, readText, retry, run } from './io'
 import { sweepTombs } from './lockfs'
 import { canJudge } from './judge'
+import { kindOfId } from './demand'
 import { scanExternal } from './external'
 import type { V2 } from './ledgerguard'
 import type { Ctx } from './state'
@@ -16,6 +17,8 @@ import type { Ctx } from './state'
 // the directory (which fails once the lease is gone, so a heartbeat never resurrects it).
 
 const JSON_INDENT = 2
+/** Beside a tool lease's record: when a command last started inside it. The record's own schema is closed (docs/lease-contract.md). */
+const USED_FILE = 'used.json'
 /** Temp entries of `v2/tmp` end in -<ms>-<rand> (a directory) or -<ms>-<rand>.json (a heartbeat record). */
 const TMP_ENTRY = /-(\d{12,})-[a-z0-9]+(?:\.json)?$/
 /** At most this many leftovers of `v2/tmp` are deleted per sweep. */
@@ -42,6 +45,21 @@ export async function readLeaseSettled($: EngineInterface, path: string): Promis
     read = await readLeaseAt($, path)
   }
   return read
+}
+
+/** Whether commands can run inside `lease` and hold a disk by it: what `used.json` is kept for. */
+const isUsedByCommands = (lease: Lease): boolean => lease.kind === 'tool' && Object.keys(lease.amounts).some(id => kindOfId(id) === 'disk')
+
+/**
+ * `lease` with the time a command last started inside it, from `used.json` in its directory; as it is when none did (or
+ * its session is older than 0.4.10). A note that is there but cannot be read counts as written now, the strict side.
+ */
+async function withLastUse($: EngineInterface, dir: string, lease: Lease, now: number): Promise<Lease> {
+  if (!isUsedByCommands(lease)) return lease
+  const path = `${dir}/${USED_FILE}`
+  if ((await presence($, path)) === false) return lease
+  const at = /^\{"usedAt":(\d{1,15})\}$/.exec(((await readText($, path)) ?? '').trim())
+  return { ...lease, usedAt: at ? Number(at[1]) : now }
 }
 
 /** A unique tombstone path in `v2/` for a lease moved away for `why`. */
@@ -120,7 +138,7 @@ async function scanLeaseDirs(c: Ctx, $: EngineInterface, v: V2, now: number, rec
   let busy = false
   for (const name of names) {
     const verdict = await judgeEntry(c, $, v, name, now)
-    if (verdict.kind === 'active') active.push({ name, lease: verdict.lease })
+    if (verdict.kind === 'active') active.push({ name, lease: await withLastUse($, `${v.leases}/${name}`, verdict.lease, now) })
     else if (verdict.kind === 'busy') busy = true
     else if (verdict.kind === 'reclaim' && reclaim) await removeLeaseDir($, v, name, 'lease')
   }
@@ -135,10 +153,21 @@ export type BeatOutcome = 'kept' | 'lost' | 'failed'
  * directory is gone, so a reclaimed lease is never resurrected. Never throws.
  */
 export async function writeLeaseRecord($: EngineInterface, v: V2, name: string, lease: Lease): Promise<BeatOutcome> {
+  const { usedAt: _inMemoryOnly, ...record } = lease
+  return placeInLease($, v, name, 'lease.json', JSON.stringify(record, null, JSON_INDENT))
+}
+
+/** Notes that a command that needs `ids` starts now inside tool lease `lease`, so that its disk share counts in full again (diskuse.ts). Never throws. */
+export async function noteLeaseUse($: EngineInterface, v: V2, name: string, lease: Lease, ids: readonly string[]): Promise<void> {
+  if (isUsedByCommands(lease) && ids.some(id => kindOfId(id) === 'disk')) await placeInLease($, v, name, USED_FILE, `{"usedAt":${await $.clock.now()}}`)
+}
+
+/** Puts `text` into a lease's directory as `file`: a temp file renamed there, which fails once the directory is gone. Never throws. */
+async function placeInLease($: EngineInterface, v: V2, name: string, file: string, text: string): Promise<BeatOutcome> {
   const dir = `${v.leases}/${name}`
-  const tmp = `${v.tmp}/beat-${safeId(lease.leaseId)}-${await $.clock.now()}-${rand()}.json`
-  try { await $.fs.write(tmp, JSON.stringify(lease, null, JSON_INDENT)) } catch { return 'failed' }
-  if (await retry($, moveArgv(tmp, `${dir}/lease.json`, v.isWindows, true), async () => !(await exists($, dir)))) return 'kept'
+  const tmp = `${v.tmp}/beat-${name}-${await $.clock.now()}-${rand()}.json`
+  try { await $.fs.write(tmp, text) } catch { return 'failed' }
+  if (await retry($, moveArgv(tmp, `${dir}/${file}`, v.isWindows, true), async () => !(await exists($, dir)))) return 'kept'
   await run($, removeFileArgv(tmp, v.isWindows))
   return (await exists($, dir)) ? 'failed' : 'lost'
 }

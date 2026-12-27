@@ -108,12 +108,12 @@ async function restoreLeases(c: Ctx, $: EngineInterface, look: Look, who: Who) {
   if (c.s.leases.size > 0) ensureLeaseBeat(c, $)
 }
 
-/** After a reload or resume: puts this session's main loop back in line where its waiter file says it waited, not yet woken. */
+/** After a reload or resume: puts this session's main loop back in line where its waiter file says it waited, not yet woken, for what it asked (a waiter without amounts waits for each resource whole). */
 async function restoreWaits(c: Ctx, $: EngineInterface, look: Look, who: Who) {
   const list = await readWaitersSettled($, look.l, look.now)
   const mine = (list.kind === 'read' ? list.waiters : []).filter(w => sameOwner(w, who) && !w.notifiedAt && w.resources.length > 0)
   for (const w of mine) {
-    c.s.waits.set(ownerKeyOf(w), { who, resources: w.resources, hardware: w.hardware, reason: w.reason, registeredAt: w.registeredAt, agentName: w.agentName })
+    c.s.waits.set(ownerKeyOf(w), { who, resources: w.resources, hardware: w.hardware, reason: w.reason, registeredAt: w.registeredAt, agentName: w.agentName, ...(w.amounts ? { amounts: w.amounts } : {}), ...(w.jobs !== undefined ? { jobs: w.jobs } : {}) })
     startPoll(c, $)
   }
 }

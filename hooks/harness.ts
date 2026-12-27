@@ -53,6 +53,8 @@ export type World = {
   failMoves: number
   /** The next this many renames onto owner.json fail while the lock directory exists. */
   failOwnerMoves: number
+  /** Renames of a file onto a path that ends in this fail, for as long as it is set. */
+  failMovesOnto?: string
   /** While set, $.session.id() answers 10 minutes late: every timer of the mod is stalled, as by a sleeping machine. */
   stall: boolean
   /** Runs after the mod writes a file whose path contains the text (a heartbeat already in flight). */
@@ -231,6 +233,7 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
         return res(0)
       }
       if (to === w.owner && w.failOwnerMoves > 0) { w.failOwnerMoves--; return res(1) }
+      if (w.failMovesOnto && to.endsWith(w.failMovesOnto)) return res(1)
       const text = w.files.get(from)
       if (text === undefined || (w.files.has(to) && !isOverwrite)) return res(1)
       if (!w.dirs.has(parentsOf(to)[0] ?? '')) return res(1)
