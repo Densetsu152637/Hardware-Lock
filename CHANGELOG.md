@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The licence changes from MIT + No AI to AGPL + No AI from the next release on; versions already published keep theirs.
+
 ## 0.4.10
 
 - A disk lease held for more than 5 minutes no longer keeps units of a solid-state disk it does not use: such leases count for admission, together, with the busiest load measured in the last 3 minutes plus 10, each at least 5 and at most its grant. Seen live: 89 of 95 units of an NVMe disk were granted for up to 50 minutes while nothing was read or written, and more than twelve jobs waited. Only a gapless record of 3 minutes that ends in a fresh reading counts as evidence; without one everything is counted as before. Younger leases, whole-disk leases, reservations, external holders, mechanical and unknown disks, and every other resource count in full. No lease is changed or taken away.

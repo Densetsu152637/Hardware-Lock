@@ -334,4 +334,4 @@ Use a scratch lock folder so your real locks are untouched: set the `lockRoot` o
 6. With one session holding a lock, type `/hwlock break` in the other, in the desktop app: it is cleared, and the holder is told it lost it at its next heartbeat (within 30 seconds).
 7. Close both sessions normally and confirm the `locks` folder holds no directories.
 
-Licensed under the MIT + No AI License; see [LICENSE](LICENSE).
+Licensed under the AGPL + No AI License; see [LICENSE](LICENSE).
