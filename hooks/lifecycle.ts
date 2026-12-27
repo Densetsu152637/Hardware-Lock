@@ -15,7 +15,8 @@ import { detectDisks } from './probes'
 import { refreshPane, setStatus, startPane, stopPane } from './panelive'
 import { ensureHeartbeat, releaseHold } from './holds'
 import { releaseAgent, startPoll, stopPoll } from './waiting'
-import { endLeases, ensureLeaseBeat, shrinkLease } from './leasehold'
+import { endLeases, ensureLeaseBeat, giveUp } from './leasehold'
+import { NOT_FREED } from './leasetool'
 import { stopSampler } from './sampler'
 import { scanLeases } from './leasefs'
 import { v2Of } from './ledgerguard'
@@ -224,8 +225,8 @@ export async function onPress(c: Ctx, $: EngineInterface, e: Args<'ui.press'>[1]
   const who = { sessionId: await $.session.id(), agentId }
   const lease = [...c.s.leases.values()].find(x => x.pinned && x.refs === 0 && x.who.agentId === agentId && id in x.lease.amounts)
   if (lease) {
-    const ok = await shrinkLease(c, $, lease, [id])
-    toast($, ok ? `Released ${id} (Hardware Lock).` : `Could not release ${id} (Hardware Lock).`, TOAST_BRIEF_MS)
+    const outcome = await giveUp(c, $, lease, [id])
+    toast($, outcome === 'released' ? `Released ${id} (Hardware Lock).` : `${id}: ${NOT_FREED[outcome]} (Hardware Lock).`, TOAST_BRIEF_MS)
     setStatus(c, $)
     return { element: e.element }
   }

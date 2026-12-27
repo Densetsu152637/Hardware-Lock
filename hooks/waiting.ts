@@ -10,7 +10,7 @@ import { coveringHold, holderOf, legacyHolder, tick } from './judge'
 import { dequeue, dropWaiter, readWaiters, readWaitersSettled, touchWaiter, waiterRecord } from './waiterfs'
 import { setStatus } from './panelive'
 import { releaseHold } from './holds'
-import { releaseLease } from './leasehold'
+import { giveUp, leaseIds, releaseLease } from './leasehold'
 import { reserveLease } from './leaseclaim'
 import { capacitiesFor } from './machine'
 import { liveFor } from './sampler'
@@ -184,7 +184,7 @@ async function pollLeaseWait(c: Ctx, $: EngineInterface, round: Round, key: stri
   })
   if (!got.ok) { await touchWaiter(c, $, l, key, wait, now); return }
   if (c.s.waits.get(key) !== wait || (wait.who.agentId && !(await agentRunning($, wait.who.agentId)))) {
-    await releaseLease(c, $, got.hold).catch(() => false)
+    await giveUp(c, $, got.hold, leaseIds(got.hold)).catch(() => 'failed')
     await dequeue(c, $, l, key, wait)
     return
   }

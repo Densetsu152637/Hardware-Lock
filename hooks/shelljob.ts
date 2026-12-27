@@ -40,8 +40,10 @@ export type CallResult = EventResult<'tool.call'>
 /** A command to run with its locks: its text, how it runs, its agent, the resource ids it needs, its labels, whether only build rules matched, and (lease mode) its rules' demands. */
 export type LockJob = { command: string; run: RunKind; agentId: unknown; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** Why each disk is counted. */ disks?: string }
 
-/** The longest the permission checks of a changed command (made at once) may hold the hook: past it the last answer for the same command counts, else the command runs unchanged and its result says so. */
+/** The longest the permission checks of a changed command (made at once) may hold the hook: past it an answer for the same command that is at most ANSWER_MS old counts, else the command runs unchanged and its result says so. */
 const CHECK_MS = 20
+/** How long an answer is kept for that. The mod does not see a permission rule change, so a question added since the answer can be skipped this long. */
+const ANSWER_MS = 5 * 60_000
 /** Commands whose last answer is kept. */
 const ANSWERS_MAX = 100
 
@@ -53,17 +55,18 @@ export async function callToRun(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   const low = c.cfg.lowPriority
   const { lastTexts } = c.s
   const key = JSON.stringify([tool, asked, limited, low, input.run_in_background, input.dangerouslyDisableSandbox])
+  const now = await $.clock.now()
   const run = await new Promise<RunText>(resolve => {
     const without = (why: string) => { resolve({ text: asked, lowered: false, bounded: false, why }) }
     const timer = $.clock.after(CHECK_MS, () => {
       const last = lastTexts.get(key)
-      if (last) resolve(last)
+      if (last && now - last.at <= ANSWER_MS) resolve(last.text)
       else without(`the permission check of its longer text took over ${CHECK_MS} ms`)
     })
     runText($, tool, input, asked, limited, low).then(t => {
       timer.cancel()
       if (lastTexts.size >= ANSWERS_MAX) lastTexts.clear()
-      lastTexts.set(key, t)
+      lastTexts.set(key, { at: now, text: t })
       resolve(t)
     }, () => { timer.cancel(); without('the permission check of its longer text failed') })
   })

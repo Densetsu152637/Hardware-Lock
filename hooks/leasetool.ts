@@ -11,9 +11,10 @@ import { setStatus } from './panelive'
 import { checkAmounts } from './demand'
 import { capacityIn } from './capacity'
 import { capacitiesFor, fullCapacitiesFor } from './machine'
-import { acquireLease } from './leaseclaim'
+import { acquireLease, heldOf } from './leaseclaim'
 import type { LeaseRefusal } from './leaseclaim'
-import { leaseIds, ownToolLeases, releaseLease, shrinkLease, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
+import { giveUp, leaseIds, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
+import type { GivenUp } from './leasehold'
 import { v2Of } from './ledgerguard'
 import { EXTERNAL_PREFIX, removeExternal } from './external'
 import { removeLeaseDir, scanLeases } from './leasefs'
@@ -73,7 +74,7 @@ export async function acquireLeased(c: Ctx, $: EngineInterface, who: Who, input:
   const deadline = (await $.clock.now()) + ms - STEP_MARGIN_MS
   const res = await within($, ms, () => acquireLease(c, $, { who, ids: all, want, hardware: info.hardware, reason: info.reason, minutes: info.minutes, shared: info.shared, deadline }), {
     busy: () => busyLease('busy'), error: message => busyLease(message),
-    late: late => { if (late.ok && !late.existing) void releaseLease(c, $, late.hold).catch(() => undefined) },
+    late: late => { if (late.ok && !late.existing) void giveUp(c, $, late.hold, leaseIds(late.hold)).catch(() => undefined) },
   })
   const now = await $.clock.now()
   tick(c, now)
@@ -82,12 +83,12 @@ export async function acquireLeased(c: Ctx, $: EngineInterface, who: Who, input:
   // Not queued: a reservation beside the lease the owner still holds would count both.
   if (res.kind === 'held-smaller') {
     return answer({
-      acquired: false, queued: false, granted: res.held.amounts, error: 'you already hold a smaller lease, and a held lease cannot grow',
+      acquired: false, queued: false, granted: res.held, error: 'you already hold a smaller lease, and a held lease cannot grow',
       note: 'Nothing changed: the lease you hold stays yours. To get the larger one, first release what you hold (action "release"), once no command of yours runs in it, then acquire everything the run needs in one call; that queues you when it does not fit at once.',
     })
   }
-  const [own] = ownToolLeases(c, who, all)
-  if (own) return answer({ acquired: false, queued: false, granted: own.lease.amounts, error: res.kind === 'busy' ? res.why : 'busy', note: 'The acquire could not be decided in time. Nothing changed: the lease you hold stays yours. Ask again.' })
+  const held = heldOf(c, who, all)
+  if (held) return answer({ acquired: false, queued: false, granted: held, error: res.kind === 'busy' ? res.why : 'busy', note: 'The acquire could not be decided in time. Nothing changed: the lease you hold stays yours. Ask again.' })
   const queue = { who, ids: all, hardware: info.hardware, reason: info.reason, amounts: res.asked ?? askedOf(planOf(want, all, caps)) }
   await queueWithin(c, $, look, queue, 1_000)
   if (res.kind === 'busy') {
@@ -96,6 +97,13 @@ export async function acquireLeased(c: Ctx, $: EngineInterface, who: Who, input:
   }
   const base = JSON.parse((await heldAnswer($, look, who, all, heldViewsOf(res))).result) as Record<string, unknown>
   return answer({ ...base, fitsWith: res.fitsWith, ownerBusy: res.ownerBusy })
+}
+
+/** Why a release freed nothing of a lease. */
+export const NOT_FREED: Readonly<Record<Exclude<GivenUp, 'released'>, string>> = {
+  deferred: 'in use by a running command; it is released when that command ends',
+  'in-use': 'in use by a running command; release it again once that command has ended',
+  failed: 'could not remove the lease',
 }
 
 /** The leases a release picks: the owner's own pinned ones (a subagent's are not the main loop's), each with the named ids it holds. */
@@ -108,7 +116,7 @@ const pickLeases = (c: Ctx, who: Who, ids: readonly string[] | null): { hold: Le
 /**
  * Frees what `who` took on purpose in lease mode: the named resources (ids or aliases; a lease holding more keeps the
  * rest), or all of it. The owner leaves the queue first. A lease a running command uses is unpinned and goes when that
- * command ends.
+ * command ends; a part of one stays, and is to be released again after that.
  */
 export async function releaseLeasesFor(c: Ctx, $: EngineInterface, who: Who, named: string[]): Promise<{ released: string[]; problems: string[]; leftQueue: boolean; error?: string }> {
   const l = await layout(c, $)
@@ -120,11 +128,9 @@ export async function releaseLeasesFor(c: Ctx, $: EngineInterface, who: Who, nam
   const released: string[] = []
   const problems: string[] = []
   for (const p of picks) {
-    const whole = p.ids.length === leaseIds(p.hold).length
-    if (p.hold.refs > 0 && whole) { p.hold.pinned = false; problems.push(...p.ids.map(id => `${id}: in use by a running command; it is released when that command ends`)); continue }
-    const ok = whole ? await releaseLease(c, $, p.hold) : await shrinkLease(c, $, p.hold, p.ids)
-    if (ok) released.push(...p.ids)
-    else problems.push(...p.ids.map(id => `${id}: could not remove the lease`))
+    const outcome = await giveUp(c, $, p.hold, p.ids)
+    if (outcome === 'released') released.push(...p.ids)
+    else problems.push(...p.ids.map(id => `${id}: ${NOT_FREED[outcome]}`))
   }
   const held = new Set([...c.s.leases.values()].filter(h => ownerKeyOf(h.who) === ownerKeyOf(who)).flatMap(leaseIds))
   const notHeld = r ? r.ids.filter(id => !released.includes(id) && !held.has(id) && !problems.some(p => p.startsWith(`${id}:`))).map(id => `${id}: not held by this owner`) : []

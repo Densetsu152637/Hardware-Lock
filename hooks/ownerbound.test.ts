@@ -246,6 +246,33 @@ test('three permission checks per command at most, and a slow engine holds it fo
   for (const done of waiting) done()
 })
 
+test('an answer kept for a slow permission check counts for 5 minutes: a question added since is not skipped for longer', LEASES, async ($, on) => {
+  let written = 'allow'
+  let slow = 0
+  const waiting: (() => void)[] = []
+  on('tool.check', async (_$, e) => {
+    // The engine's own check of the call that runs, answered yes.
+    if (e.tool_use_id !== undefined) return { decision: 'allow' } as never
+    if (slow-- > 0) await new Promise<void>(resolve => { waiting.push(resolve) })
+    return { decision: (e.input as { command?: string }).command === 'cargo build' ? written : 'allow' } as never
+  })
+  const seen = shell(on)
+  const w = await rig($, on)
+  inputWas(w, 0)
+  await bash($, 'cargo build')
+  expect(seen.ran.at(-1)).toBe(lowered(`${JOBS_20}cargo build`, 'Bash'))
+  await w.clock.advance(5 * 60_000 + 1)
+  inputWas(w, 0)
+  written = 'ask'
+  slow = 3
+  const p = bash($, 'cargo build')
+  for (let i = 0; i < 10; i++) await w.clock.advance(20)
+  const { context } = await p
+  expect(seen.ran.at(-1)).toBe('cargo build')
+  expect(context?.join()).toContain('took over 20 ms')
+  for (const done of waiting) done()
+})
+
 test('an older session\'s reading stays in use when the question for the input fails, which is asked once a minute', LEASES, async ($, on) => {
   const { w } = await active($, on)
   expect((await lock($, { action: 'acquire', amounts: { cpu: 1 }, reason: 'x' })).acquired).toBe(true)

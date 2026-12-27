@@ -205,9 +205,12 @@ These are user decisions, overridable with the `defaultShares` userConfig option
    admissions are refused rather than admitted into memory the holder took.
 2. The sampler compares attributable use against the share. On an overrun, the holder's next tool answer and the status
    note "measured X exceeds your share Y; release the lease and acquire a larger one".
-   A held lease never grows (0.5.0): an acquire that names more than the owner's own lease holds is refused and says to release
-   first. The lease stays, and the owner is not queued, since a reservation beside it would count both. After the release the
-   new acquire waits in line like any other, so a small lease is no way past an aged waiter.
+   A held lease never grows (0.5.0): an acquire that names more than the owner's own lease holds, or a resource it holds
+   together with one it does not, is refused and says to release first. An acquire of only resources not held yet is a new
+   lease. The held lease stays, and the owner is not queued, since a reservation beside it would count both. After the release the
+   new acquire waits in line like any other, so a small lease is no way past an aged waiter. A release frees nothing under a
+   command that runs in the lease: the whole lease goes when the command ends, a named part stays until it is released again.
+   Both the command's start and the release read this on the lock chain, so neither overtakes the other.
 3. Tool leases are learned by their `hardware` label like any class.
 
 The residual risk is a holder that grows beyond its share *after* others were admitted. It is stated in the tool
