@@ -1,6 +1,8 @@
 name: Lease contract
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches-ignore: ['release/**']
 permissions:
   contents: read
 concurrency:
