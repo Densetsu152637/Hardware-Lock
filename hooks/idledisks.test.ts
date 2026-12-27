@@ -473,6 +473,36 @@ test('goal 9: a session that is reloaded stays in line for what it asked, is ser
   expect(waiterFile(w, SID)).toBeUndefined()
 })
 
+for (const reason of ['prompt_input_exit', 'other', 'resume', 'clear']) {
+  test(`goal 9: a session that ends (${reason}) leaves the line, and a resume does not bring its place back`, LONG, async ($, on) => {
+    const w = await rig($, on)
+    machineIs(w, 24, 65_536, 4_096)
+    leaseAs(w, 'other', { cpu: 23 })
+    expect((await askFor($, w, { cpu: 4 }, '')).queued).toBe(true)
+    await pass(w, 20_000)
+    expect(waiterFile(w, SID)).toMatchObject({ amounts: { cpu: 4 } })
+    await $.session.end({ sessionId: SID, reason } as never)
+    await w.clock.advance(3_000)
+    await $.session.start({ source: 'resume', cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+    await pass(w, 40_000)
+    expect(waiterFile(w, SID)).toBeUndefined()
+  })
+}
+
+for (const [minutes, kept] of [[19, true], [21, false]] as const) {
+  test(`goal 9: a session resumed ${minutes} minutes after a crash ${kept ? 'keeps' : 'has lost'} its place`, LONG, async ($, on) => {
+    const w = await rig($, on, { start: false })
+    machineIs(w, 24, 65_536, 4_096)
+    leaseAs(w, 'other', { cpu: 23 })
+    const registeredAt = w.clock.now() - 30 * MIN
+    addWaiter(w, SID, registeredAt, w.clock.now() - minutes * MIN)
+    await $.session.start({ source: 'resume', cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+    await pass(w, 40_000)
+    if (kept) expect(waiterFile(w, SID)).toMatchObject({ registeredAt })
+    else expect(waiterFile(w, SID)).toBeUndefined()
+  })
+}
+
 test('goal 1: noting that a build starts inside its own lease never costs the build its start, however slow or failing the note is', LONG, async ($, on) => {
   const seen = shell(on)
   const w = await rig($, on)

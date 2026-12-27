@@ -8,7 +8,7 @@
 - A command refused with "busy and could not be checked in time" before an admission could size it was queued for the **whole** of each resource, which it was then hardly ever given. It is queued for what it asks. The README says when that message appears and what the place in line is worth.
 - Sessions of 0.4.0 to 0.4.9 on the same lock folder go on counting full grants, so they never overbook, but may see more granted than the capacity. While a waiter of such a session has a claim on a disk, that disk counts in full for everybody behind it, so it is served as before instead of being passed for ever; `status` says so (`countedInFullFor`). Reload older sessions to get the new rule everywhere.
 - A tool lease's 5 minutes start anew whenever a command that needs a disk starts inside it, so a build that begins in a lease held idle for long counts in full. The time is kept in `used.json` in the lease's directory; `lease.json` is unchanged. The command waits at most 1.5 s for that note and is never refused for it.
-- A session that was in line when it was reloaded or resumed came back waiting for the **whole** of each resource, was hardly ever served, and after 5 minutes held up everybody behind it. It now keeps the amounts and the job count it asked for.
+- A session that was in line when the plugin was reloaded in it, or that was resumed soon after a crash, came back waiting for the **whole** of each resource, was hardly ever served, and after 5 minutes held up everybody behind it. It now keeps the amounts and the job count it asked for. A session that ends normally or is cleared leaves the line, as before, and has to ask again after a resume.
 
 ## 0.4.9
 
