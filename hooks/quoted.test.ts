@@ -1,0 +1,112 @@
+import { expect, test } from 'claude-code/testing'
+
+import { classify, compileRules, isDetached } from './resources'
+
+// Text the shell hands over as data never decides the class; what it runs still does.
+
+const rules = compileRules([])
+type Shell = 'Bash' | 'PowerShell'
+const labels = (command: string, shell: Shell) => classify(command, rules, { builds: true, shell }).labels
+const lines = (...l: string[]) => l.join('\n')
+// The text a pull request or a commit might carry: it names builds, tests and benchmarks.
+const WORDS = "N-TEXT's cargo test, clippy and fmt passed; cargo bench next"
+
+/** Data only: no lease. One test per form, so that each failure names its form. */
+const DATA: Record<Shell, Record<string, string>> = {
+  Bash: {
+    'single quotes with the close-escape-reopen idiom': "echo x --body 'N-TEXT'\\''s cargo test passed'",
+    'two such escapes': "x --body 'it'\\''s here; cargo test, that'\\''s all'",
+    'line breaks in single quotes': lines("x --body 'first", 'cargo test', "last'"),
+    'back-quoted words in single quotes': "x --body 'ran `cargo test` today'",
+    'a pull request with all of these': lines("gh pr create -R o/r --base b --head h --title 't: it'\\''s done' --body '## Scope", "N-TEXT'\\''s cargo test, clippy and `cargo bench` passed.", "'"),
+    'an escaped quote outside quotes': "echo it\\'s; x --body 'cargo test'",
+    'an escaped double quote outside quotes': 'x \\"; y --body "cargo test"',
+    'double quotes with escapes': 'x --body "say \\"cargo test\\" and \\`cargo bench\\` \\$(cargo build)"',
+    "an ANSI-C string": "x --body $'it\\'s\\ncargo test\\n'",
+    'a comment': 'ls # cargo test',
+    'a comment with an apostrophe': lines("# don't run cargo test here", 'ls'),
+    'a comment after a separator': "ls;# cargo bench isn't run",
+    'a comment in a backtick substitution': 'x=`date # cargo test`',
+    'a here-document for gh with an apostrophe': lines("gh pr comment 3 --body-file - <<'EOF'", "it's cargo test", 'EOF'),
+    'a here-document with a backslash delimiter': lines('cat > n.md <<\\EOF', 'cargo test `cargo bench`', 'EOF'),
+    'a here-document opener inside quotes': lines("x --body 'write <<EOF then", "cargo test'"),
+    'a here-document opener in a comment': lines('ls # see <<EOF', 'echo "cargo test"'),
+    'a here-string opener inside quotes': lines("x --body 'mail me@'", "y --body 'cargo test'"),
+    'a title that names an interpreter before a here-document body': lines(`gh pr create --title 'fix: python'\\''s rig' --body "$(cat <<'EOF'`, "it's cargo test", 'EOF', ')"'),
+    'a commit with an escaped message': "git commit -m 'don'\\''t skip cargo test' -m 'cargo bench'",
+  },
+  PowerShell: {
+    'single quotes, doubled': "gh pr create --body 'N-TEXT''s cargo test passed; it''s fine'",
+    'double quotes with backtick escapes': 'gh pr create --body "say `"cargo test`" and `$(cargo build); cargo bench"',
+    'backticks in double quotes': 'gh pr comment 3 --body "ran `cargo test` today"',
+    'doubled double quotes': 'x --body "a ""cargo test"" b"',
+    'a backslash before the closing quote': "x 'C:\\a\\' --body 'cargo test'",
+    'an escaped quote outside quotes': "echo it`'s; x --body 'cargo test'",
+    'a single-quoted here-string': lines("$b = @'", "it's cargo test", "'@", 'gh pr create --body $b'),
+    'a double-quoted here-string': lines('gh pr create --body @"', 'it\'s "cargo test"', '"@ | Out-File x'),
+    'a comment': "ls # cargo test isn't run",
+    'a block comment': lines('<# cargo test', "isn't run #>", 'ls'),
+  },
+}
+
+for (const [shell, forms] of Object.entries(DATA)) {
+  for (const [form, command] of Object.entries(forms)) {
+    test(`quoted: ${shell}, ${form}, takes no lease`, () => {
+      expect(labels(command, shell as Shell), command).toEqual([])
+    })
+  }
+}
+
+/** What really runs is still recognised. */
+const RUN: Record<Shell, Record<string, string>> = {
+  Bash: {
+    'a chain with &&': "git commit -m 'it'\\''s' && cargo test",
+    'a chain with ;': "x --body 'it'\\''s'; cargo test",
+    'a pipe': "echo 'it'\\''s' | cargo test",
+    'a line break': lines("x --body 'it'\\''s'", 'cargo test'),
+    'after a comment line': lines("# it's next", 'cargo test'),
+    'a # that starts no comment': 'echo a#b ${#x} $# ; cargo test',
+    'an escaped #': 'echo \\# ; cargo test',
+    'a # inside quotes': "echo '# x'; cargo test",
+    'a comment that ends at its backtick': 'x=`date #c`; cargo test',
+    'substitution in double quotes': 'x --body "$(cargo test)"',
+    'backticks in double quotes': 'x --body "`cargo test`"',
+    'an escaped backslash before a substitution': 'x --body "a\\\\$(cargo test)"',
+    'bash -c': "bash -c 'cd x && cargo test'",
+    'sh -c': 'sh -c "cargo test"',
+    'bash -c with an escaped quote inside': "bash -c 'echo '\\''a'\\''; cargo test'",
+    "bash -c with an ANSI-C string": "bash -c $'echo \\'a\\'\\ncargo test'",
+    'powershell -Command': 'powershell -Command "cargo test"',
+    'cmd /c': 'cmd /c "cargo test"',
+    'a command word in pieces': "'car'\"go\" test",
+    'env and variable prefixes': "env A='x y' RUSTFLAGS=\"-C opt-level=3\" cargo test",
+    'a here-document fed to a shell': lines("bash <<'EOF'", "echo it's", 'cargo test', 'EOF'),
+    'a here-document with a backslash delimiter fed to a shell': lines('sh <<\\EOF', 'cargo test', 'EOF'),
+    'a here-document piped to a shell': lines("cat <<'EOF' | bash", 'cargo test', 'EOF'),
+    'a here-document inside a substitution in quotes': lines('x "$(bash <<EOF', 'cargo test', 'EOF', ')"'),
+  },
+  PowerShell: {
+    'a chain with ;': "x --body 'it''s'; cargo test",
+    'a line break': lines("x 'C:\\a\\'", 'cargo test'),
+    'substitution in double quotes': 'x --body "$(cargo test)"',
+    'after an escaped backtick': 'x --body "a``$(cargo test)"',
+    'powershell -Command': "powershell -Command 'echo ''a''; cargo test'",
+    'cmd /c': 'cmd /c "cargo test"',
+    'bash -c': "bash -c 'cargo test'",
+    'a variable prefix': "$env:A='it''s'; cargo test",
+    'after a block comment': '<# x #> cargo test',
+    'a here-string piped to a shell': lines("@'", 'cargo test', "'@ | powershell -"),
+  },
+}
+
+for (const [shell, forms] of Object.entries(RUN)) {
+  for (const [form, command] of Object.entries(forms)) {
+    test(`quoted: ${shell}, ${form}, is still seen`, () => {
+      expect(labels(command, shell as Shell), command).toContain('cargo')
+    })
+  }
+}
+
+test('quoted: an & before a comment still leaves a job running', () => {
+  expect(isDetached("cargo test & # it's in the background", 'Bash')).toBe(true)
+})

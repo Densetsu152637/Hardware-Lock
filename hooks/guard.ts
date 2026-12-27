@@ -5,6 +5,7 @@ import type { Who } from './logic'
 import { classify, isDetached, sortIds } from './resources'
 import type { Classified } from './resources'
 import type { RuleDemand } from './demand'
+import type { Shell } from './adjust'
 import { fieldsOf, hookBudget, messageOf, settleWithin, within } from './io'
 import type { Budget } from './io'
 import { layout } from './lockfs'
@@ -33,12 +34,12 @@ type Need =
   | { kind: 'unresolved'; error: string; labels: string }
 
 /** The classification of a command, or why it failed. */
-const classified = (c: Ctx, command: string): { ok: true; cls: Classified } | { ok: false; error: string } => {
-  try { return { ok: true, cls: classify(command, c.cfg.rules, { builds: c.cfg.builds }) } } catch (err) { return { ok: false, error: messageOf(err) } }
+const classified = (c: Ctx, command: string, shell: Shell): { ok: true; cls: Classified } | { ok: false; error: string } => {
+  try { return { ok: true, cls: classify(command, c.cfg.rules, { builds: c.cfg.builds, shell }) } } catch (err) { return { ok: false, error: messageOf(err) } }
 }
 
-async function needFor(c: Ctx, $: EngineInterface, command: string): Promise<Need> {
-  const got = classified(c, command)
+async function needFor(c: Ctx, $: EngineInterface, command: string, shell: Shell): Promise<Need> {
+  const got = classified(c, command, shell)
   if (!got.ok) return { kind: 'unclassified', error: got.error }
   const { cls } = got
   if (cls.isExempt || (cls.resources.length === 0 && !cls.wantsDisk)) return { kind: 'none' }
@@ -90,12 +91,13 @@ async function claimFor(c: Ctx, $: EngineInterface, ask: ClaimAsk, budget: Budge
 }
 
 /** The shell command a tool call runs, when it is a Bash or PowerShell call with a command. */
-const shellCallOf = (e: { tool: unknown; agentId?: unknown }): { command: string; run: RunKind; agentId: unknown } | null => {
+const shellCallOf = (e: { tool: unknown; agentId?: unknown }): { command: string; shell: Shell; run: RunKind; agentId: unknown } | null => {
   if (!SHELLS.has(String(e.tool))) return null
   const f = fieldsOf(e)
   const command = f.get('command')
   if (typeof command !== 'string') return null
-  return { command, run: f.get('run_in_background') === true || isDetached(command) ? 'background' : 'foreground', agentId: e.agentId }
+  const shell: Shell = e.tool === 'PowerShell' ? 'PowerShell' : 'Bash'
+  return { command, shell, run: f.get('run_in_background') === true || isDetached(command, shell) ? 'background' : 'foreground', agentId: e.agentId }
 }
 
 
@@ -160,7 +162,7 @@ export async function guardShell(c: Ctx, $: EngineInterface, e: ToolCallArgs[1],
   const call = c.cfg.enforce === 'off' ? null : shellCallOf(e)
   if (!call) return next(e)
   const budget = await hookBudget($, next)
-  const verdict = verdictFor(c.cfg.enforce, await needFor(c, $, call.command))
+  const verdict = verdictFor(c.cfg.enforce, await needFor(c, $, call.command, call.shell))
   switch (verdict.kind) {
     case 'run': return withNotes(await next(e), verdict.notes)
     case 'deny': return { deny: verdict.reason }
