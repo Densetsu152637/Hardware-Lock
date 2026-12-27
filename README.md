@@ -85,6 +85,18 @@ Test runners: `j` cores and disk load 20. `node --test`: `j` is `--test-concurre
 
 **Measurement.** Windows: one PowerShell call reads free RAM, the `\Processor(_Total)\% Processor Time` counter (LoadPercentage where it is absent) and the raw `Win32_PerfRawData_PerfDisk_PhysicalDisk` counters (deltas between two readings, so it is locale-independent); Linux: `/proc/meminfo`, `/proc/stat` (busy cores from the jiffies delta to the previous sample), `/proc/diskstats` (io_ticks and sectors); everywhere `nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total`. Disk load is the busy share for HDD, SATA SSD and unknown media, and for NVMe and SCM the throughput share of the disk's learned peak (decaying 1 % a day; priors NVMe 2000 MB/s, SATA SSD 450, unknown 150). Samples go to `v2/samples.json`, shared by every session. A resource measured before on this machine but without a fresh reading queues ('waiting for a reading'); one never measured here (no probe, macOS disks and GPUs) is admitted on the ledger alone, which status reports as "ledger only (no probe)".
 
+**The owner at the PC** (`ownerActive`, on by default). Every sample also carries when mouse or keyboard were last used: on Windows the same PowerShell call asks `GetLastInputInfo`, on macOS `ioreg` is read; Linux has no cheap way that every desktop answers, so it is unknown there and counts as not active. For `ownerActiveMinutes` (5) after the last input, new admissions leave cores free (`ownerReserveCores`; by default one in six and at least 2, so 4 of 24) and the same share of the RAM. Then the full capacity counts again.
+
+- Nothing that runs is stopped or shrunk, so right after you come back the reserve can still be in use; it fills as jobs end.
+- A `cargo` or `ninja` build without a job count, which would take every core, is bounded to the cores left (`CARGO_BUILD_JOBS`, `-jK`, `RUST_TEST_THREADS`), unless your permission rules would treat the longer command differently. A command that names its own count keeps it.
+- No job starves. What a new or waiting job asks of the cpu is cut to the cores left, so none waits for cores it cannot get, and the line works as always: a job that has waited 5 minutes has the next capacity kept for it. The RAM reserve holds beside other jobs and gives way to a job that could not run beside it even alone; that one runs once the others are done.
+- `status` says `owner active, 4 cores and 10922 MiB of RAM reserved`, by the latest sample, and so does a refusal.
+- Input an agent makes counts only when it goes through the system's own mouse or keyboard, as desktop control does: it then looks like yours, and the reserve stays for 5 minutes after it. Browser automation inside the page (DevTools protocol) does not count. The cost is only the reserve; no job is refused for good.
+- Sessions before 0.5.0 on the same lock folder know no reserve and may fill it. Their leases and places in line count as before. They write the samples without the last input; a newer session then keeps what it knows and measures again at most once a minute.
+- This is separate from the switch "I'm using the PC" below, which is stricter; with both on, the lower core limit counts.
+
+**Low priority** (`lowPriority`, on by default, both lock models). Every command the lock admits starts below normal priority, whoever is at the PC, and all it starts inherits that. A statement in front of the command lowers its own shell: in Bash `renice`, or `perl` in Git for Windows, which has no `renice`; in PowerShell the process's `PriorityClass`. The command's text follows unchanged, so output, exit code and quoting stay. It takes about 40 ms in Git Bash and 20 ms in PowerShell. A command runs at normal priority when the permission check would decide differently on the longer text (an allow rule such as `Bash(cargo build:*)`; allow the shown statement too to have both), when the engine cannot be asked within a second, and when PowerShell text starts with `param`, `using` or a named block. Work handed to a service that already runs (Docker, a build daemon) keeps that service's priority. Set it `off` for benchmarks.
+
 **Learning** (`learn`, on by default). Each holder attributes the newest machine sample every 8 s: an interval where its lease was the only one on a resource gives a full sample (measured − baseline; for memory the reading at its admission), a shared interval only a raise-only sample when measured use exceeds 1.1 × the summed estimates. At release a lease with at least 2 samples takes its run value (the peak sample for ram, so short link-phase spikes are covered; the p90 for everything else) and updates `v2/profiles.json` under the guard (key `class|resource`, factor over the prior as an EWMA with α 0.3). After 3 runs the estimate is `prior(j) × max(f × 1.2, floor)` (floor 0.5 for ram and vram, 0.25 otherwise), capped at capacity; exclusive classes are never learned down. `/hwlock profiles` lists the entries; `/hwlock profiles reset [class]` and `reset baseline` clear them.
 
 **adjustJobs** (off by default). On, a `cargo`, `make`, `ninja` or `cmake --build` build with no job count is rewritten to the largest count that fits now (`export CARGO_BUILD_JOBS=K;` / `$env:CARGO_BUILD_JOBS='K';`, `-jK`, `--parallel K`); never with a count given, several builds, or unbalanced quotes. The permission prompt sees the rewritten command, so an allow rule such as `Bash(cargo build:*)` may no longer match. Off, a refusal suggests a `-j` that fits.
@@ -136,6 +148,10 @@ Set in the plugin's settings.
 | `gpuMaxUtil` | `100` | Lease mode: the GPU compute ceiling, percent. |
 | `cpuMaxUtil` | `100` | Lease mode: the CPU ceiling, percent of the logical cores. |
 | `cpuMarginCores` | `0.5` | Lease mode: busy cores of outside use treated as noise by the CPU live clause. |
+| `ownerActive` | `on` | Lease mode: leave some cores and RAM free while mouse or keyboard are in use. |
+| `ownerActiveMinutes` | `5` | Lease mode: minutes after the last input for which the owner counts as active. |
+| `ownerReserveCores` | empty | Lease mode: the cores kept free then, and the same share of the RAM; empty: one in six, at least 2; `0`: none. |
+| `lowPriority` | `on` | Every admitted command runs below normal priority. |
 | `learn` | `on` | Lease mode: learn workload profiles from measurements. |
 | `minFreeRamPercent` | `10` | Note when less RAM than this is free. Lease mode also keeps it free by admission (enforced). |
 | `minFreeVramMiB` | `1024` | Note when the fullest GPU has less memory free than this. Lease mode also keeps it free on each GPU by admission (enforced). |
@@ -274,6 +290,8 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `pane.tsx` | Drawing the locks pane. |
 | `ownerbusy.ts` | The owner's switch: its record on disk (read, atomic write) and its words. |
 | `busygate.ts` | Lease mode: what the switch changes in an admission (core limit, graphics card, one job at a time). Pure. |
+| `owneractive.ts` | Lease mode: reading the last input, whether the owner is active, and the reserve taken from the capacities. |
+| `lowpriority.ts` | The statement that lowers an admitted command's shell, and the permission check of a changed command. |
 | `busylive.ts` | The switch in this session: reading it, turning it, its widget's opening and closing. |
 | `busypane.tsx` | Drawing the switch's pane (widget and expanded). |
 | `busycommand.ts` | `/hwlock busy`. |

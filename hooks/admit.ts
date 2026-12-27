@@ -29,6 +29,7 @@ import { capacityIn } from './capacity'
 import { countedLeases } from './diskuse'
 import type { Plan, Want } from './plan'
 import type { Capacity } from './capacity'
+import { ownerActive, ownerActiveText } from './owneractive'
 import type { Ctx } from './state'
 
 // One admission in lease mode (docs/semaphores.md section 7): outside the guard, the 0.1.x lock, the capacities, fresh
@@ -46,7 +47,7 @@ export type AdmitAsk = {
 export type AdmitResult =
   | { ok: true; name: string; lease: Lease; bridges: BridgeRef[]; ledgerOnly: string[] }
   /** Refused: the shortfalls, the leases active then (holders), and 0.3 or 0.1 locks that refused it. */
-  | { ok: false; kind: 'refused'; short: Shortfall[]; active: Lease[]; locks: LockHeld[]; caps: Record<string, Capacity>; fitsWith?: number; asked: Record<string, Amount>; claimants?: Record<string, Waiter>; /** The owner's switch is on: what every refusal then says. */ ownerBusy?: string }
+  | { ok: false; kind: 'refused'; short: Shortfall[]; active: Lease[]; locks: LockHeld[]; caps: Record<string, Capacity>; fitsWith?: number; asked: Record<string, Amount>; claimants?: Record<string, Waiter>; /** The owner's switch is on, or the owner is active: what every refusal then says. */ ownerBusy?: string }
   /** Not decided now: no guard in time, a lease unreadable, or a reading missing; the owner may queue. */
   | { ok: false; kind: 'busy'; why: string; waiting?: string[]; asked?: Record<string, Amount>; ownerBusy?: string }
 
@@ -79,10 +80,10 @@ const baselinesOf = (live: Record<string, LiveReading>): { baselines?: Usage } =
 
 /** The fit of a plan against the active leases: fixed, or the largest elastic count that fits (with the request it gives). */
 const decideWith = (plan: Plan, f: { used: Usage; claimed: Readonly<Usage>; caps: Record<string, Capacity>; live: Record<string, LiveReading>; sampled: Usage }): { fit: Fit; req?: Request; jobs?: number } => {
-  const check = (req: Request) => fits({ req, used: f.used, claimed: f.claimed, caps: f.caps, live: f.live, sampled: f.sampled })
+  const check = (req: Request, firmReserve = false) => fits({ req, used: f.used, claimed: f.claimed, caps: f.caps, live: f.live, sampled: f.sampled, firmReserve })
   if (plan.elastic) {
     const { lo, hi, at } = plan.elastic
-    const j = largestFit(lo, hi, n => check(at(n)).ok)
+    const j = largestFit(lo, hi, n => check(at(n), n > lo).ok)
     return j === null ? { fit: check(at(lo)) } : { fit: { ok: true }, req: at(j), jobs: j }
   }
   const req = plan.fixed ?? { amounts: {}, exclusive: [] }
@@ -127,7 +128,12 @@ export async function admit(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk
   const busy = await busyRule(c, $)
   for (;;) {
     const res = await admitOnce(c, $, l, ask, busy)
-    if (res.ok || res.kind !== 'busy' || res.why !== STALE_READING || res.waiting || (await $.clock.now()) >= ask.deadline) return res.ok || !busy ? res : { ...res, ownerBusy: busy.note }
+    if (res.ok || res.kind !== 'busy' || res.why !== STALE_READING || res.waiting || (await $.clock.now()) >= ask.deadline) {
+      if (res.ok) return res
+      const now = await $.clock.now()
+      const note = [busy?.note, ownerActive(c, now) ? `(${ownerActiveText(c, now)}.)` : undefined].filter(Boolean).join(' ')
+      return note ? { ...res, ownerBusy: note } : res
+    }
   }
 }
 
@@ -136,6 +142,7 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   const v = v2Of(l)
   const now = await $.clock.now()
   await sweepV2($, v, now)
+  const active = ownerActive(c, now)
   const machine = await capacitiesFor(c, $, l, ask.ids)
   const caps = busyCaps(machine, busy)
   startSampler(c, $, v, caps)
@@ -152,6 +159,8 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   const capsAll = waiterIds.length > 0 ? { ...(await capacitiesFor(c, $, l, [...plan.ids, ...waiterIds])), ...caps } : caps
   const inputs = await liveFor(c, $, v, [...plan.ids, ...waiterIds], capsAll)
   if (inputs.waiting.some(id => plan.ids.includes(id))) return { ok: false, kind: 'busy', why: 'waiting for a reading', waiting: inputs.waiting.filter(id => plan.ids.includes(id)), asked: askedOf(plan) }
+  // The new reading says the owner came or went: the capacities above are of the other state.
+  if (ownerActive(c, now) !== active) return admitOnce(c, $, l, ask, busy)
   const old = await lockedByOld(c, $, l, plan.ids, now)
   const locks: LockHeld[] = old.map(o => ({ id: o.id, holder: o.holder }))
   const bridgeIds = bridgeIdsFor(plan.ids)

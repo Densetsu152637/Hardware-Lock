@@ -557,6 +557,20 @@ is never a missing probe and never marks one: cpu requests (and, on an unparsabl
 fresh reading. A job that demands no cpu never waits on CPU readings; an exclusive request skips the live clause.
 Learned cpu profiles use the same busy-core readings.
 
+### 0.5.0: the owner at the PC
+
+`v2/samples.json` has a new field `inputAt`: when mouse or keyboard were last used (epoch ms), 0 where the system does not
+say. Every version ignores fields it does not know; a version before 0.5.0 drops it when it writes the file. A session
+then uses the value it read last, and measures again at most once a minute when it asks for cores or RAM.
+
+While `now − inputAt` is under `ownerActiveMinutes`, `capacitiesFor` gives the cpu a capacity of cores − reserve. Every
+request, claim and waiter is cut to the capacity in force, so a request for all cores stays servable. The live clause
+keeps the machine's full core count: the owner's own programs use the reserve first. RAM keeps its capacity; its margin
+in the live clause becomes `max(margin, min(reserve, total − outside − request))`, so the reserve holds beside other
+grants and gives way to a request that could not run beside it with nothing else granted (an elastic build gets that only
+at its smallest count). An admission whose new reading says that the owner came or went starts again with the other
+capacities. Leases are never changed.
+
 ### 0.4.10: idle disk shares
 
 Live data: six leases held 89 of 95 load units of an NVMe disk for up to 50 minutes, the sample said 0, and more than

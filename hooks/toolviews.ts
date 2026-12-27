@@ -16,6 +16,7 @@ import type { LeaseRow } from './leasestatus'
 import { ownerOfLease } from './leaseviews'
 import { isBridge } from './bridge'
 import { holdKey, minutesOf } from './state'
+import { ownerActiveText } from './owneractive'
 import type { Ctx, Look } from './state'
 
 // What the hardware_lock tool reads and answers: its input, its schema and description, and the views of holders,
@@ -168,7 +169,7 @@ export async function statusAnswer(c: Ctx, $: EngineInterface, who: Who): Promis
     resources: st.rows.map(r => rowView(c, r, who, st.now)),
     legacyLock: st.legacy ? holderView('all', st.legacy, st.now) : undefined,
     disks: c.s.disks.map(d => ({ id: d.id, label: d.label })), disksDetected: !c.s.disksFailed,
-    load: readingsLine(st.readings),
+    owner: ownerActiveText(c, st.now), load: readingsLine(st.readings),
     freeSpace: st.volumes.map(v => volumeView(v, c.cfg.minFreeDiskGiB)),
   })
 }

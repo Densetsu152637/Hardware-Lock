@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- While you use the PC, agents step back: for 5 minutes after the last mouse or keyboard input, new jobs leave 4 of 24 cores free (one in six, at least 2) and the same share of the RAM. Nothing that runs is stopped, and away from the PC the full capacity counts. Windows and macOS; on Linux the last input is not known and nothing is reserved.
+- A `cargo` or `ninja` build without a job count is bounded to the cores left while you are active. A waiting job is sized to what is left, so none waits for cores it cannot get.
+- Every command the lock admits runs below normal priority, with all it starts, in Bash and PowerShell. Where a permission rule covers only the command as written, it runs as written, at normal priority.
+- New options `ownerActive`, `ownerActiveMinutes`, `ownerReserveCores` and `lowPriority`. `status` and refusals say `owner active, 4 cores and 10922 MiB of RAM reserved`.
+- The Windows sample asks only for the properties it uses and took about 0.16 s less in a comparison on one PC, the last input included.
+- Sessions of an older version on the same lock folder stay correct but know no reserve; reload them to have it everywhere.
+
 ## 0.4.11
 
 - Text in quotes, in here-documents and in comments no longer counts as a build or other heavy command, read by each shell's own quoting rules.

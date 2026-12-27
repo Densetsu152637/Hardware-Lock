@@ -9,6 +9,8 @@ export type Capacity = {
   unit: string
   /** ram and vram: the physical total in MiB; gpu compute and disk: the ceiling in load units. The live clause measures against it. */
   total?: number
+  /** ram: kept free on top of the margin while the owner is active (MiB). */
+  reserve?: number
   /** Not detected: capacity 1 and every demand 1, as a 0.3 mutex. */
   mutex: boolean
 }

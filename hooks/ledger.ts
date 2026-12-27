@@ -16,6 +16,8 @@ export type LiveReading = {
   total: number; used: number; baseline: number; margin: number
   /** CPU: measured outside use up to this much is noise and counts as none (load averages and instantaneous CPU % are noisy). */
   noise?: number
+  /** RAM: what an active owner's reserve asks to stay free instead of the margin; it gives way to a request that could not run beside it even alone. */
+  reserve?: number
   /**
    * A load (cpu, disk, GPU compute) rather than memory: outside use is what the fresh reading shows beyond the active
    * grants, with no sticky baseline (overcommit there only slows jobs, so a lease's past overuse must not hold waiters out).
@@ -73,6 +75,8 @@ export type FitInput = {
    * from its reading (a grant committed after it is not in it, and counts in full on top). Absent: none.
    */
   sampled?: Readonly<Usage>
+  /** The reserve does not give way: a smaller request would do. */
+  firmReserve?: boolean
 }
 
 /** One resource's shortfall under the ledger clause, or null when it fits. */
@@ -96,7 +100,9 @@ const liveShort = (id: string, f: FitInput): Shortfall | null => {
   const sum = active + (f.claimed[id] ?? 0)
   const need = f.req.amounts[id] ?? 0
   const outside = Math.max(outsideOf(r, r.load ? Math.min(f.sampled?.[id] ?? 0, active) : active) - (r.noise ?? 0), 0)
-  const room = r.total - r.margin - outside - sum
+  // The reserve gives way only as far as this request needs with nothing else granted: beside others it waits for them.
+  const margin = Math.max(r.margin, f.firmReserve ? r.reserve ?? 0 : Math.min(r.reserve ?? 0, r.total - outside - need))
+  const room = r.total - margin - outside - sum
   return need <= room ? null : { id, reason: 'live', need, free: Math.max(Math.floor(room), 0) }
 }
 

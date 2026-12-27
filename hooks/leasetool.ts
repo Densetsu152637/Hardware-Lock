@@ -10,7 +10,7 @@ import { loadCheck, sessionCwd, validIds } from './probes'
 import { setStatus } from './panelive'
 import { checkAmounts } from './demand'
 import { capacityIn } from './capacity'
-import { capacitiesFor } from './machine'
+import { capacitiesFor, fullCapacitiesFor } from './machine'
 import { acquireLease } from './leaseclaim'
 import type { LeaseRefusal } from './leaseclaim'
 import { leaseIds, releaseLease, shrinkLease, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
@@ -61,7 +61,7 @@ async function grantedAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, h
  */
 export async function acquireLeased(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ids: readonly string[], info: TakeInfo, ms: number): Promise<ToolAnswer> {
   const l = await layout(c, $)
-  const caps = await capacitiesFor(c, $, l, ids)
+  const caps = await fullCapacitiesFor(c, $, l, ids)
   const known = new Set(validIds(c))
   const checked = checkAmounts(input.amounts, id => known.has(id), id => capacityIn(caps, id).cap)
   if (!checked.ok) return answer({ acquired: false, error: checked.error, resources: validIds(c) })

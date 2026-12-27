@@ -14,6 +14,9 @@ import { queueWithin } from './waiting'
 import { jobsAskedBy } from './busygate'
 import { capacityIn } from './capacity'
 import { capacitiesFor } from './machine'
+import { within } from './io'
+import { runText } from './lowpriority'
+import type { RunText } from './lowpriority'
 import type { Ctx } from './state'
 
 // What the shell guard's two lock models share: the job a command is, its refusal text (and queueing), the advisory
@@ -37,6 +40,20 @@ export type CallResult = EventResult<'tool.call'>
 
 /** A command to run with its locks: its text, how it runs, its agent, the resource ids it needs, its labels, whether only build rules matched, and (lease mode) its rules' demands. */
 export type LockJob = { command: string; run: RunKind; agentId: unknown; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** Why each disk is counted. */ disks?: string }
+
+/** The longest the permission checks of a changed command may take: past it the command runs unchanged. */
+const CHECK_MS = 1_000
+
+/** The call an admitted command runs as: `command` (the text a rewrite gave it, else its own), with its job count bounded to `limited` and below normal priority where that is on and changes no permission (lowpriority.ts). */
+export async function callToRun(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], command: string | null, limited: string | null): Promise<ToolCallArgs[1]> {
+  if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return e
+  const { tool, ...input } = e
+  const asked = command ?? e.command
+  const unchanged = (): RunText => ({ ok: false })
+  const got = await within($, CHECK_MS, () => runText($, tool, input, asked, limited, c.cfg.lowPriority), { busy: unchanged, error: unchanged, late: () => undefined })
+  const text = got.ok ? got.text : asked
+  return e.tool === 'Bash' ? { ...e, command: text } : { ...e, command: text }
+}
 
 /** Why the locks of a command were not had: who holds what, or an error ('busy': not in time; the owner may queue). */
 export type Refusal = { held: HeldView[]; error?: string; /** Lease mode: what each resource waits for, for the queue. */ amounts?: Record<string, Amount>; /** Lease mode: a build's job count that fits now. */ fitsWith?: number; /** Lease mode: the owner's switch is on, and what it means for this job. */ ownerBusy?: string }

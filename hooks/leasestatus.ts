@@ -13,6 +13,7 @@ import { busyRule } from './busylive'
 import { barredWaiter } from './busygate'
 import { boundOf, diskUseOf, probeUnavailable, readSamples } from './sampler'
 import { isFresh, liveReading, probeOf, usedIn } from './samples'
+import { noteInput } from './owneractive'
 import type { Ctx } from './state'
 
 // What status, the pane and the tool show of each resource in lease mode: its holders with their amounts, the ledger's
@@ -47,8 +48,9 @@ export async function leaseRows(c: Ctx, $: EngineInterface, l: Layout, ids: read
   const v = v2Of(l)
   const now = await $.clock.now()
   const scan = await scanLeases(c, $, v, now, false)
-  const caps = await capacitiesFor(c, $, l, ids)
   const s = await readSamples($, v)
+  noteInput(c, s)
+  const caps = await capacitiesFor(c, $, l, ids)
   const active = scan.kind === 'read' ? scan.active.map(e => e.lease) : []
   const freshOf = (id: string): number | undefined => (s && isFresh(s.at, now) ? usedIn(s.derived, id) : undefined)
   const use = s ? diskUseOf(c, s) : {}

@@ -14,10 +14,13 @@ import { readProfiles } from './profilesio'
 import { v2Of } from './ledgerguard'
 import { layout } from './lockfs'
 import { limitTestThreads, rewriteJobs } from './adjust'
+import type { Shell } from './adjust'
+import { capacityIn } from './capacity'
+import { ownerActive } from './owneractive'
 import { busyRule } from './busylive'
 import { lowersJobs } from './busygate'
 import { whoOf } from './toolviews'
-import { BUDGET_MARGIN_MS, IN_HOOK_POLL_MS, IN_HOOK_SAFE_MS, IN_HOOK_WAIT_MS, REASON_MAX, notesFor, refusal, withNotes } from './shelljob'
+import { BUDGET_MARGIN_MS, IN_HOOK_POLL_MS, IN_HOOK_SAFE_MS, IN_HOOK_WAIT_MS, REASON_MAX, callToRun, notesFor, refusal, withNotes } from './shelljob'
 import type { CallResult, LockJob, Refusal, ToolCallArgs } from './shelljob'
 import type { Ctx } from './state'
 
@@ -71,12 +74,16 @@ async function leaseFor(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadlin
   return res
 }
 
-/** The call with its command rewritten by adjustJobs (a Bash or PowerShell call); unchanged when there is no rewrite. */
-function withCommand(e: ToolCallArgs[1], command: string | null): ToolCallArgs[1] {
-  if (command === null) return e
-  if (e.tool === 'Bash') return { ...e, command }
-  if (e.tool === 'PowerShell') return { ...e, command }
-  return e
+/**
+ * A build that would use every core by itself (cargo, ninja), bounded to the cores the owner's reserve leaves, its test
+ * threads too; null when the owner is not active or the command says its own count.
+ */
+async function limitedToReserve(c: Ctx, $: EngineInterface, job: LockJob, shell: Shell): Promise<string | null> {
+  if (!ownerActive(c, await $.clock.now()) || !lowersJobs(job.demands)) return null
+  const cpu = capacityIn(await capacitiesFor(c, $, await layout(c, $), ['cpu']), 'cpu')
+  if (cpu.mutex || cpu.cap >= (c.s.machine?.info.cores ?? 0)) return null
+  const sized = rewriteJobs(job.command, job.demands, cpu.cap, shell)
+  return limitTestThreads(sized ?? job.command, job.demands, cpu.cap, shell) ?? sized
 }
 
 /** Runs a command with its lease, taken within the hook's budget, or refuses it; releases the lease when it ends (a background job keeps it). */
@@ -103,7 +110,8 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   const rewritten = busy ? limitTestThreads(sized ?? job.command, job.demands, Math.min(k ?? busy.sw.cores, busy.sw.cores), shell) ?? sized : sized
   let ran = false
   try {
-    const result = await budget.beneath(() => next(withCommand(e, rewritten)))
+    const call = await callToRun(c, $, e, rewritten, busy || sized ? null : await limitedToReserve(c, $, job, shell))
+    const result = await budget.beneath(() => next(call))
     ran = result.deny === undefined && result.isError !== true
     return withNotes(result, ran ? notes : [])
   } finally {

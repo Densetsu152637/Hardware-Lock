@@ -10,6 +10,8 @@ import type { LeaseTracks } from './profilesio'
 import { DEFAULT_SHARES } from './demand'
 import type { Shares } from './demand'
 import type { DiskUse } from './diskuse'
+import { OWNER_ACTIVE_DEFAULTS } from './owneractive'
+import type { OwnerActiveConfig } from './owneractive'
 import { BUSY_OFF } from './ownerbusy'
 import type { BusySwitch } from './ownerbusy'
 
@@ -134,6 +136,9 @@ export const freshState = () => ({
   overlaps: new Map<string, string>(),
   /** Lease mode: what each disk did lately, as this session last read it: kept over a samples file written without it. */
   diskUse: {} as DiskUse,
+  /** Lease mode: when mouse or keyboard were last used, by the newest sample that says (0: unknown), and when this session last asked. */
+  inputAt: 0,
+  inputAskedAt: 0,
   /** Lease mode: the machine-wide sampler timer. */
   sampler: null as Timer | null,
 })
@@ -169,6 +174,10 @@ export type Config = {
   learn: boolean
   /** Cargo builds are refused on a disk with less free space than this (GiB); 0: no check. */
   minFreeDiskGiB: number
+  /** Lease mode: what admissions leave free while the owner is at the machine. */
+  ownerActive: OwnerActiveConfig
+  /** Admitted commands run below normal priority. */
+  lowPriority: boolean
 }
 
 /** How resources are held: `mutex` (0.3 locks, a 0.3 client) or `leases` (weighted leases, 0.4). */
@@ -220,6 +229,8 @@ export const newCtx = (): Ctx => ({
     cpuMarginCores: LEASE_DEFAULTS.cpuMarginCores,
     learn: LEASE_DEFAULTS.learn,
     minFreeDiskGiB: DEFAULT_MIN_FREE_DISK_GIB,
+    ownerActive: { ...OWNER_ACTIVE_DEFAULTS },
+    lowPriority: true,
   },
   layoutCache: null,
   agentNames: new Map<string, string>(),

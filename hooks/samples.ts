@@ -44,6 +44,8 @@ export type Samples = {
   listed?: string[]
   /** What each disk did over the last minutes (diskuse.ts). A session before 0.4.10 writes the file without it. */
   diskUse?: DiskUse
+  /** When mouse or keyboard were last used (epoch ms), 0 where the system does not say. A session before 0.5.0 writes the file without it. */
+  inputAt?: number
 }
 
 const PROBES: readonly string[] = ['cpu', 'ram', 'vram', 'gpu', 'disk']
@@ -93,7 +95,7 @@ export const parseSamples = (text: string): Samples | null => {
     const o: unknown = JSON.parse(text)
     if (o === null || typeof o !== 'object' || Array.isArray(o)) return null
     const f = new Map(Object.entries(o))
-    const at = f.get('at'), derived = f.get('derived'), probes = f.get('probes'), released = f.get('released'), prevAt = f.get('prevAt'), rawAt = f.get('rawAt')
+    const at = f.get('at'), derived = f.get('derived'), probes = f.get('probes'), released = f.get('released'), prevAt = f.get('prevAt'), rawAt = f.get('rawAt'), inputAt = f.get('inputAt')
     if (typeof at !== 'number') return null
     const d = derived !== null && typeof derived === 'object' ? new Map(Object.entries(derived)) : new Map<string, unknown>()
     return {
@@ -111,6 +113,7 @@ export const parseSamples = (text: string): Samples | null => {
       ...(Array.isArray(f.get('leaseIds')) ? { leaseIds: strings(f.get('leaseIds')) } : {}),
       ...(Array.isArray(f.get('listed')) ? { listed: strings(f.get('listed')) } : {}),
       ...(f.has('diskUse') ? { diskUse: parseDiskUse(f.get('diskUse'), rawOf) } : {}),
+      ...(typeof inputAt === 'number' ? { inputAt } : {}),
     }
   } catch { return null }
 }
@@ -142,7 +145,7 @@ export const floorsAfter = (prev: Readonly<Record<string, number>>, d: Derived, 
 })
 
 /** What the live clause needs of one resource beyond the sample: its total (memory) or ceiling (load) and its margin. */
-export type Bound = { total: number; margin: number; /** CPU: outside use up to this counts as none (noisy readings). */ noise?: number }
+export type Bound = { total: number; margin: number; /** RAM: the owner's reserve (MiB). */ reserve?: number; /** CPU: outside use up to this counts as none (noisy readings). */ noise?: number }
 
 /** The live reading of `id` from a sample, or undefined when it holds none. */
 export const liveReading = (s: Samples, id: string, bound: Bound): LiveReading | undefined => {
@@ -150,7 +153,7 @@ export const liveReading = (s: Samples, id: string, bound: Bound): LiveReading |
   if (used === undefined) return undefined
   return {
     total: bound.total, used, baseline: s.baseline[id] ?? Math.max(used, 0), margin: bound.margin,
-    ...(bound.noise !== undefined ? { noise: bound.noise } : {}), ...(s.derived.mem[id] === undefined ? { load: true } : {}),
+    ...(bound.noise !== undefined ? { noise: bound.noise } : {}), ...(bound.reserve !== undefined ? { reserve: bound.reserve } : {}), ...(s.derived.mem[id] === undefined ? { load: true } : {}),
   }
 }
 

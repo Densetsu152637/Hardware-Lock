@@ -1,5 +1,6 @@
 import type { Disk, Memory } from './resources'
 import { parseWindowsMemory } from './resources'
+import { READ_IDLE_WINDOWS } from './owneractive'
 
 // Disk load from raw counters (docs/semaphores.md section 4): Windows' raw PhysicalDisk perf data and Linux's
 // /proc/diskstats, deltas between two readings, busy share for HDD, SATA SSD and unknown media, throughput share of the
@@ -14,14 +15,15 @@ export type RawDisks = Record<string, RawDisk>
 /** A disk's peak throughput (bytes/s) and when it was seen. */
 export type Peak = { bps: number; at: number }
 
-/** Windows: memory, CPU load and every physical disk's raw perf counters in one PowerShell call (one start-up). */
+/** Windows: the time since the last input, memory, CPU load and every physical disk's raw perf counters in one PowerShell call (one start-up); only the properties used are asked for, which is faster. */
 export const READ_SAMPLE_WINDOWS =
-  '$o = Get-CimInstance Win32_OperatingSystem; $c = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor | Where-Object { $_.Name -eq \'_Total\' }).PercentProcessorTime; ' +
+  READ_IDLE_WINDOWS +
+  '$o = Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory, TotalVisibleMemorySize; $c = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter \'Name=\'\'_Total\'\'\' -Property PercentProcessorTime).PercentProcessorTime; ' +
   '$l = $(if ($null -eq $c) { (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average } else { $null }); ' +
-  '$d = @(Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk | Where-Object { $_.Name -ne \'_Total\' } | ForEach-Object { [pscustomobject]@{ ' +
+  '$d = @(Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Property Name, PercentIdleTime, DiskReadBytesPersec, DiskWriteBytesPersec, Timestamp_Sys100NS, Timestamp_PerfTime, Frequency_PerfTime | Where-Object { $_.Name -ne \'_Total\' } | ForEach-Object { [pscustomobject]@{ ' +
   'name = [string]$_.Name; idle = [double]$_.PercentIdleTime; read = [double]$_.DiskReadBytesPersec; write = [double]$_.DiskWriteBytesPersec; ' +
   'sys = [double]$_.Timestamp_Sys100NS; perf = [double]$_.Timestamp_PerfTime; freq = [double]$_.Frequency_PerfTime } }); ' +
-  '[pscustomobject]@{ ramFreeKb = [int64]$o.FreePhysicalMemory; ramTotalKb = [int64]$o.TotalVisibleMemorySize; cpu = $(if ($null -ne $c) { [double]$c } else { $null }); load = $(if ($null -ne $l) { [double]$l } else { $null }); disks = $d } | ConvertTo-Json -Compress -Depth 4'
+  '[pscustomobject]@{ ramFreeKb = [int64]$o.FreePhysicalMemory; ramTotalKb = [int64]$o.TotalVisibleMemorySize; cpu = $(if ($null -ne $c) { [double]$c } else { $null }); load = $(if ($null -ne $l) { [double]$l } else { $null }); idleMs = $i; disks = $d } | ConvertTo-Json -Compress -Depth 4'
 
 const HUNDRED_NS_PER_S = 1e7
 const SECTOR_BYTES = 512
@@ -48,7 +50,7 @@ const windowsDiskId = (name: string): string | undefined => {
 }
 
 /** Parses READ_SAMPLE_WINDOWS output: memory, CPU load (percent: `% Processor Time`, else LoadPercentage; absent when both are null) and the raw counters of each disk. Never throws. */
-export const parseWindowsSample = (stdout: string): { mem?: Memory; disks: RawDisks; cpuPercent?: number; /** The JSON parsed: a failed parse is a failed sample, never 'no disks'. */ parsed: boolean } => {
+export const parseWindowsSample = (stdout: string): { mem?: Memory; disks: RawDisks; cpuPercent?: number; /** Milliseconds since the last input; null: not known. */ idleMs: number | null; /** The JSON parsed: a failed parse is a failed sample, never 'no disks'. */ parsed: boolean } => {
   const mem = parseWindowsMemory(stdout)
   try {
     const o: unknown = JSON.parse(stdout.trim())
@@ -67,8 +69,8 @@ export const parseWindowsSample = (stdout: string): { mem?: Memory; disks: RawDi
       if (!id || idle === undefined || read === undefined || write === undefined || sys === undefined || perf === undefined || !freq) return []
       return [[id, { ti: sys / HUNDRED_NS_PER_S, idle: idle / HUNDRED_NS_PER_S, tb: perf / freq, read, write }]]
     }))
-    return { ...(mem ? { mem } : {}), disks, ...cpuPercent, parsed: true }
-  } catch { return { ...(mem ? { mem } : {}), disks: {}, parsed: false } }
+    return { ...(mem ? { mem } : {}), disks, ...cpuPercent, idleMs: numberIn(top, 'idleMs') ?? null, parsed: true }
+  } catch { return { ...(mem ? { mem } : {}), disks: {}, idleMs: null, parsed: false } }
 }
 
 /** Parses /proc/diskstats at `nowMs`: each whole disk's busy time (field 13, io_ticks) and bytes read and written (sectors × 512). */
