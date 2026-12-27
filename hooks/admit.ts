@@ -4,7 +4,8 @@ import { ownerKeyOf } from './logic'
 import type { Layout, Who } from './logic'
 import type { Amount, Lease, Owner, Waiter } from './records'
 import { readWaitersSettled } from './waiterfs'
-import { judgeLedger } from './queueclaims'
+import { judgeLedger, ownShareOf } from './queueclaims'
+import type { OwnShare } from './queueclaims'
 import { resLayout, snapshot } from './lockfs'
 import { holderOf, legacyHolder } from './judge'
 import { v2Of } from './ledgerguard'
@@ -42,13 +43,15 @@ export type AdmitAsk = {
   who: Who; ids: readonly string[]; want: Want; info: Omit<LeaseInfo, 'class'> & { class?: string }; deadline: number; replaces?: string
   /** Resources the owner holds under a pinned tool lease: aged waiters' claims on them are waived (F7). */
   exempt?: readonly string[]
+  /** The ids of the owner's own leases that only its release ends: a refusal says when they are in the way. */
+  own?: readonly string[]
 }
 
 /** What an admission came to. */
 export type AdmitResult =
   | { ok: true; name: string; lease: Lease; bridges: BridgeRef[]; ledgerOnly: string[] }
   /** Refused: the shortfalls, the leases active then (holders), and 0.3 or 0.1 locks that refused it. */
-  | { ok: false; kind: 'refused'; short: Shortfall[]; active: Lease[]; locks: LockHeld[]; caps: Record<string, Capacity>; fitsWith?: number; asked: Record<string, Amount>; claimants?: Record<string, Waiter>; /** The owner's switch is on, or the owner is active: what every refusal then says. */ ownerBusy?: string }
+  | { ok: false; kind: 'refused'; short: Shortfall[]; active: Lease[]; locks: LockHeld[]; caps: Record<string, Capacity>; fitsWith?: number; asked: Record<string, Amount>; claimants?: Record<string, Waiter>; /** How the asker's own leases stand in the way. */ own?: OwnShare; /** The owner's switch is on, or the owner is active: what every refusal then says. */ ownerBusy?: string }
   /** Not decided now: no guard in time, a lease unreadable, or a reading missing; the owner may queue. */
   | { ok: false; kind: 'busy'; why: string; waiting?: string[]; asked?: Record<string, Amount>; ownerBusy?: string }
 
@@ -175,23 +178,30 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   const countAt = (at: number) => ({ use: inputs.use, measured, caps: capsAll, disks: c.s.disks, now: at })
   let older: Pick<CountInput, 'inFull' | 'slowOn'> = {}
   let decidedAt = now
+  let own: OwnShare | undefined
   const decide = (active: readonly Lease[], at: number): Decided => {
     if (inputs.at !== undefined && at - inputs.at > READING_GATE_MS) return { ok: false, stale: true }
     const taken = busy ? placeTaken(ask.who, active, at) : []
     if (taken.length > 0) return { ok: false, short: taken }
     decidedAt = at
-    const { used, sampled, claims, ...judged } = judgeLedger({
+    const { counting, used, sampled, claims, ...judged } = judgeLedger({
       waiters: ahead, me: ownerKeyOf(ask.who), ids: plan.ids, now, caps: capsAll, exempt: ask.exempt ?? [], live: inputs.live,
       active, count: countAt(at), sampledIds: inputs.leaseIds ?? [], ledger: { caps, locked: old.map(o => o.id) },
     })
     older = judged
     claimants = claims.by
     const d = decideWith(seekPenalized(plan, active, c.s.disks, profiles), { used, claimed: claims.claimed, caps, live: inputs.live, sampled })
-    if (!d.fit.ok || !d.req) return { ok: false, short: d.fit.ok ? [] : d.fit.short }
+    if (!d.fit.ok || !d.req) {
+      const short = d.fit.ok ? [] : d.fit.short
+      const least = plan.fixed ?? plan.elastic?.at(plan.elastic.lo)
+      own = least && ownShareOf(least, short, ask.own ?? [], { counting, used, sampled }, { caps, live: inputs.live, sampledIds: inputs.leaseIds ?? [] })
+      return { ok: false, short }
+    }
     const req = (plan.fixed ?? (d.jobs !== undefined ? plan.elastic?.at(d.jobs) : undefined)) ?? d.req
     return { ok: true, grant: { amounts: req.amounts, exclusive: [...req.exclusive], ...(d.jobs !== undefined ? { jobs: d.jobs } : {}), ...(req.priors ? { priors: req.priors } : {}), ...baselinesOf(Object.fromEntries(Object.entries(inputs.live).filter(([id]) => plan.ids.includes(id)))) } }
   }
   const info: LeaseInfo = { ...ask.info, class: ask.info.class ?? plan.cls }
   const step = await admitStep(c, $, v, { who: ask.who, deadline: ask.deadline, info, bridgeIds, holders, precreated, ...(ask.replaces ? { replaces: ask.replaces } : {}) }, decide)
-  return answerOf(step, plan, caps, inputs.ledgerOnly.filter(id => plan.ids.includes(id)), locks, claimants, active => countedLeases(active, { ...countAt(decidedAt), ...older }))
+  const res = answerOf(step, plan, caps, inputs.ledgerOnly.filter(id => plan.ids.includes(id)), locks, claimants, active => countedLeases(active, { ...countAt(decidedAt), ...older }))
+  return !res.ok && res.kind === 'refused' && own ? { ...res, own } : res
 }

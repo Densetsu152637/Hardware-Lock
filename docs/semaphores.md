@@ -208,8 +208,12 @@ These are user decisions, overridable with the `defaultShares` userConfig option
    A held lease never grows (0.5.0): an acquire that names more than the owner's own lease holds, or a resource it holds
    together with one it does not, is refused and says to release first. An acquire of only resources not held yet is a new
    lease. The held lease stays, and the owner is not queued, since a reservation beside it would count both. After the release the
-   new acquire waits in line like any other, so a small lease is no way past an aged waiter. A release frees nothing under a
-   command that runs in the lease: the whole lease goes when the command ends, a named part stays until it is released again.
+   new acquire waits in line like any other, so an acquire is no way past an aged waiter with a small lease. A command still is
+   one, a known limit: aged claims on a resource are waived for a command whose owner holds any of it under a tool lease (F7).
+   A release frees nothing under a foreground command that runs in the lease: the whole lease goes when the command ends, a
+   named part stays until it is released again. Background jobs are the exception: the lock does not see them end, so a
+   release frees their leases, and the lease they run in, at once. Every answer that says to release names the owner's
+   background jobs that have a lease of their own.
    Both the command's start and the release read this on the lock chain, so neither overtakes the other.
 3. Tool leases are learned by their `hardware` label like any class.
 
@@ -427,6 +431,9 @@ take the guard to update profiles and remove bridges (N4):
 
 **Same owner**: each command takes its own lease, so one session's two background builds count twice. The exception is
 a command covered by a pinned `tool` lease of the owner (or a shared main-loop lease) that names every resource it needs.
+A command that does not fit beside its owner's own tool leases even with every other lease gone is refused at once and not
+queued (`ownShareOf`): it would wait for its own owner. It is told to release and to run again. Where the owner's leases only
+add to what others hold, it is queued and told of them as well.
 
 **Reservation conversion (F8)**:
 

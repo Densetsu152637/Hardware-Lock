@@ -13,12 +13,12 @@ import { capacityIn } from './capacity'
 import { capacitiesFor, fullCapacitiesFor } from './machine'
 import { acquireLease, heldOf } from './leaseclaim'
 import type { LeaseRefusal } from './leaseclaim'
-import { giveUp, leaseIds, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
+import { giveUp, keptLeasesOf, leaseIds, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
 import type { GivenUp } from './leasehold'
 import { v2Of } from './ledgerguard'
 import { EXTERNAL_PREFIX, removeExternal } from './external'
 import { removeLeaseDir, scanLeases } from './leasefs'
-import { heldViewsOf } from './leaseviews'
+import { backgroundText, heldViewsOf, ownText } from './leaseviews'
 import { askedOf } from './admit'
 import { planOf } from './plan'
 import { leaveQueueFor, leaveQueueOnRelease, queueWithin, stopPoll } from './waiting'
@@ -54,7 +54,7 @@ async function grantedAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, h
     ledgerOnly: ledgerOnly.length > 0 ? ledgerOnly : undefined,
     loadWarnings: warnings.length > 0 ? warnings : undefined,
     problems: queueProblem === undefined ? undefined : [queueProblem],
-    note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends. Only the granted amounts are yours: other jobs may run beside them. If the run needs more, release this lease and acquire a larger one.' + over,
+    note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends. Only the granted amounts are yours: other jobs may run beside them. If the run needs more, release this lease and acquire a larger one.' + over + backgroundText(keptLeasesOf(c, who).map(h => h.lease)),
   })
 }
 
@@ -84,7 +84,7 @@ export async function acquireLeased(c: Ctx, $: EngineInterface, who: Who, input:
   if (res.kind === 'held-smaller') {
     return answer({
       acquired: false, queued: false, granted: res.held, error: 'you already hold a smaller lease, and a held lease cannot grow',
-      note: 'Nothing changed: the lease you hold stays yours. To get the larger one, first release what you hold (action "release"), once no command of yours runs in it, then acquire everything the run needs in one call; that queues you when it does not fit at once.',
+      note: 'Nothing changed: the lease you hold stays yours. To get the larger one, first release what you hold (action "release"), once no command of yours runs in it, then acquire everything the run needs in one call; that queues you when it does not fit at once.' + backgroundText(keptLeasesOf(c, who).map(h => h.lease)),
     })
   }
   const held = heldOf(c, who, all)
@@ -96,7 +96,9 @@ export async function acquireLeased(c: Ctx, $: EngineInterface, who: Who, input:
     return answer({ acquired: false, queued: true, error: why, note: why === 'busy' ? 'The lease could not be decided in time (the ledger guard or other lock work held it up). Nothing was taken and this owner is queued: it will be told when the resources are reserved for it; do other ready work meanwhile.' : 'A fresh memory reading is needed before admitting this lease and could not be had in time. Nothing was taken and this owner is queued; do other ready work meanwhile.', ownerBusy: res.ownerBusy })
   }
   const base = JSON.parse((await heldAnswer($, look, who, all, heldViewsOf(res))).result) as Record<string, unknown>
-  return answer({ ...base, fitsWith: res.fitsWith, ownerBusy: res.ownerBusy })
+  // Its tool leases on these resources were answered above: what is left are its background jobs'.
+  const own = res.own ? ownText(res.own, keptLeasesOf(c, who).map(h => h.lease), all).trim() : undefined
+  return answer({ ...base, ownLeases: own, fitsWith: res.fitsWith, ownerBusy: res.ownerBusy })
 }
 
 /** Why a release freed nothing of a lease. */

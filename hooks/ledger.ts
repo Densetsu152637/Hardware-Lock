@@ -32,7 +32,7 @@ export type Shortfall = { id: string; reason: 'ledger' | 'live' | 'exclusive' | 
 export type Fit = { ok: true } | { ok: false; short: Shortfall[] }
 
 /** The sum of a usage map over its ids, added to another. */
-const addUsage = (a: Readonly<Usage>, b: Readonly<Usage>): Usage =>
+export const addUsage = (a: Readonly<Usage>, b: Readonly<Usage>): Usage =>
   Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].map(id => [id, (a[id] ?? 0) + (b[id] ?? 0)]))
 
 /** What one lease holds of each resource: its amounts, an exclusive resource at its full capacity. */

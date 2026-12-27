@@ -6,7 +6,7 @@ import { kindOfId } from './demand'
 import { countedLeases } from './diskuse'
 import type { CountInput } from './diskuse'
 import { fits, ledgerUsed, outsideOf } from './ledger'
-import type { LiveReading, Request, Usage } from './ledger'
+import type { LiveReading, Request, Shortfall, Usage } from './ledger'
 
 // Lease mode's weighted queue: what the waiters ahead of an owner claim. A waiter ahead claims its demand when it could
 // run now (servable, judged with the live readings too) or once it has waited AGING_MS (anti-starvation) and a
@@ -109,6 +109,26 @@ export const claimsOf = (q: ClaimsInput): Claims => {
     for (const id of Object.keys(kept.amounts)) if (!out.by[id]) out.by[id] = w
   }
   return out
+}
+
+/** What the owner's own leases mean for a request that was refused: it could not run beside those it took with the tool whatever else ended (`blocks`), or they only take part of what it lacks (`counts`). */
+export type OwnShare = 'blocks' | 'counts'
+
+/**
+ * How the leases `own` (that only the asker's release ends) stand in the way of its refused request, or undefined when they hold
+ * nothing it is short of. A request that a tool lease blocks must not queue: it would wait for its own owner. One that only a
+ * background job's lease holds out does queue: that job ends. It is judged on the ledger, and with the readings as they would
+ * stand with every other lease gone. Pure.
+ */
+export const ownShareOf = (req: Request, short: readonly Shortfall[], own: readonly string[], judged: Pick<Judged, 'counting' | 'used' | 'sampled'>, q: Pick<JudgeInput, 'caps' | 'live' | 'sampledIds'>): OwnShare | undefined => {
+  const mine = judged.counting.filter(l => own.includes(l.leaseId))
+  if (!short.some(s => mine.some(l => s.id in l.amounts))) return undefined
+  const tools = mine.filter(l => l.kind === 'tool')
+  const used = ledgerUsed(tools, q.caps, [])
+  const sampled = ledgerUsed(tools.filter(l => q.sampledIds.includes(l.leaseId)), q.caps, [])
+  const fitsBeside = (u: Usage, s: Usage) => fits({ req, used: u, sampled: s, claimed: {}, caps: q.caps, live: drainedLive(q.live ?? {}, judged.used, judged.sampled, u, s) }).ok
+  const onLedger = fits({ req, used, claimed: {}, caps: q.caps, live: {} }).ok
+  return !onLedger || (!fitsBeside(used, sampled) && fitsBeside({}, {})) ? 'blocks' : 'counts'
 }
 
 /** What a decision on counted leases needs: the claims' input without what is worked out here, the active leases, how to count them, and the locks of the ledger. */

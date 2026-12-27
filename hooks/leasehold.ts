@@ -37,6 +37,10 @@ export const holdersOf = (c: Ctx, id: string): string => {
 export const toolLeasesOf = (c: Ctx, who: Who): LeaseHold[] =>
   [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind === 'tool' && ownerKeyOf(h.who) === ownerKeyOf(who))
 
+/** The leases of `who`'s own that end only when it releases them: its tool leases, and those its background jobs keep. */
+export const keptLeasesOf = (c: Ctx, who: Who): LeaseHold[] =>
+  [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind !== 'reservation' && ownerKeyOf(h.who) === ownerKeyOf(who))
+
 /** Whether a lease holds every one of `ids`. Pure. */
 export const holdsAll = (h: LeaseHold, ids: readonly string[]): boolean => ids.every(id => id in h.lease.amounts)
 

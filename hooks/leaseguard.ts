@@ -7,7 +7,7 @@ import type { Budget } from './io'
 import { setStatus } from './panelive'
 import { claimLease, unclaimLease } from './leaseclaim'
 import type { LeaseAsk, LeaseClaim, LeaseClaimResult, LeaseRefusal } from './leaseclaim'
-import { heldViewsOf } from './leaseviews'
+import { backgroundText, heldViewsOf, ownText } from './leaseviews'
 import { askedOf } from './admit'
 import { planOf, smallestJobs } from './plan'
 import { capacitiesFor } from './machine'
@@ -19,7 +19,7 @@ import type { Bounded, Shell } from './adjust'
 import { mayPrefix } from './lowpriority'
 import { cargoCounts } from './freespace'
 import { runFolders } from './destination'
-import { coveringLease } from './leasehold'
+import { coveringLease, keptLeasesOf } from './leasehold'
 import { liveFor } from './sampler'
 import { sessionCwd } from './probes'
 import { capacityIn } from './capacity'
@@ -28,6 +28,7 @@ import { lowersJobs } from './busygate'
 import { whoOf } from './toolviews'
 import { BUDGET_MARGIN_MS, IN_HOOK_POLL_MS, IN_HOOK_SAFE_MS, IN_HOOK_WAIT_MS, REASON_MAX, WITHOUT_LIMIT, callToRun, notesFor, refusal, withNotes } from './shelljob'
 import type { CallResult, LockJob, Refusal, ToolCallArgs } from './shelljob'
+import type { Lease } from './records'
 import type { Ctx } from './state'
 
 // The shell guard in lease mode: a heavy command takes its own lease (sized from its rules' demand) around its run,
@@ -36,11 +37,11 @@ import type { Ctx } from './state'
 /** The busy answer of a claim not made in time. */
 const busyClaim = (): LeaseClaimResult => ({ ok: false, kind: 'busy', why: 'busy' })
 
-/** A lease refusal as the shell guard's refusal. */
-export const refusalOfLease = (res: LeaseRefusal): Refusal => {
+/** A lease refusal as the shell guard's refusal, for a command whose owner keeps the leases `kept`. */
+export const refusalOfLease = (res: LeaseRefusal, kept: readonly Lease[]): Refusal => {
   const amounts = { ...(res.asked ? { amounts: res.asked } : {}), ...(res.ownerBusy ? { ownerBusy: res.ownerBusy } : {}) }
   if (res.kind === 'busy') return { held: [], error: res.why === 'waiting for a reading' ? 'waiting for a reading' : 'busy', ...amounts }
-  return { held: heldViewsOf(res), ...amounts, ...(res.fitsWith !== undefined ? { fitsWith: res.fitsWith } : {}) }
+  return { held: heldViewsOf(res), ...amounts, ...(res.fitsWith !== undefined ? { fitsWith: res.fitsWith } : {}), ...(res.own ? { own: { blocks: res.own === 'blocks', text: ownText(res.own, kept, Object.keys(res.asked)) } } : {}) }
 }
 
 /**
@@ -59,7 +60,7 @@ function dropLeaseClaim(c: Ctx, $: EngineInterface, claim: LeaseClaim) {
   void Promise.all(unclaimLease(c, $, claim, 'not-run')).catch(() => undefined)
 }
 
-/** The lease a command needs, taken within what is left of the budget, waiting a little (never past it) while it does not fit. Fail closed. */
+/** The lease a command needs, taken within what is left of the budget, waiting a little (never past it) while it does not fit, unless its owner's own leases block it. Fail closed. */
 async function leaseFor(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadline'>, job: LockJob, budget: Budget): Promise<LeaseClaimResult> {
   const attempt = async (): Promise<LeaseClaimResult> => {
     const ms = (await budget.left()) - BUDGET_MARGIN_MS
@@ -72,7 +73,7 @@ async function leaseFor(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadlin
   }
   let res = await attempt()
   let waited = 0
-  while (!res.ok && res.kind === 'refused' && res.locks.length === 0 && waited < IN_HOOK_WAIT_MS && (await budget.left()) > IN_HOOK_SAFE_MS) {
+  while (!res.ok && res.kind === 'refused' && res.locks.length === 0 && res.own !== 'blocks' && waited < IN_HOOK_WAIT_MS && (await budget.left()) > IN_HOOK_SAFE_MS) {
     await $.clock.sleep(IN_HOOK_POLL_MS)
     waited += IN_HOOK_POLL_MS
     const again = await attempt()
@@ -119,7 +120,7 @@ async function overLease(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadli
   // A count is worth naming from the smallest one adjustJobs would choose.
   const count = has >= smallestJobs(full ?? 1) ? `give it a count of ${has}, or ` : ''
   const larger = `${own ? '' : 'have the main loop, whose lease this is, '}release the lease and acquire it again with cpu ${uses}`
-  return uses > has ? [`${TAG} This command can use ${uses} cores and its lease holds ${has}: ${count}${larger}.`] : []
+  return uses > has ? [`${TAG} This command can use ${uses} cores and its lease holds ${has}: ${count}${larger}.${backgroundText(keptLeasesOf(c, claim.hold.who).map(h => h.lease))}`] : []
 }
 
 /** Runs a command with its lease, taken within the hook's budget, or refuses it; releases the lease when it ends (a background job keeps it). */
@@ -142,7 +143,7 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   const ask = { who, ids: job.ids, want: { kind: 'rules' as const, demands, adjustJobs: adjust, gpu }, hardware: job.labels, reason: job.command.slice(0, REASON_MAX), minutes: DEFAULT_EXPECTED_MIN, shared: false }
   const got = await leaseFor(c, $, ask, job, budget).catch((err: unknown) => ({ thrown: messageOf(err) }))
   if ('thrown' in got) return { deny: `${TAG} The hardware lock could not be checked (${got.thrown}); this command needs ${job.ids.join(', ')}.` }
-  if (!got.ok) return { deny: await refusal(c, $, who, job, refusalOfLease(await withAsked(c, $, ask, got).catch(() => got))) }
+  if (!got.ok) return { deny: await refusal(c, $, who, job, refusalOfLease(await withAsked(c, $, ask, got).catch(() => got), keptLeasesOf(c, who).map(h => h.lease))) }
   const { claim } = got
   const ledgerNote = got.ledgerOnly.length > 0 ? [`${TAG} No reading of ${got.ledgerOnly.join(', ')} is available on this machine: admitted on the ledger alone (ledger only, no probe).`] : []
   const kept = claim.hold.who.agentId === who.agentId ? Object.keys(claim.hold.lease.amounts).sort() : []

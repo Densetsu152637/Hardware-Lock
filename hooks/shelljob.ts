@@ -10,7 +10,7 @@ import { layout } from './lockfs'
 import { coveringHold } from './judge'
 import { loadCheck } from './probes'
 import type { RunKind } from './holds'
-import { queueWithin } from './waiting'
+import { leaveQueueFor, queueWithin } from './waiting'
 import { jobsAskedBy } from './busygate'
 import { capacityIn, mostOf } from './capacity'
 import { capacitiesFor } from './machine'
@@ -80,11 +80,11 @@ export async function callToRun(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
 export const WITHOUT_LIMIT = 'without the job limit for the active owner'
 
 /** Why the locks of a command were not had: who holds what, or an error ('busy': not in time; the owner may queue). */
-export type Refusal = { held: HeldView[]; error?: string; /** Lease mode: what each resource waits for, for the queue. */ amounts?: Record<string, Amount>; /** Lease mode: a build's job count that fits now. */ fitsWith?: number; /** Lease mode: the owner's switch is on, and what it means for this job. */ ownerBusy?: string }
+export type Refusal = { held: HeldView[]; error?: string; /** Lease mode: what each resource waits for, for the queue. */ amounts?: Record<string, Amount>; /** Lease mode: a build's job count that fits now. */ fitsWith?: number; /** Lease mode: the owner's switch is on, and what it means for this job. */ ownerBusy?: string; /** Lease mode: the owner's own leases are in the way (`blocks`: it would wait for itself), and what it is told. */ own?: { blocks: boolean; text: string } }
 
 /**
  * The refusal of a command whose locks were not had; the owner is queued for them unless queueing cannot help (a
- * subagent whose own main loop holds them). Lease mode says what the command needs a share of.
+ * subagent whose own main loop holds them, or an owner whose own leases block it). Lease mode says what the command needs a share of.
  */
 export async function refusal(c: Ctx, $: EngineInterface, who: Who, job: LockJob, res: Refusal): Promise<string> {
   const { ids, labels } = job
@@ -93,8 +93,12 @@ export async function refusal(c: Ctx, $: EngineInterface, who: Who, job: LockJob
   // A subagent whose own main loop holds it cannot be helped by queueing: the main loop has to share or release.
   const ownMain = who.agentId !== '' && res.held.some(h => h.holder && h.holder.sessionId === who.sessionId && h.holder.agentId === '')
   const agent = who.agentId !== ''
+  const blocked = res.own?.blocks === true
   const missing = leases ? [...ids] : sortIds(ids.filter(id => !coveringHold(c, who, id)))
-  if (!ownMain) {
+  if (blocked) {
+    // An entry from an earlier try would wait for this owner's own release as well.
+    try { await leaveQueueFor(c, $, { l: await layout(c, $), now: await $.clock.now() }, who, ids) } catch { /* the refusal stands */ }
+  } else if (!ownMain) {
     try {
       const look = { l: await layout(c, $), now: await $.clock.now() }
       // The job count the command's own flags ask for goes with the waiter: the owner's switch bars one above its limit.
@@ -108,7 +112,7 @@ export async function refusal(c: Ctx, $: EngineInterface, who: Who, job: LockJob
   if (res.error === 'busy') return `${TAG} The hardware lock was busy and could not be checked in time for this command (it needs ${ids.join(', ')}).${job.disks ? ` Disks counted: ${job.disks}.` : ''} ${queued}${owner}`
   const fitting = res.fitsWith !== undefined && countFlag(job.demands, res.fitsWith) !== undefined ? ` A job count of ${res.fitsWith} (for example ${countFlag(job.demands, res.fitsWith)}) fits now; running with it is your choice.` : ''
   const counted = job.disks ? ` Disks counted: ${job.disks}.` : ''
-  return denyHeld(`${labels}: ${ids.join(', ')}`, res.held, await $.clock.now(), { agent, queued: !ownMain, ownMain, leases }) + counted + fitting + owner
+  return denyHeld(`${labels}: ${ids.join(', ')}`, res.held, await $.clock.now(), { agent, queued: !ownMain, ownMain, leases, ...(res.own ? { own: res.own } : {}) }) + counted + fitting + owner
 }
 
 /** The advisory notes a command runs with: a loaded machine, and for a background job the resources it keeps (`kept`, its own). */

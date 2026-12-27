@@ -8,6 +8,8 @@ import { layout } from './lockfs'
 import { tick } from './judge'
 import { loadCheck, sessionCwd, validIds } from './probes'
 import { setStatus } from './panelive'
+import { keptLeasesOf } from './leasehold'
+import { backgroundText } from './leaseviews'
 import { releaseHold } from './holds'
 import type { ReleaseOutcome } from './holds'
 import { acquirePinned, busy } from './acquire-set'
@@ -198,7 +200,8 @@ type ToolCallArgs = Parameters<Hook<'tool.call'>>
 const withOverruns = (c: Ctx, who: Who, out: ToolAnswer): ToolAnswer => {
   const mine = [...c.s.leases.values()].filter(h => ownerKeyOf(h.who) === ownerKeyOf(who) && c.s.overruns.has(h.lease.leaseId))
   if (mine.length === 0) return out
-  const notes = mine.map(h => c.s.overruns.get(h.lease.leaseId) ?? '')
+  const others = backgroundText(keptLeasesOf(c, who).map(h => h.lease))
+  const notes = mine.map(h => `${c.s.overruns.get(h.lease.leaseId) ?? ''}${others && `.${others}`}`)
   for (const h of mine) c.s.overruns.delete(h.lease.leaseId)
   try {
     const parsed: unknown = JSON.parse(out.result)

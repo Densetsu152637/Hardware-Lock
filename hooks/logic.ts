@@ -347,17 +347,17 @@ export const holderText = (o: Owner, now: number): string => {
 export type HeldView = { resource: string; holder: Owner | null; queuedFor?: Waiter; /** Lease mode: why it does not fit, when no holder alone explains it (measured use, a share too large). */ note?: string }
 
 /** The deny text of the hook: what the command needs, who has it, and what happens next for the caller. */
-export const denyHeld = (labels: string, held: HeldView[], now: number, ctx: { agent: boolean; queued: boolean; ownMain: boolean; leases?: boolean }): string => {
+export const denyHeld = (labels: string, held: HeldView[], now: number, ctx: { agent: boolean; queued: boolean; ownMain: boolean; leases?: boolean; /** What the caller's own leases mean for it; with `blocks` nothing else is to be awaited. */ own?: { blocks: boolean; text: string } }): string => {
   const who = (w: Waiter) => `session ${w.sessionId}${w.agentId ? ` (agent ${w.agentId})` : ''}`
   const parts = held.map(h => h.holder ? `${h.resource} is held: ${holderText(h.holder, now)}${h.note ? ` (${h.note})` : ''}` : h.queuedFor ? `${h.resource} is next in line for ${who(h.queuedFor)}${h.queuedFor.reason ? ` (${h.queuedFor.reason})` : ''}` : h.note ? `${h.resource}: ${h.note}` : `${h.resource} is not free`)
-  const tail = ctx.ownMain
+  const tail = ctx.own?.blocks ? '' : ctx.ownMain
     ? ' It is held by your own main loop: ask it to acquire with shareWithSubagents (or to release it), then retry; the hardware_lock tool is the main loop\'s to call.'
     : ctx.agent && ctx.queued
       ? ' You are queued: do other ready work and retry this command later; it will run once the lock is reserved for you (check with hardware_lock status).'
       : ctx.queued
         ? ' This session is queued for it and is told when it is reserved for this session (hardware_lock status shows the queue): do other ready work meanwhile, do not poll, and do not run the command another way.'
         : ' Do other ready work meanwhile, or call the hardware_lock tool with action "acquire" for the resources to queue and be told when they are free. Do not poll, and do not run the command another way.'
-  return `${TAG} This command needs ${ctx.leases ? 'a share of' : 'exclusive use of'} hardware (${labels}), and ${parts.join('; ')}.${tail}`
+  return `${TAG} This command needs ${ctx.leases ? 'a share of' : 'exclusive use of'} hardware (${labels}), and ${parts.join('; ')}.${tail}${ctx.own?.text ?? ''}`
 }
 
 /** The warning shown when a heavy command runs without the lock because enforcement is set to "warn". */

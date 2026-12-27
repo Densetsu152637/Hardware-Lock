@@ -12,9 +12,10 @@ import { noteLeaseUse, writeLeaseRecord } from './leasefs'
 import { admit } from './admit'
 import type { AdmitResult } from './admit'
 import { capacitiesFor } from './machine'
+import { addUsage } from './ledger'
 import { fitInto, planOf } from './plan'
 import type { Want } from './plan'
-import { coveringLease, ensureLeaseBeat, holdsAll, leaseIds, releaseLease, toolLeasesOf } from './leasehold'
+import { coveringLease, ensureLeaseBeat, holdsAll, keptLeasesOf, leaseIds, releaseLease, toolLeasesOf } from './leasehold'
 import type { RunKind, RunOutcome } from './holds'
 import { serial } from './state'
 import type { Ctx, LeaseHold } from './state'
@@ -63,7 +64,7 @@ async function admitHold(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseK
   const l = await layout(c, $)
   tick(c, await $.clock.now())
   const res = await admit(c, $, l, {
-    who: ask.who, ids: ask.ids, want: ask.want, deadline: ask.deadline, exempt: toolIdsOf(c, ask.who), ...(replaces ? { replaces: replaces.name } : {}),
+    who: ask.who, ids: ask.ids, want: ask.want, deadline: ask.deadline, exempt: toolIdsOf(c, ask.who), own: keptLeasesOf(c, ask.who).map(h => h.lease.leaseId), ...(replaces ? { replaces: replaces.name } : {}),
     info: {
       sessionId: ask.who.sessionId, agentId: ask.who.agentId, agentName: await agentNameOf(c, $, ask.who.agentId), hardware: ask.hardware, reason: ask.reason,
       kind, shared: ask.shared, minutes: ask.minutes, reserveMs: kind === 'reservation' ? STALE_MS : 0,
@@ -147,10 +148,7 @@ const touching = (c: Ctx, who: Who, ids: readonly string[]): LeaseHold[] => tool
 /** What the owner's own tool leases on any of `ids` hold together, or null when it has none. */
 export function heldOf(c: Ctx, who: Who, ids: readonly string[]): Lease['amounts'] | null {
   const own = touching(c, who, ids)
-  if (own.length === 0) return null
-  const sum: Record<string, number> = {}
-  for (const h of own) for (const [id, n] of Object.entries(h.lease.amounts)) sum[id] = (sum[id] ?? 0) + n
-  return sum
+  return own.length === 0 ? null : own.map(h => h.lease.amounts).reduce(addUsage, {})
 }
 
 /** The ids whose amount `ask` names: with `exclusive` every one (whole, unless it has an amount). The others are answered with what a held lease has. */
