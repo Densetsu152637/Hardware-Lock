@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.10
+
+- A disk lease held for more than 5 minutes no longer keeps units of a solid-state disk it does not use: such leases count for admission, together, with the busiest load measured in the last 3 minutes plus 10, each at least 5 and at most its grant. Seen live: 89 of 95 units of an NVMe disk were granted for up to 50 minutes while nothing was read or written, and more than twelve jobs waited. Only a gapless record of 3 minutes that ends in a fresh reading counts as evidence; without one everything is counted as before. Younger leases, whole-disk leases, reservations, external holders, mechanical and unknown disks, and every other resource count in full. No lease is changed or taken away.
+- "Use" is the larger of the busy share and the throughput share here: small synced writes keep an NVMe disk 79 % busy at 8 MB/s, which reads as next to nothing by throughput.
+- `status`, `/hwlock` and the pane show what counts (`counted`) beside what is granted and measured; the tool's `status` also shows the busiest load of the last 3 minutes (`busiestLast3Min`).
+- A command refused with "busy and could not be checked in time" before an admission could size it was queued for the **whole** of each resource, which it was then hardly ever given. It is queued for what it asks. The README says when that message appears and what the place in line is worth.
+- Sessions of 0.4.0 to 0.4.9 on the same lock folder go on counting full grants, so they never overbook, but may see more granted than the capacity and wait until enough of it is released.
+
 ## 0.4.9
 
 - With `lockBuilds` on, Node's own test runner takes a lease: `node --test` (and `tsx --test`) over no path, a folder, a glob or several files. One named test file stays free, as do `node --watch`, `node script.mjs --test` and `node -e`. It asks for `--test-concurrency` cores (default: all but one), 2048 MiB of RAM and disk load 20, and a refusal names a concurrency that fits.

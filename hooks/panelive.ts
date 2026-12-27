@@ -119,7 +119,7 @@ async function paneView(c: Ctx, $: EngineInterface): Promise<LockView> {
     ])
     rows.push({
       id, label: labelOf(c, id), isStale: staleNow(c, snap, now), holders,
-      ...(lease ? { used: lease.used, capacity: lease.capacity, unit: lease.unit, ...(lease.measured !== undefined ? { live: lease.measured } : {}) } : {}),
+      ...(lease ? { used: lease.used, counted: lease.counted, capacity: lease.capacity, unit: lease.unit, ...(lease.measured !== undefined ? { live: lease.measured } : {}) } : {}),
       waiters: await Promise.all(queueOf(all.filter(w => w.resources.includes(id)), now).map(async w => ({
         ...(await ownerOf(w)), reason: w.reason, resources: w.resources, waitingMinutes: Math.max(minutesOf(now - w.registeredAt), 0),
       }))),

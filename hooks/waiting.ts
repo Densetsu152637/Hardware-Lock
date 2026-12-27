@@ -17,6 +17,7 @@ import { liveFor } from './sampler'
 import { scanLeases } from './leasefs'
 import { v2Of } from './ledgerguard'
 import { fits, ledgerUsed } from './ledger'
+import { countedLeases } from './diskuse'
 import { claimsOf, waiterRequest } from './queueclaims'
 import { busyRule } from './busylive'
 import { barredWaiter } from './busygate'
@@ -150,18 +151,22 @@ async function leaseWaitFits(c: Ctx, $: EngineInterface, round: Round, key: stri
   const caps = await capacitiesFor(c, $, round.l, wait.resources)
   const scan = await scanLeases(c, $, v2Of(round.l), round.now, false)
   if (scan.kind === 'failed') return false
-  const used = ledgerUsed(scan.active.map(e => e.lease), caps, [])
   const exempt = [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind === 'tool' && ownerKeyOf(h.who) === key).flatMap(h => Object.keys(h.lease.amounts))
   // The readings let the claims tell a head that leases hold back (reserved) from one that outside load refuses (not).
   const allIds = [...new Set([...wait.resources, ...round.all.flatMap(w => [...w.resources, ...Object.keys(w.amounts ?? {})])])]
   const allCaps = { ...(await capacitiesFor(c, $, round.l, allIds)), ...caps }
   const inputs = await liveFor(c, $, v2Of(round.l), allIds, allCaps).catch(() => null)
   const live = inputs ? inputs.live : {} // a resource still waiting for a reading has none: judged on the ledger alone
-  const sampled = ledgerUsed(scan.active.map(e => e.lease).filter(x => (inputs?.leaseIds ?? []).includes(x.leaseId)), caps, [])
+  // Counted as the admission will count it: an old lease's idle share of a disk at what is still used of it.
+  const active = countedLeases(scan.active.map(e => e.lease), {
+    use: inputs?.use ?? {}, measured: Object.fromEntries(Object.entries(live).map(([id, r]) => [id, r.used])), caps: allCaps, disks: c.s.disks, now: await $.clock.now(),
+  })
+  const used = ledgerUsed(active, caps, [])
+  const sampled = ledgerUsed(active.filter(x => (inputs?.leaseIds ?? []).includes(x.leaseId)), caps, [])
   // A waiter the owner's switch bars is not ahead of anybody: it claims nothing while it is barred.
   const sw = round.busy
   const ahead = sw ? round.all.filter(w => !barredWaiter(sw, w)) : round.all
-  const claims = claimsOf({ waiters: ahead, me: key, ids: wait.resources, now: round.now, used, caps: allCaps, exempt, live, sampled, leases: scan.active.map(e => e.lease) })
+  const claims = claimsOf({ waiters: ahead, me: key, ids: wait.resources, now: round.now, used, caps: allCaps, exempt, live, sampled, leases: active })
   return fits({ req: waiterRequest(waiterRecord(wait, round.now), caps), used, claimed: claims.claimed, caps, live: {} }).ok
 }
 

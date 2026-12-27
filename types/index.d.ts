@@ -37,7 +37,7 @@ export type PaneWaiter = PaneOwner & { reason: string; resources: string[]; wait
  */
 export type PaneRow = {
   id: string; label: string; holders: PaneHolder[]; isStale: boolean; waiters: PaneWaiter[]
-  used?: number; capacity?: number; unit?: string
+  used?: number; counted?: number; capacity?: number; unit?: string
   /** The latest measured use, in `unit`. */
   live?: number
 }

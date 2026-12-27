@@ -72,7 +72,8 @@ The user's principle: "the allocation should be serial, but the share of the res
    Reservation commits and conversions to a larger demand also go through it.
 2. **Semaphore holding.** Committed leases coexist up to capacity. The guard is held for the decision only (≤ 5 s,
    typically under 1 s *est.*), never while jobs run.
-3. **Full grants, for life.** Every active lease counts its full amount until it is released or reclaimed, both in the
+3. **Full grants, for life** (since 0.4.10 with one exception: the idle share of an old lease on a solid-state disk, see
+   "0.4.10: idle disk shares"). Every active lease counts its full amount until it is released or reclaimed, both in the
    ledger and in the live clause, whatever it uses at the moment. A job that grows late (a cargo link, a converted
    reservation) is therefore always covered. There is no settle window.
 4. **Short and crash-safe.**
@@ -555,6 +556,36 @@ one, or a POSIX system without `/proc/stat`. A failed sample (no answer, unparsa
 is never a missing probe and never marks one: cpu requests (and, on an unparsable answer, disk requests) queue until a
 fresh reading. A job that demands no cpu never waits on CPU readings; an exclusive request skips the live clause.
 Learned cpu profiles use the same busy-core readings.
+
+### 0.4.10: idle disk shares
+
+Live data: six leases held 89 of 95 load units of an NVMe disk for up to 50 minutes, the sample said 0, and more than
+twelve owners waited. The reading was checked against the Windows counters `% Idle Time` and `Disk Bytes/sec` over 8 s
+phases: idle 0.0 % against 0.0 %, 4 MiB writes 2.8 % busy and 89.3 MB/s against the same, 4 KiB synced writes 78.8 % and
+8.2 MB/s against the same. So the counters are right and 0 was true. But an NVMe disk's load is its throughput share, and
+the third phase reads as 0.4 units there: a small load is no proof of an idle disk. The rule therefore uses the larger of
+both shares; the live clause keeps the throughput share.
+
+`diskuse.ts` maps the active leases to what an admission counts, and the ledger, the claims, the reservation check and
+the poll's pre-check all work on that. The lease records are never changed. For the leases on one solid-state disk that are
+older than `IDLE_AFTER_MS` (5 min), of kind command, background or tool, and not the whole disk:
+`Σ counted = min(Σ grants, max(Σ min(grant, 5), max(busiest span, reading) + 10))`, spread over them in proportion to their
+grants above the floor. The counters cannot say whose use it is, so young leases' and outside use is charged to the old
+ones as well; that errs on the strict side.
+
+The evidence (`diskUse` in `v2/samples.json`) is a list of spans between readings of cumulative counters. A lost write (two
+sessions sampling at once, last writer wins), a failed probe or a version that drops the field therefore gives a longer
+span, not a hole. A span over 30 s, a counter that ran back, or a disk clock out of step with ours starts the list
+again. It must reach back 3 minutes and end within the 10 s of the freshness rule.
+
+Safety: decisions stay serial under the guard, which lists the leases anew, and a lease just committed is young and counts
+in full, so two sessions cannot both take the last room. An exclusive request still needs the disk empty (a counted share is
+never 0). At most 19 old leases stand on one disk. Residual risk: old leases that all start using the disk at
+once overload it until some end. Alternatives rejected: shrinking the lease records (takes away what a holder was granted
+and breaks older readers), a decay by age alone (no evidence), attributing use per process (no such counter without a
+driver or administrator rights).
+
+Older sessions: see "Older sessions on the same lock folder" in the README.
 
 ### 0.4.3: RAM leases sized at the peak
 
