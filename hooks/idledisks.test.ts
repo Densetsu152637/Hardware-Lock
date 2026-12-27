@@ -451,3 +451,58 @@ test('goal 9: a command refused as busy is in line for what it asked, not for th
   expect(amounts.cpu).toBe(2)
   expect(Object.values(amounts)).not.toContain('all')
 })
+
+test('goal 9: a session that is reloaded stays in line for what it asked, is served that, and holds up nobody beyond it', LONG, async ($, on) => {
+  shell(on)
+  const w = await rig($, on, { start: false })
+  machineIs(w, 24, 65_536, 4_096)
+  const other = leaseAs(w, 'other', { cpu: 4, 'disk-0': 90 })
+  addWaiter(w, SID, w.clock.now() - 6 * MIN, w.clock.now(), ['cpu', 'disk-0'])
+  const file = `${w.waiters}/${SID}.json`
+  w.files.set(file, JSON.stringify({ ...JSON.parse(w.files.get(file) ?? '{}'), amounts: { cpu: 2, 'disk-0': 20 }, jobs: 2 }))
+  await $.session.start({ source: 'resume', cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await pass(w, 40_000)
+  // Its entry was written again by this session's polls, with its place and its request.
+  expect(waiterFile(w, SID)).toMatchObject({ idleShares: true, registeredAt: NOW - 6 * MIN, amounts: { cpu: 2, 'disk-0': 20 }, jobs: 2 })
+  // As an aged waiter it reserves its two cores, and no more: somebody else's small request runs beside it.
+  expect((await askFor($, w, { cpu: 1 }, 'small')).acquired).toBe(true)
+  // Room for the request, not for the whole of each resource: it is served.
+  w.files.set(`${v2Dir(w)}/leases/${other}/lease.json`, JSON.stringify({ ...leasesOn(w).find(l => l.name === other)?.lease, amounts: { cpu: 4, 'disk-0': 10 } }))
+  await pass(w, 20_000)
+  expect(leasesOn(w).find(l => l.lease.sessionId === SID && l.lease.agentId === '')?.lease).toMatchObject({ kind: 'reservation', amounts: { cpu: 2, 'disk-0': 20 } })
+  expect(waiterFile(w, SID)).toBeUndefined()
+})
+
+test('goal 1: noting that a build starts inside its own lease never costs the build its start, however slow or failing the note is', LONG, async ($, on) => {
+  const seen = shell(on)
+  const w = await rig($, on)
+  machineIs(w, 24, 65_536, 4_096)
+  disksDo(w, { d0: 0, mb0: 0.1, d1: 0, answers: true })
+  expect((await askFor($, w, { cpu: 4, ram: 20_000, 'disk-0': 60 }, '')).acquired).toBe(true)
+  const counted = async () => rowOf(await lock($, { action: 'status' }), 'disk-0')?.counted
+  const slowRun = async (processMs: number) => {
+    await pass(w, 8 * MIN)
+    expect(await counted()).toBe(1 + IDLE_MARGIN)
+    w.slowProcess = processMs
+    const before = seen.ran.length
+    const run = bash($, 'cargo build -j 2')
+    await w.clock.advance(30_000)
+    expect((await run).deny).toBeUndefined()
+    expect(seen.ran).toHaveLength(before + 1)
+    w.slowProcess = 0
+  }
+  // Slow: the note arrives behind the build.
+  await slowRun(5_000)
+  expect(await counted()).toBe(60)
+  // Failing at every try: the build runs too, and the measured load alone holds its share.
+  w.failMovesOnto = '/used.json'
+  await slowRun(2_000)
+  w.failMovesOnto = undefined
+  await pass(w, 4 * MIN)
+  expect(await counted()).toBe(1 + IDLE_MARGIN)
+  // It is noted again as soon as it can be.
+  const again = bash($, 'cargo build -j 2')
+  await w.clock.advance(5_000)
+  expect((await again).deny).toBeUndefined()
+  expect(await counted()).toBe(60)
+})

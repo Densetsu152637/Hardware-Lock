@@ -588,7 +588,9 @@ driver or administrator rights).
 A lease and its job do not always start together: a build may start in a tool lease that has stood idle for long. So a
 command that needs a disk and joins such a lease writes `used.json` into the lease's directory before it runs, and the age
 counts from there. It is a file of its own because the published lease schema is closed: a new field would need a new
-record version, which older sessions could not read at all. A note that exists but cannot be read counts as new. A reservation that a
+record version, which older sessions could not read at all. A note that exists but cannot be read counts as new. The
+command waits for the note at most 1.5 s and is never refused for it: the lease is already its own, a slower note is
+finished in the background, and until then the measured load holds the share. A reservation that a
 command converts gets the time of the conversion as its `acquiredAt`.
 
 Two records of the evidence are joined, not chosen between: the one that reaches back further is moved on by the later
