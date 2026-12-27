@@ -1,6 +1,6 @@
 import { programCalls } from './programs'
 import type { Shell } from './adjust'
-import { closingQuote, commentEnd, escapesNext, isInData } from './quoting'
+import { closingQuote, commentEnd, escapesNext, isAnsi, isInData } from './quoting'
 import type { Owner, Waiter } from './records'
 
 // Pure logic of Hardware Lock: staleness, the queue order, pattern matching, paths and the texts the model reads. No engine
@@ -230,7 +230,9 @@ export const stripProse = (command: string, shell: Shell = 'Bash'): string => {
     }
     const j = closingQuote(text, i, shell)
     if (j < 0) return command
-    const inner = text.slice(i + 1, j)
+    const written = text.slice(i + 1, j)
+    // In $'...' an escaped line break is one: what follows it starts a command of the script.
+    const inner = isAnsi(text, i, shell) ? written.replace(/\\(.)/g, (_, e: string) => (e === 'n' ? '\n' : e === 't' ? '\t' : e)) : written
     const context: string = wordContext ?? out.slice(-QUOTE_CONTEXT)
     wordContext = context
     const substitutes = c === '"' && (shell === 'PowerShell' ? /\$\(/ : /\$\(|`/).test(inner)

@@ -11,7 +11,7 @@ const isEscaped = (text: string, i: number, shell: Shell): boolean => {
 }
 
 /** Whether the quote at `open` is Bash's `$'...'`, where a backslash escapes. */
-const isAnsi = (text: string, open: number, shell: Shell): boolean =>
+export const isAnsi = (text: string, open: number, shell: Shell): boolean =>
   shell === 'Bash' && text[open] === "'" && text[open - 1] === '$' && text[open - 2] !== '$' && !isEscaped(text, open - 1, shell)
 
 /**

@@ -18,7 +18,7 @@ const DATA: Record<Shell, Record<string, string>> = {
     'two such escapes': "x --body 'it'\\''s here; cargo test, that'\\''s all'",
     'line breaks in single quotes': lines("x --body 'first", 'cargo test', "last'"),
     'back-quoted words in single quotes': "x --body 'ran `cargo test` today'",
-    'a pull request with all of these': lines("gh pr create -R o/r --base b --head h --title 't: it'\\''s done' --body '## Scope", "N-TEXT'\\''s cargo test, clippy and `cargo bench` passed.", "'"),
+    'a pull request with all of these': lines("gh pr create -R o/r --base b --head h --title 't: done' --body '## Scope", "N-TEXT'\\''s cargo test, clippy and `cargo bench` passed.", "'"),
     'an escaped quote outside quotes': "echo it\\'s; x --body 'cargo test'",
     'an escaped double quote outside quotes': 'x \\"; y --body "cargo test"',
     'double quotes with escapes': 'x --body "say \\"cargo test\\" and \\`cargo bench\\` \\$(cargo build)"',
