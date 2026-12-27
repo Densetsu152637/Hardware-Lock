@@ -18,7 +18,8 @@ import type { DiskUse } from './diskuse'
 import { externalUsage, withoutExternal } from './external'
 import { baselinesAfter, floorsAfter, isFresh, liveReading, parseSamples, probeOf } from './samples'
 import type { Derived, Probe, Samples } from './samples'
-import { INPUT_EVERY_MS, INPUT_UNKNOWN, READ_IDLE_MACOS, noteInput, parseIoregIdle } from './owneractive'
+import { READ_IDLE_MACOS, parseIoregIdle } from './idletime'
+import { INPUT_EVERY_MS, INPUT_UNKNOWN, noteInput } from './owneractive'
 import type { Ctx } from './state'
 
 // Taking samples for the live clause, outside the guard: RAM, each GPU's memory and compute, and each disk's load from

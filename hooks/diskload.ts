@@ -1,6 +1,6 @@
 import type { Disk, Memory } from './resources'
 import { parseWindowsMemory } from './resources'
-import { READ_IDLE_WINDOWS } from './owneractive'
+import { READ_IDLE_WINDOWS } from './idletime'
 
 // Disk load from raw counters (docs/semaphores.md section 4): Windows' raw PhysicalDisk perf data and Linux's
 // /proc/diskstats, deltas between two readings, busy share for HDD, SATA SSD and unknown media, throughput share of the
