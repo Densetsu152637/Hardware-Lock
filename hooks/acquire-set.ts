@@ -10,7 +10,7 @@ import { coveringHold, holderOf, legacyHolder, sameOwner, tick } from './judge'
 import { tryAcquire } from './take'
 import type { TakeInfo } from './take'
 import { readWaitersSettled } from './waiterfs'
-import { claimHolds, ensureHeartbeat, giveBack } from './holds'
+import { claimHolds, dropHoldNow, ensureHeartbeat, giveBack } from './holds'
 import type { Claim, RunKind } from './holds'
 import { WAITERS_UNREADABLE, holdKey, serial } from './state'
 import type { Ctx, Hold, Look } from './state'
@@ -19,7 +19,7 @@ import type { Ctx, Hold, Look } from './state'
 
 /** Nothing was taken: who holds what was wanted, or why it could not be taken ('busy': not in time; the owner may queue). */
 export type Refused = { ok: false; held: HeldView[]; error?: string }
-/** A set take: every id taken (those newly taken; ones already held are not listed), or refused. */
+/** A set take: every id taken (those newly taken, or turned from a reservation by the tool; ones already held are not listed), or refused. */
 export type SetResult = { ok: true; taken: string[] } | Refused
 
 /** The refusal of a take that could not run in time. */
@@ -125,16 +125,27 @@ export async function acquireSetNow(c: Ctx, $: EngineInterface, who: Who, ids: r
   return { ok: true, taken: taken.map(h => h.id) }
 }
 
-/** Takes a set with the tool, on the chain, and pins what the owner holds of it there, so nothing frees it in between. Rejects as acquireSetNow. */
-export function acquirePinned(c: Ctx, $: EngineInterface, who: Who, ids: readonly string[], info: AcquireInfo): Promise<SetResult> {
+/** What a take with the tool is told besides: `onTaken` is handed the holds it took (or turned from the owner's reservation) in the same step. */
+export type PinInfo = AcquireInfo & { onTaken?: (taken: Hold[]) => void }
+
+/**
+ * Takes a set with the tool, on the chain, and pins what the owner holds of it there, so nothing frees it in between. A
+ * caller that gave up meanwhile gets nothing: what was taken goes back in the same step, before anything else of this
+ * owner can count on it. Rejects as acquireSetNow.
+ */
+export function acquirePinned(c: Ctx, $: EngineInterface, who: Who, ids: readonly string[], info: PinInfo): Promise<SetResult> {
   return serial(c, async () => {
     const res = await acquireSetNow(c, $, who, ids, info)
     if (!res.ok) return res
-    for (const id of ids) {
-      const h = coveringHold(c, who, id)
-      if (h && h.who.agentId === who.agentId) { h.pinned = true; h.reservedUntil = 0; h.shared = h.shared || info.shared }
+    const own = ids.flatMap(id => c.s.holds.get(holdKey(who, id)) ?? [])
+    if (info.abandoned?.()) {
+      for (const h of own.filter(x => res.taken.includes(x.id))) await dropHoldNow(c, $, h)
+      return busy()
     }
-    return res
+    const taken = own.filter(h => res.taken.includes(h.id) || h.reservedUntil > 0)
+    for (const h of own) { h.pinned = true; h.reservedUntil = 0; h.shared = h.shared || info.shared }
+    info.onTaken?.(taken)
+    return { ok: true, taken: taken.map(h => h.id) }
   })
 }
 

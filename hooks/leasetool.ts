@@ -13,14 +13,14 @@ import { capacityIn } from './capacity'
 import { capacitiesFor } from './machine'
 import { acquireLease } from './leaseclaim'
 import type { LeaseRefusal, LeaseTaken } from './leaseclaim'
-import { leaseIds, releaseLease, shrinkLease, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
+import { dropLease, leaseIds, releaseLease, shrinkLease, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
 import { v2Of } from './ledgerguard'
 import { EXTERNAL_PREFIX, removeExternal } from './external'
 import { removeLeaseDir, scanLeases } from './leasefs'
 import { heldViewsOf } from './leaseviews'
 import { askedOf } from './admit'
 import { planOf } from './plan'
-import { leaveQueueFor, leaveQueueOnRelease, queueWithin, stopPoll } from './waiting'
+import { leaveQueueFor, leaveQueueOnRelease, queueWithin, stopPollIfIdle } from './waiting'
 import { GO_ON_OR_WAIT, answer, heldAnswer } from './toolviews'
 import type { ToolAnswer, ToolInput } from './toolviews'
 import type { TakeInfo } from './take'
@@ -29,7 +29,7 @@ import type { Want } from './plan'
 import type { Layout } from './logic'
 import type { Amount } from './records'
 import { minutesOf } from './state'
-import type { Ctx, LeaseHold, Look } from './state'
+import type { Ctx, LeaseHold, Look, WaitCall } from './state'
 
 // The hardware_lock tool in lease mode: acquire takes one lease for the named set (exact amounts, the default share, or
 // everything whole with exclusive), all or none, and queues the owner otherwise; release frees or shrinks leases.
@@ -44,7 +44,7 @@ const busyLease = (why: string): LeaseRefusal => ({ ok: false, kind: 'busy', why
 export async function grantedAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, hold: LeaseHold, info: TakeInfo, ledgerOnly: readonly string[], waitedMs?: number): Promise<ToolAnswer> {
   const ids = leaseIds(hold)
   const queueProblem = await leaveQueueFor(c, $, look, who, ids).then(() => undefined, (err: unknown) => `the queue entry could not be updated (${messageOf(err)})`)
-  if (c.s.waits.size === 0) stopPoll(c)
+  stopPollIfIdle(c)
   setStatus(c, $)
   const caps = await capacitiesFor(c, $, look.l, ids)
   const warnings = await loadCheck(c, $, ids)
@@ -74,12 +74,19 @@ export async function leaseRequestOf(c: Ctx, $: EngineInterface, input: ToolInpu
   return { ok: true, req: { l, caps, ids: all, want: { kind: 'tool', amounts: checked.amounts, exclusive: input.exclusive === true, shares: c.cfg.shares } } }
 }
 
-/** Tries once, within `ms`, to take the tool's lease for a request; with what a waiter for it asks of each resource. */
-export async function attemptLease(c: Ctx, $: EngineInterface, who: Who, req: LeaseRequest, info: TakeInfo, ms: number): Promise<{ res: LeaseTaken | LeaseRefusal; look: Look; asked: Record<string, Amount> }> {
+/** Tries once, within `ms`, to take the tool's lease for a request (for a `wait`: handed to its `call`); with what a waiter for it asks of each resource. */
+export async function attemptLease(c: Ctx, $: EngineInterface, who: Who, req: LeaseRequest, info: TakeInfo, ms: number, call?: WaitCall): Promise<{ res: LeaseTaken | LeaseRefusal; look: Look; asked: Record<string, Amount> }> {
   const deadline = (await $.clock.now()) + ms - STEP_MARGIN_MS
-  const res = await within<LeaseTaken | LeaseRefusal>($, ms, () => acquireLease(c, $, { who, ids: req.ids, want: req.want, hardware: info.hardware, reason: info.reason, minutes: info.minutes, shared: info.shared, deadline }), {
+  const res = await within<LeaseTaken | LeaseRefusal>($, ms, abandoned => acquireLease(c, $, {
+    who, ids: req.ids, want: req.want, hardware: info.hardware, reason: info.reason, minutes: info.minutes, shared: info.shared, deadline,
+    abandoned: () => abandoned() || call?.isGone() === true, onTaken: t => call?.grant({ hold: t.hold, existing: t.existing, ledgerOnly: t.ledgerOnly, taken: [] }),
+  }), {
     busy: () => busyLease('busy'), error: message => busyLease(message),
-    late: late => { if (late.ok && !late.existing) void releaseLease(c, $, late.hold).catch(() => undefined) },
+    late: late => {
+      if (!late.ok) return
+      if (call) call.granted = null
+      if (!late.existing) void dropLease(c, $, late.hold)
+    },
   })
   const now = await $.clock.now()
   tick(c, now)

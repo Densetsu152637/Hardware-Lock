@@ -8,18 +8,20 @@ import { layout } from './lockfs'
 import { tick } from './judge'
 import { sessionCwd, validIds } from './probes'
 import { setStatus } from './panelive'
-import { releaseHold } from './holds'
+import { releaseHold, reservedHolds } from './holds'
 import type { ReleaseOutcome } from './holds'
 import type { TakeInfo } from './take'
-import { leaveQueueOnRelease, queueWithin } from './waiting'
+import { dropCall, leaveQueueOnRelease, queueWithin } from './waiting'
 import type { QueueAsk } from './waiting'
 import { GO_ON_OR_WAIT, answer, heldAnswer, statusAnswer, toolInputOf, whoOf } from './toolviews'
 import type { ToolAnswer, ToolInput } from './toolviews'
 import { acquireLeased, releaseLeasesFor } from './leasetool'
 import { peekLeased, waitLeased } from './leasewait'
 import { acquiredAnswer, peekSet, takeSet, waitSet } from './setwait'
+import { CANCELLED, closeCall, openCall } from './waitcall'
 import type { WaitNext } from './waitcall'
-import type { Ctx, Hold, Look } from './state'
+import { reservationOf } from './leaseclaim'
+import type { Ctx, Hold, Look, WaitCall } from './state'
 
 // The hardware_lock tool the model calls: acquire (all or none, else queued), peek, wait,
 // release, and status. Its input, answers and views live in toolviews.ts; peek and wait in leasewait.ts and setwait.ts.
@@ -30,6 +32,7 @@ const ACQUIRE_WAIT_MS = 6_000
 const ANSWER_MARGIN_MS = 1_000
 const MIN_ACQUIRE_MS = 500
 const NAMES = 'Use resource ids (cpu, ram, gpu, vram, device, disk-<id>), or aliases such as "disk:D:" or "disk" (the disk of the working directory).'
+const WAIT_OPEN = 'a wait of this owner is open: one call at a time'
 const IN_USE = 'in use by a running command; it is released when that command ends'
 
 /** The resource ids a call names: `resources` (ids and aliases), else the 0.1.x `hardware` label. */
@@ -54,6 +57,7 @@ const takeInfoOf = (who: Who, input: ToolInput, ids: readonly string[]): TakeInf
 
 /** The tool's `acquire`: takes the named set for `who` within `ms`, all or none; queues the owner when it is held. */
 async function acquire(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ms = ACQUIRE_WAIT_MS): Promise<ToolAnswer> {
+  if (c.s.waitCalls.has(ownerKeyOf(who))) return answer({ acquired: false, error: WAIT_OPEN, note: 'Nothing was taken: holding one set while waiting for another could block for good. Let the wait end first, or name the full set in one call.' })
   const want = await wanted(c, $, input)
   if (want.unknown.length > 0) return answer({ acquired: false, error: `unknown resource(s): ${want.unknown.join(', ')}`, resources: validIds(c), note: NAMES })
   const leases = c.cfg.lockModel === 'leases'
@@ -94,23 +98,58 @@ async function peek(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ms: 
   return c.cfg.lockModel === 'leases' ? peekLeased(c, $, who, input, got.ids, got.info(who), ms) : peekSet(c, $, who, got.ids, got.info(who))
 }
 
-/** A wait that names nothing is for what its owner is queued for already. */
+/** What the poll has reserved for `who` and nobody used yet, as the inputs that take it; null when there is nothing. */
+const reservedInput = (c: Ctx, who: Who): Partial<ToolInput> | null => {
+  if (c.cfg.lockModel === 'leases') {
+    const lease = reservationOf(c, who)?.lease
+    if (!lease) return null
+    const amounts = Object.fromEntries(Object.entries(lease.amounts).map(([id, n]) => [id, lease.exclusive.includes(id) ? 'all' : n]))
+    return { resources: Object.keys(amounts), amounts, hardware: lease.hardware, reason: lease.reason }
+  }
+  const ids = reservedHolds(c, who).map(h => h.id)
+  return ids.length > 0 ? { resources: ids } : null
+}
+
+/** A wait that names nothing is for what its owner is queued for already, or has had reserved since. */
 const queuedInput = (c: Ctx, who: Who, input: ToolInput): { input: ToolInput; jobs?: number } => {
   const wait = c.s.waits.get(ownerKeyOf(who))
-  if (!wait || strings(input.resources).length > 0 || input.amounts !== undefined || input.hardware !== undefined) return { input }
+  if (strings(input.resources).length > 0 || input.amounts !== undefined || input.hardware !== undefined) return { input }
+  if (!wait) {
+    const reserved = reservedInput(c, who)
+    return { input: reserved ? { ...input, ...reserved, reason: input.reason ?? reserved.reason } : input }
+  }
   return {
     input: { ...input, resources: wait.resources, hardware: wait.hardware, reason: input.reason ?? wait.reason, ...(wait.amounts ? { amounts: wait.amounts } : { exclusive: true }) },
     ...(wait.jobs !== undefined ? { jobs: wait.jobs } : {}),
   }
 }
 
-/** The tool's `wait`: an acquire that stays open in line until its set is held, its time is up or its caller is gone. */
-async function wait(c: Ctx, $: EngineInterface, who: Who, call: ToolInput, ms: number, next: WaitNext): Promise<ToolAnswer> {
-  if (c.s.waitCalls.has(ownerKeyOf(who))) return answer({ acquired: false, error: 'a wait of this owner is open already: one at a time' })
-  const { input, jobs } = queuedInput(c, who, call)
+/** The wait of an open `call`, by lock model. */
+async function waitFor(c: Ctx, $: EngineInterface, who: Who, named: ToolInput, ms: number, call: WaitCall): Promise<ToolAnswer> {
+  const { input, jobs } = queuedInput(c, who, named)
   const got = await asked(c, $, input)
   if ('answer' in got) return got.answer
-  return c.cfg.lockModel === 'leases' ? waitLeased(c, $, who, input, got.ids, got.info(who), ms, next, jobs) : waitSet(c, $, who, got.ids, got.info(who), input, ms, next)
+  return c.cfg.lockModel === 'leases' ? waitLeased(c, $, who, input, got.ids, got.info(who), ms, call, jobs) : waitSet(c, $, who, got.ids, got.info(who), input, ms, call)
+}
+
+/**
+ * The tool's `wait`: an acquire that stays open in line until its set is held, its time is up or its caller is gone. The
+ * caller is looked at once more when the answer is ready: whatever was granted to one that is gone goes back.
+ */
+async function wait(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ms: number, next: WaitNext): Promise<ToolAnswer> {
+  if (c.s.waitCalls.has(ownerKeyOf(who))) return answer({ acquired: false, error: WAIT_OPEN })
+  const call = openCall(c, who, next)
+  try {
+    const out = await waitFor(c, $, who, input, ms, call)
+    if (!call.isGone()) return out
+    await dropCall(c, $, call)
+    return answer({ acquired: false, queued: false, error: CANCELLED })
+  } catch (err) {
+    await dropCall(c, $, call).catch(() => undefined)
+    throw err
+  } finally {
+    closeCall(c, call)
+  }
 }
 
 /** What a release did: the ids freed, why others were not, whether the owner left the queue, or an error for an unknown name. */

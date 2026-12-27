@@ -9,8 +9,8 @@ import { layout, resLayout, snapshot, sweepTombs } from './lockfs'
 import { coveringHold, holderOf, legacyHolder, tick } from './judge'
 import { dequeue, dropWaiter, readWaiters, readWaitersSettled, touchWaiter, waiterRecord } from './waiterfs'
 import { setStatus } from './panelive'
-import { releaseHold } from './holds'
-import { releaseLease } from './leasehold'
+import { dropHold, releaseHold } from './holds'
+import { dropLease, releaseLease } from './leasehold'
 import { acquireLease, reserveLease } from './leaseclaim'
 import type { LeaseAsk } from './leaseclaim'
 import { capacitiesFor } from './machine'
@@ -53,11 +53,11 @@ async function registeredOnDisk($: EngineInterface, look: Look, key: string): Pr
 async function queueOwner(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk): Promise<{ written: Promise<void> }> {
   const { who } = ask
   const key = ownerKeyOf(who)
-  const isTaken = () => { const open = openCall(c, key); return open !== undefined && open !== ask.call }
+  const isTaken = () => { const open = openCallOf(c.s.waits.get(key)); return open !== undefined && open !== ask.call }
   if (isTaken()) return { written: Promise.resolve() }
   const registeredAt = c.s.waits.get(key)?.registeredAt ?? (await registeredOnDisk($, look, key))
   // Read the line again after the awaits: a queueing of the same owner meanwhile keeps its place.
-  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}), ...(ask.jobs !== undefined ? { jobs: ask.jobs } : {}) }
+  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}), ...(ask.jobs !== undefined ? { jobs: ask.jobs } : {}), ...(ask.call ? { call: ask.call } : {}) }
   if (isTaken()) return { written: Promise.resolve() }
   c.s.waits.set(key, wait)
   startPoll(c, $)
@@ -74,36 +74,34 @@ export async function queueWithin(c: Ctx, $: EngineInterface, look: Look, ask: Q
   await settleWithin($, q.written, ms)
 }
 
-/** The `wait` call of owner `key` that still waits, if any. */
-const openCall = (c: Ctx, key: string): WaitCall | undefined => {
-  const call = c.s.waitCalls.get(key)
-  return call && !call.isOver && !call.aborted() ? call : undefined
-}
+/** Whether a `wait` call still waits for its set. */
+const isOpen = (call: WaitCall): boolean => !call.isOver && !call.granted && !call.isGone()
+
+/** The call that queued this entry, while it waits. An entry of an earlier acquire has none: its set is not what the call asked for. */
+const openCallOf = (wait: Wait | undefined): WaitCall | undefined => (wait?.call && isOpen(wait.call) ? wait.call : undefined)
 
 /**
  * Ends a `wait` call whose caller is gone (interrupted, cancelled or ended): what it was granted is given back and its
- * owner leaves the queue, so no lease is held and no place kept for nobody. May run twice for one call.
+ * owner leaves the queue, so no lease is held and no place kept for nobody. May run twice for one call. An entry its
+ * owner queued since is left alone.
  */
 export async function dropCall(c: Ctx, $: EngineInterface, call: WaitCall): Promise<void> {
   const key = ownerKeyOf(call.who)
   const { granted } = call
   call.isOver = true
-  if (c.s.waitCalls.get(key) === call) c.s.waitCalls.delete(key)
-  if (granted?.hold && !granted.existing) await releaseLease(c, $, granted.hold).catch(() => false)
-  for (const id of granted?.taken ?? []) {
-    const h = c.s.holds.get(holdKey(call.who, id))
-    if (h) await releaseHold(c, $, h, { kind: 'on-purpose' })
-  }
+  call.leave()
+  if (granted?.hold && !granted.existing) await dropLease(c, $, granted.hold)
+  for (const h of granted?.taken ?? []) await dropHold(c, $, h)
   const wait = c.s.waits.get(key)
-  if (wait && !granted) await dequeue(c, $, await layout(c, $), key, wait)
-  if (c.s.waits.size === 0) stopPoll(c)
+  if (wait && (wait.call === call || wait === call.before)) await dequeue(c, $, await layout(c, $), key, wait)
+  stopPollIfIdle(c)
   setStatus(c, $)
 }
 
 /** Ends the `wait` calls whose dispatch was given up or whose subagent ended, when the call itself could not. */
 async function dropDeadCalls(c: Ctx, $: EngineInterface): Promise<void> {
   for (const call of [...c.s.waitCalls.values()]) {
-    if (call.aborted() || (call.who.agentId && !(await agentRunning($, call.who.agentId)))) await dropCall(c, $, call)
+    if (call.isGone() || (call.who.agentId && !(await agentRunning($, call.who.agentId)))) await dropCall(c, $, call)
   }
 }
 
@@ -167,15 +165,15 @@ async function pollWait(c: Ctx, $: EngineInterface, round: Round, key: string, w
   if (!(await setIsFree(c, $, round, wait)) || !(await isHeadOfAll(c, $, round, queue, me))) { await touchWaiter(c, $, l, key, wait, now); return }
   // First in line for all of it and all of it is free: take it for this owner, as a reservation, then tell it.
   if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) { await dequeue(c, $, l, key, wait); return } // the subagent ended: nothing to reserve for
-  const call = openCall(c, key)
+  const call = openCallOf(wait)
   if (call) {
-    const res = await acquirePinned(c, $, wait.who, wait.resources, { hardware: wait.hardware, reason: wait.reason, minutes: call.minutes, shared: call.shared, abandoned: () => call.isOver || call.aborted() })
-    if (!res.ok) { await touchWaiter(c, $, l, key, wait, now); return }
-    call.grant({ hold: null, existing: false, ledgerOnly: [], taken: res.taken })
-    // It timed out or was given up just then: the set goes back; only a time-out keeps the place in line.
-    if (call.isOver || call.aborted()) await dropCall(c, $, call)
-    if (call.isOver && !call.aborted()) await touchWaiter(c, $, l, key, wait, now)
-    else await dequeue(c, $, l, key, wait)
+    // Handed over in the step that takes it, or given back there when the call timed out or was given up meanwhile.
+    const res = await acquirePinned(c, $, wait.who, wait.resources, {
+      hardware: wait.hardware, reason: wait.reason, minutes: call.minutes, shared: call.shared,
+      abandoned: () => c.s.waits.get(key) !== wait || !isOpen(call), onTaken: taken => call.grant({ hold: null, existing: false, ledgerOnly: [], taken }),
+    })
+    if (res.ok) await dequeue(c, $, l, key, wait)
+    else await touchWaiter(c, $, l, key, wait, now)
     return
   }
   const got = await reserveFor(c, $, wait, now)
@@ -224,33 +222,19 @@ async function pollLeaseWait(c: Ctx, $: EngineInterface, round: Round, key: stri
   if (round.busy && barredWaiter(round.busy, wait)) { await touchWaiter(c, $, l, key, wait, now); return }
   if (round.legacy !== null || !(await leaseWaitFits(c, $, round, key, wait))) { await touchWaiter(c, $, l, key, wait, now); return }
   if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) { await dequeue(c, $, l, key, wait); return }
-  const call = openCall(c, key)
+  const call = openCallOf(wait)
   const ask: LeaseAsk = {
     who: wait.who, ids: wait.resources, hardware: wait.hardware, reason: wait.reason, minutes: call?.minutes ?? DEFAULT_EXPECTED_MIN, shared: call?.shared ?? false, deadline: now + RESERVE_GUARD_MS,
     want: { kind: 'tool', amounts: wait.amounts ?? {}, exclusive: wait.amounts === undefined, shares: c.cfg.shares },
+    // Decided in the step that takes it: once the call is over, or the entry replaced, the lease goes back there.
+    abandoned: () => c.s.waits.get(key) !== wait || (call !== undefined && !isOpen(call)),
+    onTaken: got => call?.grant({ hold: got.hold, existing: got.existing, ledgerOnly: got.ledgerOnly, taken: [] }),
   }
   const got = call ? await acquireLease(c, $, ask) : await reserveLease(c, $, ask)
   if (!got.ok) { await touchWaiter(c, $, l, key, wait, now); return }
-  if (call && c.s.waits.get(key) === wait) {
-    if (call.isOver && !call.aborted()) {
-      // It timed out while its set was being taken: the lease goes back, the place in line stays, and the next poll reserves.
-      if (!got.existing) await releaseLease(c, $, got.hold).catch(() => false)
-      await touchWaiter(c, $, l, key, wait, now)
-      return
-    }
-    if (!call.isOver && !call.aborted()) {
-      // Handed over before anything else is awaited: from here on the call gives it back if its caller is gone.
-      call.grant({ hold: got.hold, existing: got.existing, ledgerOnly: got.ledgerOnly, taken: [] })
-      await dequeue(c, $, l, key, wait)
-      return
-    }
-  }
-  if (call || c.s.waits.get(key) !== wait || (wait.who.agentId && !(await agentRunning($, wait.who.agentId)))) {
-    if (!got.existing) await releaseLease(c, $, got.hold).catch(() => false)
-    await dequeue(c, $, l, key, wait)
-    return
-  }
   await dequeue(c, $, l, key, wait)
+  if (call) return // the call has it and answers with it
+  if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) { await dropLease(c, $, got.hold); return }
   toast($, `The hardware is free (${wait.resources.join(', ')}) and reserved for you (Hardware Lock).`, TOAST_MS)
   await deliver(c, $, wait)
 }
@@ -272,7 +256,7 @@ async function pollOnce(c: Ctx, $: EngineInterface) {
       if (c.cfg.lockModel === 'leases') await pollLeaseWait(c, $, round, key, wait)
       else await pollWait(c, $, round, key, wait)
     }
-    if (c.s.waits.size === 0) stopPoll(c)
+    stopPollIfIdle(c)
     setStatus(c, $)
     await sweepTombs($, l, now)
   } catch { /* the next poll tries again */ } finally {
@@ -287,6 +271,9 @@ export function startPoll(c: Ctx, $: EngineInterface) {
 
 /** Stops polling the waits. */
 export const stopPoll = (c: Ctx) => { c.s.poll?.cancel(); c.s.poll = null }
+
+/** Stops polling once nobody is in line and no `wait` call is open (the poll also ends the calls whose caller is gone). */
+export const stopPollIfIdle = (c: Ctx) => { if (c.s.waits.size === 0 && c.s.waitCalls.size === 0) stopPoll(c) }
 
 /**
  * After a take with the tool: the queue entry goes when what it waited for is now held; acquiring something else leaves
@@ -321,19 +308,20 @@ export function leaveQueueOnRelease(c: Ctx, $: EngineInterface, look: Look, who:
     if (!resources || (named !== null && !resources.every(r => named.includes(r)))) return false
     c.s.waits.delete(key)
     await dropWaiter($, l, who)
-    if (c.s.waits.size === 0) stopPoll(c)
+    stopPollIfIdle(c)
     return true
   })
 }
 
 /** Frees everything a subagent holds and takes it out of the queue: it has ended. Rejects when the lock folder cannot be had. */
 export async function releaseAgent(c: Ctx, $: EngineInterface, agentId: string) {
+  for (const call of [...c.s.waitCalls.values()]) if (call.who.agentId === agentId) call.leave()
   const l = await layout(c, $)
   for (const h of [...c.s.leases.values()].filter(x => x.who.agentId === agentId)) await releaseLease(c, $, h)
   for (const h of [...c.s.holds.values()].filter(x => x.who.agentId === agentId)) await releaseHold(c, $, h, { kind: 'owner-gone' })
   for (const [key, w] of [...c.s.waits]) {
     if (w.who.agentId === agentId) await dequeue(c, $, l, key, w)
   }
-  if (c.s.waits.size === 0) stopPoll(c)
+  stopPollIfIdle(c)
   setStatus(c, $)
 }

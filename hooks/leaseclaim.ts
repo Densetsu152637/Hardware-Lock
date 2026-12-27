@@ -14,7 +14,7 @@ import type { AdmitResult } from './admit'
 import { capacitiesFor } from './machine'
 import { fitInto, planOf } from './plan'
 import type { Want } from './plan'
-import { coveringLease, ensureLeaseBeat, releaseLease } from './leasehold'
+import { coveringLease, dropLeaseNow, ensureLeaseBeat, releaseLease } from './leasehold'
 import type { RunKind, RunOutcome } from './holds'
 import { serial } from './state'
 import type { Ctx, LeaseHold } from './state'
@@ -36,7 +36,7 @@ export type LeaseRefusal = Extract<AdmitResult, { ok: false }>
 export type LeaseClaimResult = { ok: true; claim: LeaseClaim; ledgerOnly: string[] } | LeaseRefusal
 
 /** What a lease is asked for: its owner, the resource ids, what it wants of them, the label, reason and minutes, sharing, and the deadline for the guard. */
-export type LeaseAsk = { who: Who; ids: readonly string[]; want: Want; hardware: string; reason: string; minutes: number; shared: boolean; deadline: number }
+export type LeaseAsk = { who: Who; ids: readonly string[]; want: Want; hardware: string; reason: string; minutes: number; shared: boolean; deadline: number; /** The caller gave up: a lease taken for it goes back in the same step. */ abandoned?: () => boolean; /** Handed the lease in the step that took it. */ onTaken?: (got: LeaseTaken) => void }
 
 /** A lease taken: the hold, the resources judged on the ledger alone, and whether it was there already. */
 export type LeaseTaken = { ok: true; hold: LeaseHold; ledgerOnly: string[]; existing: boolean }
@@ -75,7 +75,7 @@ async function admitHold(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseK
   const hold = keep(c, $, ask.who, res, kind !== 'command' && kind !== 'background')
   if (c.generation !== gen) {
     // The session ended or reloaded while it was admitted: give it back.
-    await releaseLease(c, $, hold).catch(() => false)
+    await dropLeaseNow(c, $, hold)
     return { ok: false, kind: 'busy', why: 'the session ended' }
   }
   return { ok: true, hold, ledgerOnly: res.ledgerOnly, existing: false }
@@ -139,12 +139,38 @@ export function unclaimLease(c: Ctx, $: EngineInterface, claim: LeaseClaim, outc
   return h.refs === 0 && !h.pinned && c.s.leases.get(h.lease.leaseId) === h ? [releaseLease(c, $, h)] : []
 }
 
+/** The refusal of a take whose caller gave up. */
+const givenUp = (): LeaseRefusal => ({ ok: false, kind: 'busy', why: 'given up' })
+
+/**
+ * Ends the step that took a lease: hands it over, or, when its caller gave up meanwhile, gives it back before anything
+ * else of its owner can count on it.
+ */
+async function handOver(c: Ctx, $: EngineInterface, ask: LeaseAsk, got: LeaseTaken | LeaseRefusal): Promise<LeaseTaken | LeaseRefusal> {
+  if (!got.ok) return got
+  if (ask.abandoned?.()) {
+    if (!got.existing) await dropLeaseNow(c, $, got.hold)
+    return givenUp()
+  }
+  ask.onTaken?.(got)
+  return got
+}
+
 /** The tool's lease, on the lock chain: pinned until released. One the owner holds already for all of `ids` is answered as it is; a reservation is converted. */
 export function acquireLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise<LeaseTaken | LeaseRefusal> {
   return serial(c, async () => {
+    if (ask.abandoned?.()) return givenUp() // a reservation it would convert stays
     const own = coveringLease(c, ask.who, ask.ids)
-    if (own && own.who.agentId === ask.who.agentId) return { ok: true, hold: own, ledgerOnly: [], existing: true }
-    return (await convert(c, $, ask, 'tool')) ?? admitHold(c, $, ask, 'tool')
+    if (own && own.who.agentId === ask.who.agentId) return handOver(c, $, ask, { ok: true, hold: own, ledgerOnly: [], existing: true })
+    return handOver(c, $, ask, (await convert(c, $, ask, 'tool')) ?? (await admitHold(c, $, ask, 'tool')))
+  })
+}
+
+/** Gives back the owner's unused reservation, if there still is one, on the lock chain. */
+export function dropReservation(c: Ctx, $: EngineInterface, who: Who): Promise<void> {
+  return serial(c, async () => {
+    const reserved = reservationOf(c, who)
+    if (reserved) await dropLeaseNow(c, $, reserved)
   })
 }
 
@@ -170,5 +196,5 @@ export async function peekLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Prom
 
 /** A waiter's reservation, on the lock chain: pinned until its owner uses it or it expires (STALE_MS). */
 export function reserveLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise<LeaseTaken | LeaseRefusal> {
-  return serial(c, () => admitHold(c, $, ask, 'reservation'))
+  return serial(c, async () => (ask.abandoned?.() ? givenUp() : handOver(c, $, ask, await admitHold(c, $, ask, 'reservation'))))
 }

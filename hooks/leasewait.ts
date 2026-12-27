@@ -3,9 +3,8 @@ import type { EngineInterface } from 'claude-code'
 import type { Who } from './logic'
 import { messageOf } from './io'
 import { capacityIn } from './capacity'
-import { peekLease, reservationOf } from './leaseclaim'
+import { dropReservation, peekLease, reservationOf } from './leaseclaim'
 import type { LeaseLook } from './leaseclaim'
-import { releaseLease } from './leasehold'
 import { heldViewsOf, holdersOn, ownerOfLease } from './leaseviews'
 import { attemptLease, grantedAnswer, leaseRequestOf } from './leasetool'
 import type { LeaseRequest } from './leasetool'
@@ -13,8 +12,7 @@ import { SNAPSHOT, answer, holderView, keepsAnswer, placeInLine, timeoutAnswer, 
 import type { ToolAnswer, ToolInput } from './toolviews'
 import type { TakeInfo } from './take'
 import { CANCELLED, LEFT, keptBy, waitInLine, waitMsOf } from './waitcall'
-import type { WaitNext } from './waitcall'
-import type { Ctx } from './state'
+import type { Ctx, WaitCall } from './state'
 
 // The hardware_lock tool's peek and wait in lease mode, on the same request and admission as its acquire (leasetool.ts).
 
@@ -58,20 +56,19 @@ export async function peekLeased(c: Ctx, $: EngineInterface, who: Who, input: To
  * The tool's `wait` in lease mode: an acquire that, refused, stays in line within the one call until the lease is held.
  * Refused outright while the owner keeps something (hold-and-wait), and on a time-out the place in line stays.
  */
-export async function waitLeased(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ids: readonly string[], info: TakeInfo, ms: number, next: WaitNext, jobs?: number): Promise<ToolAnswer> {
+export async function waitLeased(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ids: readonly string[], info: TakeInfo, ms: number, call: WaitCall, jobs?: number): Promise<ToolAnswer> {
   const got = await leaseRequestOf(c, $, input, ids)
   if (!got.ok) return got.answer
   const { req } = got
-  const first = await attemptLease(c, $, who, req, info, ms)
+  const first = await attemptLease(c, $, who, req, info, ms, call)
   if (first.res.ok) return grantedAnswer(c, $, first.look, who, first.res.hold, info, first.res.ledgerOnly)
   const kept = keptBy(c, who)
   if (kept.length > 0) return keepsAnswer(c, who, kept, req.ids)
   // An unused reservation for something else would be held while waiting too: it goes back.
-  const reserved = first.res.kind === 'refused' ? reservationOf(c, who) : undefined
-  if (reserved) await releaseLease(c, $, reserved).catch(() => false)
+  if (first.res.kind === 'refused') await dropReservation(c, $, who)
   const queue = { who, ids: req.ids, hardware: info.hardware, reason: info.reason, amounts: first.asked, ...(jobs !== undefined ? { jobs } : {}) }
   const from = first.look.now
-  const out = await waitInLine(c, $, first.look, queue, info, waitMsOf(input.maxWaitMinutes), next)
+  const out = await waitInLine(c, $, first.look, queue, info, waitMsOf(input.maxWaitMinutes), call)
   const now = await $.clock.now()
   const look = { l: req.l, now }
   switch (out.kind) {
@@ -82,11 +79,12 @@ export async function waitLeased(c: Ctx, $: EngineInterface, who: Who, input: To
     case 'left': {
       // The poll may have reserved the set just before this call was in line: it is taken now, as any acquire would.
       if (!c.s.ended && reservationOf(c, who)) {
-        const last = await attemptLease(c, $, who, req, info, ms)
+        const last = await attemptLease(c, $, who, req, info, ms, call)
         if (last.res.ok) return grantedAnswer(c, $, last.look, who, last.res.hold, info, last.res.ledgerOnly, now - from)
       }
       return answer({ acquired: false, queued: false, error: LEFT })
     }
+    case 'keeps': return keepsAnswer(c, who, out.kept, req.ids)
     case 'cancelled': return answer({ acquired: false, queued: false, error: CANCELLED })
     case 'timeout': {
       const seen = await lookAt(c, $, who, req, info, ms).catch((err: unknown): LeaseLook => ({ ok: false, kind: 'busy', why: messageOf(err) }))

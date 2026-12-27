@@ -67,6 +67,8 @@ export type World = {
   readAt?: (path: string, nowMs: number) => string | undefined
   /** The next `count` reads of a file whose path contains `match` fail, as during a replace on Windows. */
   failReads?: { match: string; count: number }
+  /** Reads of a file whose path contains `match` take `ms` of mock time. */
+  slowReads?: { match: string; ms: number }
   root: string
   locks: string
   /** The cpu lock: the default resource of the helpers below. */
@@ -144,7 +146,8 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
   })
 
   on('fs.exists', async (_$, e) => { if (w.stall) await clock.sleep(10 * MIN); const p = norm(e.path); return { value: w.files.has(p) || w.dirs.has(p) } as never })
-  on('fs.read', (_$, e) => {
+  on('fs.read', async (_$, e) => {
+    if (w.slowReads && norm(e.path).includes(w.slowReads.match)) await clock.sleep(w.slowReads.ms)
     const fr = w.failReads
     if (fr && fr.count > 0 && norm(e.path).includes(fr.match)) { fr.count--; throw new Error(`EBUSY ${e.path}`) }
     const live = w.readAt?.(norm(e.path), clock.now())

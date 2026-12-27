@@ -133,6 +133,24 @@ export function releaseHold(c: Ctx, $: EngineInterface, h: Hold, policy: Release
   return serial(c, () => releaseHoldNow(c, $, h, policy))
 }
 
+/** What the poll has reserved for `who` and nobody used yet (mutex mode). */
+export const reservedHolds = (c: Ctx, who: Who): Hold[] =>
+  [...c.s.holds.values()].filter(h => h.reservedUntil > 0 && h.refs === 0 && h.who.sessionId === who.sessionId && h.who.agentId === who.agentId)
+
+/**
+ * Gives back a hold its caller never came to know, on the chain already: one a command uses goes with that command, and
+ * one that cannot be freed now is left unpinned, so the heartbeat frees it. Never throws.
+ */
+export async function dropHoldNow(c: Ctx, $: EngineInterface, h: Hold): Promise<void> {
+  const outcome = await releaseHoldNow(c, $, h, { kind: 'on-purpose' }).catch(() => 'failed' as const)
+  if (outcome === 'failed') { h.pinned = false; h.reservedUntil = 0 }
+}
+
+/** As {@link dropHoldNow}, on the lock chain. */
+export function dropHold(c: Ctx, $: EngineInterface, h: Hold): Promise<void> {
+  return serial(c, () => dropHoldNow(c, $, h))
+}
+
 /** Gives back holds a caller no longer wants (its wait was given up): each only if nothing else uses it or pinned it. */
 export function giveBack(c: Ctx, $: EngineInterface, who: Who, ids: readonly string[]) {
   for (const id of ids) {
