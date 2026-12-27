@@ -71,7 +71,7 @@ export type Hold = {
 export type LeaseHold = { name: string; who: Who; lease: Lease; refs: number; pinned: boolean; bridges: string[] }
 
 /** One owner of this session in line for a set. This record, not the file, says what it waits for and since when. */
-export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number }
+export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; /** When its owner last asked for it. */ askedAt: number; /** Its owner was told that it claims nothing any more. */ lapseTold?: boolean; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number }
 
 /** Runs work one item at a time, in the order asked; a failed item does not stop the next. */
 const makeQueue = () => {

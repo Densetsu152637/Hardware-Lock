@@ -92,7 +92,7 @@ export async function dropWaiter($: EngineInterface, l: Layout, who: Who) {
 /** The file entry of a wait, with a fresh heartbeat. */
 export const waiterRecord = (wait: Wait, now: number): Waiter => ({
   sessionId: wait.who.sessionId, agentId: wait.who.agentId, hardware: wait.hardware, reason: wait.reason, resources: wait.resources,
-  registeredAt: wait.registeredAt, heartbeatAt: now, agentName: wait.agentName, ...(wait.amounts ? { amounts: wait.amounts } : {}), ...(wait.jobs !== undefined ? { jobs: wait.jobs } : {}), idleShares: true,
+  registeredAt: wait.registeredAt, heartbeatAt: now, agentName: wait.agentName, ...(wait.amounts ? { amounts: wait.amounts } : {}), ...(wait.jobs !== undefined ? { jobs: wait.jobs } : {}), idleShares: true, askedAt: wait.askedAt, ...(wait.lapseTold ? { lapseTold: true } : {}),
 })
 
 /** Takes a wait out of line and removes its file, on the waiter chain, unless it was replaced since it was looked at (a newer queueing of the same owner). */

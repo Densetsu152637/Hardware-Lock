@@ -177,31 +177,29 @@ for (const [name, text] of [['an alias', '[alias]\nb = "build --jobs 4"\n'], ['a
   })
 }
 
-test('a tool lease smaller than its command: the acquire the note names enlarges it, keeps the rest, and ends the note', LEASES, async ($, on) => {
+test('a tool lease smaller than its command: the note says to release and acquire the larger one, which then ends the note', LEASES, async ($, on) => {
   const { w } = await active($, on)
-  await lock($, { action: 'acquire', amounts: { cpu: 20 }, resources: ['cpu', 'ram', 'disk', 'device'], reason: 'x' })
-  expect((await bash($, 'dotnet build')).context?.join()).toContain('acquire cpu 24, which enlarges your lease')
-  const got = await lock($, { action: 'acquire', amounts: { cpu: 24 }, reason: 'x' })
-  expect(got.acquired).toBe(true)
-  expect(got.granted).toMatchObject({ cpu: 24, device: 1 })
-  expect(leasesOn(w).map(x => x.lease.amounts.cpu)).toEqual([24])
+  await lock($, { action: 'acquire', amounts: { cpu: 20 }, resources: ['cpu', 'ram', 'disk'], reason: 'x' })
+  expect((await bash($, 'dotnet build')).context?.join()).toContain('release the lease and acquire it again with cpu 24')
+  const larger = { action: 'acquire', amounts: { cpu: 24 }, resources: ['cpu', 'ram', 'disk'], reason: 'x' }
+  const refused = await lock($, larger)
+  expect(refused).toMatchObject({ acquired: false, queued: false, granted: { cpu: 20 }, error: 'you already hold a smaller lease, and a held lease cannot grow' })
+  expect(refused.note).toContain('first release what you hold')
+  expect(leasesOn(w).map(x => x.lease.amounts.cpu)).toEqual([20])
+  await lock($, { action: 'release' })
+  expect((await lock($, larger)).granted).toMatchObject({ cpu: 24 })
   expect((await bash($, 'dotnet build')).context?.join() ?? '').not.toContain('its lease holds')
   // A smaller amount, or names only, is answered with the lease as it is.
   expect((await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'x' })).granted).toMatchObject({ cpu: 24 })
+  expect((await lock($, { action: 'acquire', resources: ['cpu', 'ram'], reason: 'x' })).granted).toMatchObject({ cpu: 24 })
   await lock($, { action: 'release' })
   expect(leasesOn(w)).toEqual([])
 })
 
-test('a lease too small to build in is not offered as a job count; one that cannot grow stays, unqueued', LEASES, async ($, on) => {
-  const { w } = await active($, on)
+test('a lease too small to build in is not offered as a job count', LEASES, async ($, on) => {
+  await active($, on)
   await lock($, { action: 'acquire', resources: ['cpu', 'ram', 'disk'], reason: 'x' })
-  const said = (await bash($, 'cargo build')).context?.join() ?? ''
-  expect(said).toContain('its lease holds 1: acquire cpu 20')
-  leaseAs(w, 'other', { cpu: 10 })
-  const p = lock($, { action: 'acquire', amounts: { cpu: 20 }, reason: 'x' })
-  await w.clock.advance(7_000)
-  expect(await p).toMatchObject({ acquired: false, queued: false, granted: { cpu: 1 } })
-  expect(leasesOn(w).filter(x => x.lease.sessionId === 'sess-me').map(x => x.lease.amounts.cpu)).toEqual([1])
+  expect((await bash($, 'cargo build')).context?.join() ?? '').toContain('its lease holds 1: release the lease and acquire it again with cpu 20')
 })
 
 test('by default, where the engine would ask, it asks about the lowered and bounded text; a denied text is never put to it', LEASES, async ($, on) => {

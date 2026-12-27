@@ -75,7 +75,10 @@ async function leaseFor(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadlin
   while (!res.ok && res.kind === 'refused' && res.locks.length === 0 && waited < IN_HOOK_WAIT_MS && (await budget.left()) > IN_HOOK_SAFE_MS) {
     await $.clock.sleep(IN_HOOK_POLL_MS)
     waited += IN_HOOK_POLL_MS
-    res = await attempt()
+    const again = await attempt()
+    // Out of time is no answer: the refusal already judged stands, with its holders.
+    if (!again.ok && again.kind === 'busy') break
+    res = again
   }
   return res
 }
@@ -115,7 +118,7 @@ async function overLease(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadli
   const uses = full === undefined ? 0 : planOf(ask.want, ask.ids, caps).fixed?.amounts.cpu ?? 0
   // A count is worth naming from the smallest one adjustJobs would choose.
   const count = has >= smallestJobs(full ?? 1) ? `give it a count of ${has}, or ` : ''
-  const larger = own ? `acquire cpu ${uses}, which enlarges your lease` : `have the main loop, whose lease this is, acquire cpu ${uses}`
+  const larger = `${own ? '' : 'have the main loop, whose lease this is, '}release the lease and acquire it again with cpu ${uses}`
   return uses > has ? [`${TAG} This command can use ${uses} cores and its lease holds ${has}: ${count}${larger}.`] : []
 }
 

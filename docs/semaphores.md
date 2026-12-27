@@ -204,9 +204,10 @@ These are user decisions, overridable with the `defaultShares` userConfig option
 1. The live clause counts the holder's full share for life, and measures any use beyond it as `outside`, so later
    admissions are refused rather than admitted into memory the holder took.
 2. The sampler compares attributable use against the share. On an overrun, the holder's next tool answer and the status
-   note "measured X exceeds your share Y; acquire again with amounts or exclusive".
-   Such an acquire replaces the owner's tool lease by one with the larger amounts in one admission step (0.5.0). Refused,
-   the old lease stays and the owner is not queued, since a reservation beside it would count both.
+   note "measured X exceeds your share Y; release the lease and acquire a larger one".
+   A held lease never grows (0.5.0): an acquire that names more than the owner's own lease holds is refused and says to release
+   first. The lease stays, and the owner is not queued, since a reservation beside it would count both. After the release the
+   new acquire waits in line like any other, so a small lease is no way past an aged waiter.
 3. Tool leases are learned by their `hardware` label like any class.
 
 The residual risk is a holder that grows beyond its share *after* others were admitted. It is stated in the tool
@@ -576,6 +577,20 @@ in the live clause becomes `max(margin, min(reserve, total − outside − reque
 grants and gives way to a request that could not run beside it with nothing else granted (an elastic build gets that only
 at its smallest count). An admission whose new reading says that the owner came or went starts again with the other
 capacities. Leases are never changed.
+
+### After 0.4.11: claims that end, NVMe shares after 20 seconds
+
+- *Own session*: the reservation test keeps, for a waiting main loop, every lease of its session, not only its own: it cannot
+  count on waiting out its own subagent. `ownedBy` itself is unchanged: such a lease is not the main loop's. A waiting subagent is still judged with
+  its own leases and its main loop's shared ones, and also with what its main loop took with the tool, shared or not: the main loop often
+  keeps that while it waits for the subagent. Its siblings' leases and its main loop's command leases end without it.
+- *Lapse*: `askedAt` in a waiter's file is when its owner last asked. After `CLAIM_LAPSE_MS` (30 minutes) an aged waiter that
+  cannot run now claims nothing. One that can run keeps its claim, because its own session reserves it at the next poll (15 s).
+  `registeredAt` is untouched, so asking again restores place and claim. `lapseTold` in the file says that the owner was told, so a
+  reload neither repeats the notice nor loses one that the owner's switch held back.
+- *NVMe*: `NVME_IDLE_AFTER_MS`. 0.4.10 and 0.4.11 count such leases in full for 5 minutes, so their waiters would be passed by
+  jobs admitted sooner; a disk claimed for one of them (`idleShares` without `askedAt`) keeps that rule (`slowOn`).
+- *Mixed versions*: an older session ignores `askedAt` and keeps honouring a lapsed claim; it counts more than a newer one, never less.
 
 ### 0.4.10: idle disk shares
 

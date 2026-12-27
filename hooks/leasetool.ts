@@ -11,9 +11,9 @@ import { setStatus } from './panelive'
 import { checkAmounts } from './demand'
 import { capacityIn } from './capacity'
 import { capacitiesFor, fullCapacitiesFor } from './machine'
-import { acquireLease, ownToolLease } from './leaseclaim'
+import { acquireLease } from './leaseclaim'
 import type { LeaseRefusal } from './leaseclaim'
-import { leaseIds, releaseLease, shrinkLease, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
+import { leaseIds, ownToolLeases, releaseLease, shrinkLease, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
 import { v2Of } from './ledgerguard'
 import { EXTERNAL_PREFIX, removeExternal } from './external'
 import { removeLeaseDir, scanLeases } from './leasefs'
@@ -53,7 +53,7 @@ async function grantedAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, h
     ledgerOnly: ledgerOnly.length > 0 ? ledgerOnly : undefined,
     loadWarnings: warnings.length > 0 ? warnings : undefined,
     problems: queueProblem === undefined ? undefined : [queueProblem],
-    note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends. Only the granted amounts are yours: other jobs may run beside them. If the run needs more, acquire again with amounts or exclusive.' + over,
+    note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends. Only the granted amounts are yours: other jobs may run beside them. If the run needs more, release this lease and acquire a larger one.' + over,
   })
 }
 
@@ -79,14 +79,15 @@ export async function acquireLeased(c: Ctx, $: EngineInterface, who: Who, input:
   tick(c, now)
   const look: Look = { l, now }
   if (res.ok) return grantedAnswer(c, $, look, who, res.hold, info, res.ledgerOnly)
-  const own = ownToolLease(c, who, all)
-  // Not queued: a reservation beside the lease it is to replace would count both.
-  if (own) {
+  // Not queued: a reservation beside the lease the owner still holds would count both.
+  if (res.kind === 'held-smaller') {
     return answer({
-      acquired: false, queued: false, granted: own.lease.amounts, error: res.kind === 'busy' ? res.why : 'the larger lease does not fit now', ownerBusy: res.ownerBusy,
-      note: 'You keep the lease you hold, unchanged. Ask again later, or release it and acquire the larger one, which queues you when it does not fit.',
+      acquired: false, queued: false, granted: res.held.amounts, error: 'you already hold a smaller lease, and a held lease cannot grow',
+      note: 'Nothing changed: the lease you hold stays yours. To get the larger one, first release what you hold (action "release"), once no command of yours runs in it, then acquire everything the run needs in one call; that queues you when it does not fit at once.',
     })
   }
+  const [own] = ownToolLeases(c, who, all)
+  if (own) return answer({ acquired: false, queued: false, granted: own.lease.amounts, error: res.kind === 'busy' ? res.why : 'busy', note: 'The acquire could not be decided in time. Nothing changed: the lease you hold stays yours. Ask again.' })
   const queue = { who, ids: all, hardware: info.hardware, reason: info.reason, amounts: res.asked ?? askedOf(planOf(want, all, caps)) }
   await queueWithin(c, $, look, queue, 1_000)
   if (res.kind === 'busy') {

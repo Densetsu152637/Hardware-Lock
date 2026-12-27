@@ -33,12 +33,14 @@ export const holdersOf = (c: Ctx, id: string): string => {
   return on.map(h => `session ${h.who.sessionId}${h.who.agentId ? ` (agent ${h.who.agentId})` : ''}: ${h.lease.hardware}`).join('; ')
 }
 
+/** The pinned tool leases of `who`'s own (a main loop's are not its subagents') that hold every one of `ids`. */
+export const ownToolLeases = (c: Ctx, who: Who, ids: readonly string[]): LeaseHold[] =>
+  [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind === 'tool' && ownerKeyOf(h.who) === ownerKeyOf(who) && ids.every(id => id in h.lease.amounts))
+
 /** The lease that covers `who` for every one of `ids`: its own pinned tool lease, or its main loop's shared one. */
 export const coveringLease = (c: Ctx, who: Who, ids: readonly string[]): LeaseHold | undefined => {
-  const covers = (h: LeaseHold) => h.pinned && h.lease.kind === 'tool' && ids.every(id => id in h.lease.amounts)
-  const leases = [...c.s.leases.values()]
-  return leases.find(h => ownerKeyOf(h.who) === ownerKeyOf(who) && covers(h))
-    ?? (who.agentId ? leases.find(h => h.who.sessionId === who.sessionId && h.who.agentId === '' && h.lease.shared && covers(h)) : undefined)
+  const [own] = ownToolLeases(c, who, ids)
+  return own ?? (who.agentId ? ownToolLeases(c, { ...who, agentId: '' }, ids).find(h => h.lease.shared) : undefined)
 }
 
 /** Stops the lease heartbeat when this session holds no lease. */

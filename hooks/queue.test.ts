@@ -55,6 +55,52 @@ test('F7: an owner holding a tool lease on a resource is exempt from an aged cla
   expect(ram.acquired).toBe(false)
 })
 
+test('a held lease does not grow, so a small one is no way past an aged waiter', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 24, 65_536, 2_048)
+  leaseAs(w, 'other', { cpu: 8 })
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 1 }, reason: 'small' })).acquired).toBe(true)
+  weightedWaiter(w, 'big', w.clock.now() - 6 * MIN, { cpu: 20 })
+  expect(await lock($, { action: 'acquire', amounts: { cpu: 14 }, reason: 'more' })).toMatchObject({ acquired: false, queued: false, granted: { cpu: 1 } })
+  await lock($, { action: 'release' })
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 14 }, reason: 'more' })).queued).toBe(true)
+})
+
+test('exclusive on one resource of a held lease is refused and leaves the others alone; a lease held whole answers it', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 24, 65_536, 2_048)
+  const mine = () => leasesOn(w).map(x => [x.lease.amounts, x.lease.exclusive])
+  await lock($, { action: 'acquire', amounts: { cpu: 4, ram: 4_096 }, reason: 'x' })
+  expect(await lock($, { action: 'acquire', resources: ['cpu'], exclusive: true, reason: 'x' })).toMatchObject({ acquired: false, queued: false })
+  expect(mine()).toEqual([[{ cpu: 4, ram: 4_096 }, []]])
+  await lock($, { action: 'release' })
+  expect((await lock($, { action: 'acquire', resources: ['cpu'], exclusive: true, reason: 'x' })).acquired).toBe(true)
+  for (const again of [{ exclusive: true }, { amounts: { cpu: 'all' } }, { amounts: { cpu: 24 } }]) {
+    expect((await lock($, { action: 'acquire', resources: ['cpu'], ...again, reason: 'x' })).acquired).toBe(true)
+  }
+  expect(mine()).toHaveLength(1)
+})
+
+test('a refused larger acquire keeps the count of the command in the lease: a release then waits for its end', LEASES, async ($, on) => {
+  let end = () => {}
+  on('tool.call', { tool: 'Bash' }, async () => { await new Promise<void>(resolve => { end = resolve }); return { result: 'ok' } as never })
+  const w = await rig($, on)
+  machineIs(w, 24, 65_536, 2_048)
+  await lock($, { action: 'acquire', amounts: { cpu: 8, ram: 32_768 }, resources: ['cpu', 'ram', 'disk'], reason: 'x' })
+  const run = bash($, 'cargo build -j 4')
+  await w.clock.advance(100)
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 16 }, reason: 'x' })).acquired).toBe(false)
+  const r = await lock($, { action: 'release' })
+  expect(r.released).toEqual([])
+  expect(r.problems.join()).toContain('cpu: in use by a running command')
+  expect(leasesOn(w)).toHaveLength(1)
+  end()
+  await run
+  expect(leasesOn(w)).toEqual([])
+})
+
 test('contract 6: a 0.3 waiter (no amounts) ahead counts as wanting its resources whole', LEASES, async ($, on) => {
   shell(on)
   const w = await rig($, on)
