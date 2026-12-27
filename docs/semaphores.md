@@ -557,6 +557,24 @@ is never a missing probe and never marks one: cpu requests (and, on an unparsabl
 fresh reading. A job that demands no cpu never waits on CPU readings; an exclusive request skips the live clause.
 Learned cpu profiles use the same busy-core readings.
 
+### 0.5.0: a load asked for at its capacity is asked for whole
+
+Live data: a waiter with `{"cpu": 24, "disk-3": 15, "ram": 8000}` on 24 cores, 69 minutes in line and asked for again 9 minutes before,
+was passed by leases of 1 to 8 cores all that time. `claimsOf` reserves for an aged waiter only if it would fit with every lease
+gone, and `fits` applies the live clause to a numeric amount: the use outside the leases was above `cpuMarginCores`, as on any
+machine with a desktop, so 24 cores fitted nowhere, ever. The limits looked at first were not the cause: it was the first of the
+line (`QUEUE_SCAN`), it had not lapsed, it kept `registeredAt` over its renewals, and its session held nothing.
+
+`wholeLoads` (`plan.ts`) therefore turns such an amount of cpu, GPU compute or a disk in a tool call into `"all"`, where the request
+is read. An exclusive request is judged by the ledger alone, so it claims once it is aged and is granted when the leases have
+drained. The waiter's file then says `"all"`, which every 0.4 session already honours. The wait is bounded by `AGING_MS`, the longest
+lease admitted before the claim, and one poll; until `AGING_MS` nothing is held back, and afterwards only what the drain leaves empty.
+
+Not changed: the reservation test itself (a head that outside load refuses must not idle the machine); a command's demand (a build
+sized to every core can run with a lower count, and a waiter nobody comes back for must not drain the machine); memory (what others
+use of it is not shared by running slower). Still exempt from the claim: an owner that holds a tool lease on the resource (F7,
+or two waits could close a circle), so one that always keeps such a lease can go on taking more.
+
 ### After 0.4.11: claims that end, NVMe shares after 20 seconds
 
 - *Own session*: the reservation test keeps, for a waiting main loop, every lease of its session, not only its own: it cannot

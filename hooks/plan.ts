@@ -112,11 +112,11 @@ export const planOf = (want: Want, asked: readonly string[], caps: Readonly<Reco
   return { ids: all, cls, fixed: learnt(fixedAmounts), ...jobsAt }
 }
 
-/** Whether a request fits inside what a lease holds: every resource it asks is held, at least as much (whole where it asks whole). */
+/** Whether a request fits inside what a lease holds: every resource it asks is held, at least as much. Whole where it asks whole: held as such, or by an amount that is all there is (a reservation counts in full, so nobody shares it). */
 const inside = (r: Request, held: { amounts: Readonly<Record<string, number>>; exclusive: readonly string[] }): boolean =>
   Object.entries(r.amounts).every(([id, n]) => {
     const has = held.amounts[id]
-    return has !== undefined && (r.exclusive.includes(id) ? held.exclusive.includes(id) : n <= has)
+    return has !== undefined && ((r.exclusive.includes(id) && held.exclusive.includes(id)) || n <= has)
   })
 
 /**

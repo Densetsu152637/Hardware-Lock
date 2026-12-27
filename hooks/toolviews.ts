@@ -192,7 +192,7 @@ export const TOOL_SCHEMA = {
     reason: { type: 'string', description: 'acquire: what the run is, a short sentence (shown to waiting sessions).' },
     expectedMinutes: { type: 'number', minimum: 1, description: `acquire: how long you expect to hold it, in minutes (default ${DEFAULT_EXPECTED_MIN}).` },
     shareWithSubagents: { type: 'boolean', description: 'acquire, main loop only: its subagents are covered by these locks too (default: each agent owns its own).' },
-    amounts: { type: 'object', additionalProperties: { anyOf: [{ type: 'number', exclusiveMinimum: 0 }, { type: 'string', enum: ['all'] }] }, description: 'acquire, lease mode: exact amounts per resource id in its unit (cpu cores, ram/vram MiB, gpu/disk load units of 100), or "all"; resources not listed take the default share.' },
+    amounts: { type: 'object', additionalProperties: { anyOf: [{ type: 'number', exclusiveMinimum: 0 }, { type: 'string', enum: ['all'] }] }, description: 'acquire, lease mode: exact amounts per resource id in its unit (cpu cores, ram/vram MiB, gpu/disk load units of 100), or "all" (as is the full capacity of cpu, gpu or a disk); resources not listed take the default share.' },
     exclusive: { type: 'boolean', description: 'acquire, lease mode: take every named resource whole, as 0.3 did (default: a share).' },
     maxWaitMinutes: { type: 'number', exclusiveMinimum: 0, description: 'wait: how long this one call may wait, in minutes (default and most: 9); then it answers with the place in line, which is kept for the next wait.' },
   },

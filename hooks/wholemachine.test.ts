@@ -1,9 +1,9 @@
 import { expect, test } from 'claude-code/testing'
 
-import { MIN, SID, bashLater, lock, rig, shell, waiterFile } from './harness'
+import { MIN, SID, addWaiter, bashLater, lock, rig, shell, waiterFile } from './harness'
 import type { World } from './harness'
 import { pass } from './idlerig'
-import { LEASES as LEASE_MODE, leaseAs, leasesOn, machineIs } from './leaserig'
+import { LEASES as LEASE_MODE, leaseAs, leasesOn, machineIs, v2Dir } from './leaserig'
 import { AGING_MS } from './logic'
 
 // Seen live on 0.4.12: a wait for all 24 cores, written as the number 24, stood in line for over an hour while small jobs
@@ -21,6 +21,13 @@ const BIG = { cpu: CORES, ram: 8_000, 'disk-0': 15 }
 type Answer = Record<string, any>
 
 const coresHeld = (w: World): number => leasesOn(w).reduce((sum, l) => sum + (l.lease.amounts.cpu ?? 0), 0)
+
+/** Frees another session's lease, as its release does. */
+const freeLease = (w: World, name: string): void => {
+  const dir = `${v2Dir(w)}/leases/${name}`
+  for (const k of [...w.files.keys()]) if (k.startsWith(`${dir}/`)) w.files.delete(k)
+  w.dirs.delete(dir)
+}
 
 /** The machine as it measures now: the desktop, and every lease a little above its grant, as builds run. */
 const measured = (w: World): void => {
@@ -127,4 +134,43 @@ test('a build that would use every core is sized as before: outside load refuses
   machineIs(w, CORES, 65_536, 16_000, 50)
   expect(JSON.stringify(await bashLater($, w, 'cargo build'))).toContain('measured use leaves 12 core')
   expect(waiterFile(w, SID)?.amounts?.cpu).toBe(CORES)
+})
+
+test('a wait that names nothing gets the whole machine that was reserved for its refused build, past a claim that came first', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, CORES, 65_536, 16_000, 1)
+  const other = leaseAs(w, 'other', { cpu: 1 })
+  expect((await bashLater($, w, 'cargo build')).deny).toBeDefined()
+  freeLease(w, other)
+  for (let i = 0; i < 40 && leasesOn(w).length === 0; i++) await w.clock.advance(1_000)
+  expect(leasesOn(w).map(l => [l.lease.kind, l.lease.amounts.cpu, l.lease.exclusive])).toEqual([['reservation', CORES, []]])
+  const { name } = leasesOn(w)[0] ?? { name: '' }
+  // Somebody who has waited long would be served first if the reservation were asked for anew.
+  addWaiter(w, 'old', w.clock.now() - 20 * MIN)
+  expect(await lock($, { action: 'wait' })).toMatchObject({ acquired: true, granted: { cpu: CORES }, exclusive: ['cpu'] })
+  expect(leasesOn(w).map(l => [l.name, l.lease.kind])).toEqual([[name, 'tool']])
+})
+
+test('a wait that names nothing brings a lapsed claim back, from its old place', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  measured(w)
+  const other = leaseAs(w, 'other', { cpu: 6 })
+  expect((await lock($, { action: 'acquire', amounts: BIG, reason: 'big' })).queued).toBe(true)
+  const registeredAt = waiterFile(w, SID)?.registeredAt
+  await pass(w, 32 * MIN)
+  expect(waiterFile(w, SID)).toMatchObject({ registeredAt, lapseTold: true })
+  let got: Answer | null = null
+  void lock($, { action: 'wait' }).then(a => { got = a })
+  await pass(w, 20_000)
+  expect(waiterFile(w, SID)).toMatchObject({ registeredAt, amounts: { cpu: 'all' } })
+  expect(waiterFile(w, SID)?.lapseTold).toBeUndefined()
+  w.agents.push({ id: 'small', status: 'running' })
+  const small = lock($, { action: 'acquire', amounts: { cpu: 4 }, reason: 'small', agentId: 'small' })
+  await w.clock.advance(3_000)
+  expect(await small).toMatchObject({ acquired: false })
+  freeLease(w, other)
+  await pass(w, 40_000)
+  expect(got).toMatchObject({ acquired: true, granted: BIG })
 })
