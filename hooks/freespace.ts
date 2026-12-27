@@ -4,6 +4,7 @@ import { diskOfPath } from './disks'
 import { ancestors, writtenPaths } from './destination'
 import type { Where, Written } from './destination'
 import { runOut } from './io'
+import type { KnownCounts } from './adjust'
 
 // Free space per volume, asked of the file system (no folder is scanned, which would load a full disk further), and the
 // limit under which Cargo builds are refused.
@@ -73,17 +74,53 @@ async function linked($: EngineInterface, path: string): Promise<boolean> {
   return false
 }
 
-/** Whether a Cargo configuration of `project` or of CARGO_HOME may set another target folder, or cannot be read. */
-async function configured($: EngineInterface, project: string): Promise<boolean> {
+/** The Cargo configurations that count in `project`, the nearest first and CARGO_HOME's last; null when one cannot be read or CARGO_HOME cannot be told. */
+async function cargoConfigs($: EngineInterface, project: string): Promise<string[] | null> {
   const user = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
   const home = (await $.env.get('CARGO_HOME')) || (user ? `${user}/.cargo` : '')
-  if (!home) return true
-  for (const folder of [home, ...ancestors(project).map(d => `${d.replace(/\/$/, '')}/.cargo`)]) {
-    for (const file of [`${folder}/config.toml`, `${folder}/config`]) {
-      try { if (MOVES_TARGET.test(String(await $.fs.read(file)))) return true } catch { if (await $.fs.exists(file)) return true }
-    }
-  }
-  return false
+  if (!home) return null
+  // Cargo reads `config` before `config.toml` where a folder has both.
+  const files = [...ancestors(project).map(d => `${d.replace(/\/$/, '')}/.cargo`), home].flatMap(folder => [`${folder}/config`, `${folder}/config.toml`])
+  const texts = await Promise.all(files.map(async file => {
+    try { return String(await $.fs.read(file)) } catch { return (await $.fs.exists(file)) ? null : '' }
+  }))
+  return texts.some(t => t === null) ? null : texts.flatMap(t => t || [])
+}
+
+/** Whether a Cargo configuration of `project` or of CARGO_HOME may set another target folder, or cannot be read. */
+async function configured($: EngineInterface, project: string): Promise<boolean> {
+  return (await cargoConfigs($, project))?.some(text => MOVES_TARGET.test(text)) ?? true
+}
+
+/** `build.jobs` in a Cargo configuration, as a key of its `[build]` table or dotted; undefined when it names none. */
+const jobsIn = (text: string): string | undefined => {
+  const [root = '', ...tables] = text.split(/^(?=[ \t]*\[)/m)
+  const build = tables.find(t => /^[ \t]*\[\s*build\s*\]/.test(t)) ?? ''
+  return (/^[ \t]*build\s*\.\s*jobs\s*=\s*["']?(-?\w+)/m.exec(root) ?? /^[ \t]*jobs\s*=\s*["']?(-?\w+)/m.exec(build))?.[1]
+}
+
+/** A job count as Cargo reads it on `cores` cores: a number, or below 0 all cores but that many; undefined for `default` and text. */
+const cargoCount = (text: string | undefined, cores: number): number | undefined => {
+  const n = Number(text || undefined)
+  return !Number.isInteger(n) || n === 0 ? undefined : n > 0 ? n : Math.max(cores + n, 1)
+}
+
+/**
+ * The counts already set for the Cargo builds of a command that run in `folders`: its jobs (CARGO_BUILD_JOBS, else
+ * `build.jobs` of the configurations) and test threads. Null when that cannot be told, or the folders differ.
+ */
+export async function cargoCounts($: EngineInterface, folders: readonly string[] | undefined, isWindows: boolean, cores: number): Promise<KnownCounts | null> {
+  const threads = cargoCount(await $.env.get('RUST_TEST_THREADS'), cores)
+  const known = (jobs: number | undefined): KnownCounts => ({ ...(jobs !== undefined ? { jobs } : {}), ...(threads !== undefined ? { threads } : {}) })
+  const fromEnv = cargoCount(await $.env.get('CARGO_BUILD_JOBS'), cores)
+  if (fromEnv !== undefined) return known(fromEnv)
+  if (!folders || folders.length === 0) return null
+  const all = await Promise.all(folders.map(f => cargoConfigs($, nativePath(f, isWindows))))
+  if (all.some(texts => texts === null)) return null
+  const jobs = all.map(texts => cargoCount(texts?.map(jobsIn).find(x => x !== undefined), cores))
+  // Folders that disagree: a limit for the whole line could raise one of them.
+  if (new Set(jobs).size > 1) return null
+  return known(jobs[0])
 }
 
 /** The folder to measure for one build; none when the disk it writes to is not certain. */

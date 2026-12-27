@@ -177,7 +177,7 @@ async function pollLeaseWait(c: Ctx, $: EngineInterface, round: Round, key: stri
   if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) { await dequeue(c, $, l, key, wait); return }
   const got = await reserveLease(c, $, {
     who: wait.who, ids: wait.resources, hardware: wait.hardware, reason: wait.reason, minutes: DEFAULT_EXPECTED_MIN, shared: false, deadline: now + RESERVE_GUARD_MS,
-    want: { kind: 'tool', amounts: wait.amounts ?? {}, exclusive: wait.amounts === undefined, shares: c.cfg.shares },
+    want: { kind: 'tool', amounts: wait.amounts ?? {}, exclusive: wait.amounts === undefined, shares: c.cfg.shares, isReservation: true },
   })
   if (!got.ok) { await touchWaiter(c, $, l, key, wait, now); return }
   if (c.s.waits.get(key) !== wait || (wait.who.agentId && !(await agentRunning($, wait.who.agentId)))) {

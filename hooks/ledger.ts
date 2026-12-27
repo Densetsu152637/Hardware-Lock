@@ -1,4 +1,4 @@
-import { capacityIn } from './capacity'
+import { capacityIn, mostOf } from './capacity'
 import type { Capacity } from './capacity'
 import type { Lease } from './records'
 
@@ -85,7 +85,8 @@ const ledgerShort = (id: string, f: FitInput): Shortfall | null => {
   const taken = (f.used[id] ?? 0) + (f.claimed[id] ?? 0)
   if (f.req.exclusive.includes(id)) return taken === 0 ? null : { id, reason: 'exclusive', need: cap, free: Math.max(cap - taken, 0) }
   const need = f.req.amounts[id] ?? 0
-  return taken + need <= cap ? null : { id, reason: 'ledger', need, free: Math.max(cap - taken, 0) }
+  // Cores: the owner's reserve gives way only as far as this request needs with nothing else granted.
+  return taken + need <= Math.max(cap, Math.min(need, mostOf(capacityIn(f.caps, id)))) ? null : { id, reason: 'ledger', need, free: Math.max(cap - taken, 0) }
 }
 
 /**
@@ -99,7 +100,10 @@ const liveShort = (id: string, f: FitInput): Shortfall | null => {
   const active = f.used[id] ?? 0
   const sum = active + (f.claimed[id] ?? 0)
   const need = f.req.amounts[id] ?? 0
-  const outside = Math.max(outsideOf(r, r.load ? Math.min(f.sampled?.[id] ?? 0, active) : active) - (r.noise ?? 0), 0)
+  // A job that needs the reserved cores too shares them with the owner's own programs: their use up to the reserve does not hold it out.
+  const cap = capacityIn(f.caps, id)
+  const ignored = Math.max(r.noise ?? 0, need > cap.cap ? mostOf(cap) - cap.cap : 0)
+  const outside = Math.max(outsideOf(r, r.load ? Math.min(f.sampled?.[id] ?? 0, active) : active) - ignored, 0)
   // The reserve gives way only as far as this request needs with nothing else granted: beside others it waits for them.
   const margin = Math.max(r.margin, f.firmReserve ? r.reserve ?? 0 : Math.min(r.reserve ?? 0, r.total - outside - need))
   const room = r.total - margin - outside - sum

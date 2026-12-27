@@ -74,7 +74,7 @@ test('owner active: a build that would use every core is bounded to the cores le
   await w.clock.advance(11_000)
   await bash($, 'cargo build')
   await bash($, 'cargo build -j 3')
-  expect(seen.ran).toEqual(['cargo build', 'export CARGO_BUILD_JOBS=20; cargo build', 'cargo build -j 3'].map(x => lowered(x, 'Bash')))
+  expect(seen.ran).toEqual(['cargo build', '[ "${CARGO_BUILD_JOBS:-0}" -ge 1 ] 2>/dev/null && [ "$CARGO_BUILD_JOBS" -le 20 ] || export CARGO_BUILD_JOBS=20; cargo build', 'cargo build -j 3'].map(x => lowered(x, 'Bash')))
 })
 
 test('owner active: where a rule allows only the command itself, neither change is made', LEASES, async ($, on) => {

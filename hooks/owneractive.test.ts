@@ -48,7 +48,7 @@ test('active: new admissions leave 4 of 24 cores free, status says so; away for 
   inputWas(w, 1_000)
   expect((await lock($, cpu(24))).granted).toEqual({ cpu: 20 })
   const status = await lock($, { action: 'status' })
-  expect(status.owner).toBe('owner active, 4 cores and 10922 MiB of RAM reserved')
+  expect(status.owner).toBe('owner active, 4 cores and 10922 MiB of RAM reserved (a job that cannot be held to that runs alone)')
   expect(await runCommand($, 'hwlock', 'status')).toContain('owner active, 4 cores')
   await lock($, { action: 'release' })
   inputWas(w, 5 * MIN)

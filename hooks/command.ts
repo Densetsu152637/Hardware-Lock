@@ -14,7 +14,8 @@ import { releaseGuard, takeGuard, v2Of } from './ledgerguard'
 import { readProfiles, writeProfiles } from './profilesio'
 import { MIN_RUNS, resetProfiles } from './profiles'
 import type { Entry } from './profiles'
-import { resetBaseline } from './sampler'
+import { refreshInput, resetBaseline } from './sampler'
+import { capacitiesFor } from './machine'
 import { detectDisks, sessionCwd, validIds } from './probes'
 import { openPane, setStatus } from './panelive'
 import { stopHeartbeatIfIdle } from './holds'
@@ -94,6 +95,7 @@ async function paneVerb(c: Ctx, $: EngineInterface): Promise<string> {
 async function statusVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<string> {
   const { l, who } = v
   await detectDisks(c, $, l, 'fresh')
+  await refreshInput(c, $, v2Of(l), await capacitiesFor(c, $, l))
   const st = await statusOf(c, $, who)
   const resourceLines = st.rows.flatMap(r => {
     const mineHere = r.holder ? c.s.holds.has(holdKey({ sessionId: r.holder.sessionId, agentId: r.holder.agentId }, r.id)) && r.holder.sessionId === who.sessionId : false

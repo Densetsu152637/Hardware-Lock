@@ -9,6 +9,8 @@ export type Capacity = {
   unit: string
   /** ram and vram: the physical total in MiB; gpu compute and disk: the ceiling in load units. The live clause measures against it. */
   total?: number
+  /** cpu, while the owner is active: the capacity without the reserve. A job that cannot do with `cap` may ask up to this and then runs alone. */
+  full?: number
   /** ram: kept free on top of the margin while the owner is active (MiB). */
   reserve?: number
   /** Not detected: capacity 1 and every demand 1, as a 0.3 mutex. */
@@ -44,6 +46,9 @@ const KIB_PER_MIB = 1024
 
 /** A resource not detected: capacity 1, as a 0.3 mutex. */
 export const MUTEX: Capacity = { cap: 1, unit: 'slot', mutex: true }
+
+/** The most one job may hold of a resource: its capacity, the owner's reserve included. */
+export const mostOf = (c: Capacity): number => c.full ?? c.cap
 
 /** The id of GPU `i`'s compute: `gpu` for GPU 0 (the 0.3 id), `gpu-<i>` for the others. */
 export const gpuId = (i: number): string => (i === 0 ? 'gpu' : `gpu-${i}`)

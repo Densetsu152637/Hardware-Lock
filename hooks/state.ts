@@ -138,6 +138,8 @@ export const freshState = () => ({
   diskUse: {} as DiskUse,
   /** Lease mode: when mouse or keyboard were last used, by the newest sample that says (0: unknown), and when this session last asked. */
   inputAt: 0,
+  /** When that sample was taken (0: none yet). */
+  inputReadAt: 0,
   inputAskedAt: 0,
   /** Lease mode: the machine-wide sampler timer. */
   sampler: null as Timer | null,

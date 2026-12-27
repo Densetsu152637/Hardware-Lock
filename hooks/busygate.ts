@@ -1,6 +1,6 @@
 import type { Who } from './logic'
 import type { Lease } from './records'
-import { capacityIn } from './capacity'
+import { capacityIn, mostOf } from './capacity'
 import type { Capacity } from './capacity'
 import type { Shortfall } from './ledger'
 import { kindOfId } from './demand'
@@ -25,7 +25,7 @@ const owner = (id: string, why: string): Shortfall => ({ id, reason: 'owner', ne
 /** The capacities an admission judges by: the cpu no larger than the core limit while the switch is on. */
 export const busyCaps = (caps: Readonly<Record<string, Capacity>>, rule: BusyRule | null): Record<string, Capacity> => {
   const cpu = capacityIn(caps, 'cpu')
-  return rule && !cpu.mutex ? { ...caps, cpu: { ...cpu, cap: Math.min(cpu.cap, rule.sw.cores) } } : { ...caps }
+  return rule && !cpu.mutex ? { ...caps, cpu: { ...cpu, cap: Math.min(cpu.cap, rule.sw.cores), full: Math.min(mostOf(cpu), rule.sw.cores) } } : { ...caps }
 }
 
 /** The largest job or test thread count a command's own flags ask for on a machine of `cores` cores (0: none asks for one). */

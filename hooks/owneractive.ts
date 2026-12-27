@@ -1,4 +1,5 @@
 import type { Capacity, MachineInfo } from './capacity'
+import { isFresh } from './samples'
 import type { Samples } from './samples'
 import type { Ctx } from './state'
 
@@ -42,7 +43,7 @@ export const isActiveAt = (inputAt: number, now: number, o: OwnerActiveConfig): 
   o.on && inputAt !== INPUT_UNKNOWN && Math.abs(now - inputAt) < o.minutes * MINUTE_MS
 
 /** Keeps a sample's last input for this session; a sample written without it leaves what was known. */
-export const noteInput = (c: Ctx, s: Samples | null): void => { if (s?.inputAt !== undefined) c.s.inputAt = s.inputAt }
+export const noteInput = (c: Ctx, s: Samples | null): void => { if (s?.inputAt !== undefined) { c.s.inputAt = s.inputAt; c.s.inputReadAt = s.at } }
 
 /** Whether the owner is active at `now`, by the last input this session knows of. */
 export const ownerActive = (c: Ctx, now: number): boolean => isActiveAt(c.s.inputAt, now, c.cfg.ownerActive)
@@ -58,16 +59,17 @@ export const reserveOf = (info: MachineInfo, o: OwnerActiveConfig): { cores: num
 }
 
 /**
- * The capacities while the owner is active. The cpu's is cut, so every request, claim and waiting job is sized to what is
- * left and none waits for cores it cannot get. RAM keeps its capacity and gets a wider margin (ledger.ts), which gives
- * way to a job that could not run beside it even alone.
+ * The capacities while the owner is active. The cpu's is cut; a job that takes more cores than that and cannot be lowered
+ * keeps its real count (`full`) and runs alone, so its lease never understates it. RAM keeps its capacity and gets a wider
+ * margin (ledger.ts). Both give way only to a job that could not run beside them even alone: none starves.
  */
 export const withReserve = (caps: Readonly<Record<string, Capacity>>, info: MachineInfo, o: OwnerActiveConfig): Record<string, Capacity> => {
   const { cpu, ram } = caps
   const { cores, ramMiB } = reserveOf(info, o)
+  const left = (info.cores ?? 0) - cores
   return {
     ...caps,
-    ...(cpu && !cpu.mutex && info.cores ? { cpu: { ...cpu, cap: Math.min(cpu.cap, info.cores - cores) } } : {}),
+    ...(cpu && !cpu.mutex && info.cores && left < cpu.cap ? { cpu: { ...cpu, cap: left, full: cpu.cap } } : {}),
     ...(ram && !ram.mutex ? { ram: { ...ram, reserve: ramMiB } } : {}),
   }
 }
@@ -77,7 +79,10 @@ export const ownerActiveText = (c: Ctx, now: number): string => {
   const o = c.cfg.ownerActive
   if (c.cfg.lockModel !== 'leases') return 'activity not used (lockModel mutex)'
   if (!o.on) return 'activity not used (ownerActive off)'
-  if (!ownerActive(c, now)) return c.s.inputAt === INPUT_UNKNOWN ? 'not known to be active, nothing reserved' : 'not active, nothing reserved'
+  if (!ownerActive(c, now)) {
+    if (!isFresh(c.s.inputReadAt, now)) return `mouse and keyboard ${c.s.inputReadAt === 0 ? 'not read yet' : `last read ${Math.max(Math.round((now - c.s.inputReadAt) / MINUTE_MS), 1)} min ago`}, read again at the next job`
+    return c.s.inputAt === INPUT_UNKNOWN ? 'not known to be active, nothing reserved' : 'not active, nothing reserved'
+  }
   const { cores, ramMiB } = reserveOf(c.s.machine?.info ?? {}, o)
-  return `owner active, ${cores} core${cores === 1 ? '' : 's'} and ${ramMiB} MiB of RAM reserved`
+  return `owner active, ${cores} core${cores === 1 ? '' : 's'} and ${ramMiB} MiB of RAM reserved (a job that cannot be held to that runs alone)`
 }

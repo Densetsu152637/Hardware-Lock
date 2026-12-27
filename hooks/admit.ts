@@ -25,7 +25,7 @@ import { seekPenalized } from './seek'
 import { busyRule } from './busylive'
 import { barredBy, barredWaiter, busyCaps, isOwners, placeTaken } from './busygate'
 import type { BusyRule } from './busygate'
-import { capacityIn } from './capacity'
+import { capacityIn, mostOf } from './capacity'
 import { countedLeases } from './diskuse'
 import type { Plan, Want } from './plan'
 import type { Capacity } from './capacity'
@@ -150,7 +150,7 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   const plan = planOf(ask.want, ask.ids, caps, profiles)
   const legacy = await legacyHolder(c, $, l)
   if (legacy) return { ok: false, kind: 'refused', short: [], active: [], locks: plan.ids.map(id => ({ id, holder: legacy })), caps, asked: askedOf(plan) }
-  const barred = busy ? barredBy(busy.sw, ask.want, plan.ids, capacityIn(machine, 'cpu').cap) : []
+  const barred = busy ? barredBy(busy.sw, ask.want, plan.ids, mostOf(capacityIn(machine, 'cpu'))) : []
   if (barred.length > 0) return { ok: false, kind: 'refused', short: barred, active: [], locks: [], caps, asked: askedOf(plan), ...(barred.some(s => s.id === 'cpu') ? { fitsWith: fitsWithOf(plan, {}, caps) } : {}) }
   const list = await readWaitersSettled($, l, now)
   if (list.kind === 'failed') return { ok: false, kind: 'busy', why: 'the waiting list could not be read', asked: askedOf(plan) }

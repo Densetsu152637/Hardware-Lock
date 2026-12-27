@@ -1,6 +1,6 @@
 import { AGING_MS, QUEUE_SCAN, ownerKeyOf, queueOf } from './logic'
 import type { Lease, Waiter } from './records'
-import { capacityIn } from './capacity'
+import { capacityIn, mostOf } from './capacity'
 import type { Capacity } from './capacity'
 import { kindOfId } from './demand'
 import { countedLeases } from './diskuse'
@@ -24,12 +24,12 @@ import type { LiveReading, Request, Usage } from './ledger'
 // Residual risk: a lease running above its grant (a build ignoring -j) shows as outside load, so while such leases keep
 // cycling an aged head may fail the check and not be reserved for; the same overuse also limits the backfilled jobs.
 
-/** A waiter's demand as a ledger request: its amounts ('all' exclusive), at most the capacity as it is now (less while the owner is active), or each resource whole for a 0.3 waiter. */
+/** A waiter's demand as a ledger request: its amounts ('all' exclusive), at most the capacity, or each resource whole for a 0.3 waiter. */
 export const waiterRequest = (w: Waiter, caps: Readonly<Record<string, Capacity>>): Request => {
   const amounts = w.amounts ?? Object.fromEntries(w.resources.map(id => [id, 'all' as const]))
   const ids = [...new Set([...w.resources, ...Object.keys(amounts)])]
   const exclusive = ids.filter(id => (amounts[id] ?? 'all') === 'all' || capacityIn(caps, id).mutex)
-  return { exclusive, amounts: Object.fromEntries(ids.map(id => { const a = amounts[id] ?? 'all'; return [id, a === 'all' || exclusive.includes(id) ? capacityIn(caps, id).cap : Math.min(a, capacityIn(caps, id).cap)] })) }
+  return { exclusive, amounts: Object.fromEntries(ids.map(id => { const a = amounts[id] ?? 'all'; return [id, a === 'all' || exclusive.includes(id) ? capacityIn(caps, id).cap : Math.min(a, mostOf(capacityIn(caps, id)))] })) }
 }
 
 /** A request's amounts added to a usage. */

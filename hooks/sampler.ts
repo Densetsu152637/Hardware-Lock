@@ -146,9 +146,10 @@ const answeredOf = (d: Derived): Probe[] =>
 /**
  * Takes a sample of what `probes` cover, outside the guard, and writes it for every session: the measurements (only
  * what was measured now), the baselines moved by them and the active grants, the raw disk counters and peaks, and the
- * probes that answered. The resources measured are remembered by this session. Returns it.
+ * probes that answered. The resources measured are remembered by this session. One that `isWorth` turns down is not
+ * written. Returns it.
  */
-export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: ReadonlySet<Probe>, caps: Readonly<Record<string, Capacity>>): Promise<Samples> {
+export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: ReadonlySet<Probe>, caps: Readonly<Record<string, Capacity>>, isWorth: (s: Samples) => boolean = () => true): Promise<Samples> {
   const prev = await readSamples($, v)
   // The leases are listed before measuring: one committed after the listing counts in full on top of the reading, never
   // subtracted from a reading that may not hold its use yet.
@@ -169,8 +170,8 @@ export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: Read
     ...(m.inputAt ?? prev?.inputAt) !== undefined ? { inputAt: m.inputAt ?? prev?.inputAt } : {},
   }
   const kept: Samples = { ...fresh, diskUse: diskUseOf(c, { ...fresh, ...(prev?.diskUse ? { diskUse: prev.diskUse } : {}) }) }
-  noteInput(c, kept)
-  await writeSamples($, v, kept)
+  noteInput(c, m.inputAt !== undefined ? kept : prev)
+  if (isWorth(kept)) await writeSamples($, v, kept)
   return kept
 }
 
@@ -227,10 +228,16 @@ export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly s
   const none = new Set<string>()
   for (const id of measured) if (await probeUnavailable(c, $, v.base, id, known)) none.add(id)
   const covered = (s: Samples | null) => s !== null && isFresh(s.at, now) && measured.every(id => s.derived.mem[id] !== undefined || s.derived.load[id] !== undefined || none.has(id))
-  const s = covered(known) && !asksInput ? known : await takeSample(c, $, v, probes, caps).catch(() => null)
+  // Asked for the input alone, a good reading is kept until a sample as good is there; a failure waits its minute too.
+  const isGood = covered(known)
+  if (asksInput) c.s.inputAskedAt = now
+  const isAsGood = (x: Samples | null) => !isGood || covered(x)
+  const taken = isGood && !asksInput ? null : await takeSample(c, $, v, probes, caps, isAsGood).catch(() => null)
+  const isKept = isGood && (taken === null || !isAsGood(taken))
+  const s = isKept ? known : taken
   for (const id of measured) if (!none.has(id) && s && (await probeUnavailable(c, $, v.base, id, s))) none.add(id)
   const out: LiveInputs = { live: {}, waiting: [], ledgerOnly: [], use: s ? diskUseOf(c, s) : {}, ...(s ? { at: s.at, leaseIds: s.leaseIds ?? [] } : {}) }
-  const at = await $.clock.now()
+  const at = isKept ? now : await $.clock.now()
   for (const id of measured) {
     const cap = caps[id]
     const reading = s && cap && isFresh(s.at, at) ? liveReading(s, id, boundOf(c, id, cap, s.derived.mem[id])) : undefined
@@ -240,6 +247,18 @@ export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly s
   }
   return out
 }
+
+/** For a status a person asked for: reads when input came last, when no sample is fresh. Never throws. */
+export async function refreshInput(c: Ctx, $: EngineInterface, v: V2, caps: Readonly<Record<string, Capacity>>): Promise<void> {
+  if (c.cfg.lockModel !== 'leases' || !c.cfg.ownerActive.on) return
+  const s = await readSamples($, v)
+  const isGood = s !== null && isFresh(s.at, await $.clock.now())
+  if (isGood && s.inputAt !== undefined) return
+  await takeSample(c, $, v, new Set<Probe>(['cpu', 'ram']), caps, x => !isGood && readsMachine(x)).catch(() => undefined)
+}
+
+/** Whether a sample read cores and RAM. */
+const readsMachine = (s: Samples): boolean => s.derived.load.cpu !== undefined && s.derived.mem.ram !== undefined
 
 /** Clears the outside baselines in the samples file (no guard: last writer wins); false when there is no file. Never throws. */
 export async function resetBaseline($: EngineInterface, v: V2): Promise<boolean> {

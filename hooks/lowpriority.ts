@@ -13,24 +13,23 @@ const LOWER_POWERSHELL = 'try { Get-Process -Id $PID | Where-Object { $_.Priorit
 /** PowerShell text that must stay first in its script: `using`, `param` with its attributes, and named blocks, after any comments. */
 const MUST_BE_FIRST = /^\s*(?:(?:#[^\n]*\n|<#[\s\S]*?#>)\s*)*(?:using\s|param\s*\(|\[(?:CmdletBinding|OutputType|Diagnostics\.)|(?:begin|process|end|clean|dynamicparam)\s*\{)/i
 
+/** Whether a statement may stand in front of the command. Pure. */
+export const mayPrefix = (command: string, shell: Shell): boolean => shell === 'Bash' || !MUST_BE_FIRST.test(command)
+
 /** The command with the statement that lowers its shell in front, or null when nothing may stand before it. Pure. */
 export const lowered = (command: string, shell: Shell): string | null =>
-  shell === 'Bash' ? `${LOWER_POSIX}${command}` : MUST_BE_FIRST.test(command) ? null : `${LOWER_POWERSHELL}${command}`
-
-/** The command an admitted call runs. */
-export type RunText = { ok: true; text: string } | { ok: false }
+  mayPrefix(command, shell) ? `${shell === 'Bash' ? LOWER_POSIX : LOWER_POWERSHELL}${command}` : null
 
 /**
  * The command of an admitted call after the changes nobody asked for: `limited` (its job count bounded while the owner is
- * active; null: none), then its shell lowered where `isLow`. The permission check reads the changed text, so each change
- * is made only where the engine decides the same with and without it: an allow rule for the command alone goes on
- * working, and that run goes without the change. Rejects when the engine cannot be asked.
+ * active; null: none), then its shell lowered where `isLow`. The permission check, a person's prompt and the auto-mode
+ * classifier read the changed text, so it runs only where the engine allows both texts by itself: where it would ask,
+ * the question is about the command as written, and that is what runs. Rejects when the engine cannot be asked.
  */
-export async function runText($: EngineInterface, tool: Shell, input: Readonly<Record<string, unknown>>, command: string, limited: string | null, isLow: boolean): Promise<RunText> {
-  const decide = async (text: string) => (await $.tool.check({ tool, input: { ...input, command: text } })).decision
-  if (limited === null && !isLow) return { ok: true, text: command }
-  const decision = await decide(command)
-  const bounded = limited !== null && (await decide(limited)) === decision ? limited : command
-  const low = isLow ? lowered(bounded, tool) : null
-  return { ok: true, text: low !== null && (await decide(low)) === decision ? low : bounded }
+export async function runText($: EngineInterface, tool: Shell, input: Readonly<Record<string, unknown>>, command: string, limited: string | null, isLow: boolean): Promise<string> {
+  const bounded = limited ?? command
+  const changed = (isLow ? lowered(bounded, tool) : null) ?? bounded
+  if (changed === command) return command
+  const both = await Promise.all([command, changed].map(text => $.tool.check({ tool, input: { ...input, command: text } })))
+  return both.every(x => x.decision === 'allow') ? changed : command
 }

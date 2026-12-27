@@ -12,11 +12,9 @@ import { loadCheck } from './probes'
 import type { RunKind } from './holds'
 import { queueWithin } from './waiting'
 import { jobsAskedBy } from './busygate'
-import { capacityIn } from './capacity'
+import { capacityIn, mostOf } from './capacity'
 import { capacitiesFor } from './machine'
-import { within } from './io'
 import { runText } from './lowpriority'
-import type { RunText } from './lowpriority'
 import type { Ctx } from './state'
 
 // What the shell guard's two lock models share: the job a command is, its refusal text (and queueing), the advisory
@@ -41,17 +39,19 @@ export type CallResult = EventResult<'tool.call'>
 /** A command to run with its locks: its text, how it runs, its agent, the resource ids it needs, its labels, whether only build rules matched, and (lease mode) its rules' demands. */
 export type LockJob = { command: string; run: RunKind; agentId: unknown; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** Why each disk is counted. */ disks?: string }
 
-/** The longest the permission checks of a changed command may take: past it the command runs unchanged. */
-const CHECK_MS = 1_000
+/** The longest the two permission checks of a changed command (made at once) may hold the hook: past it the command runs unchanged. */
+const CHECK_MS = 20
 
-/** The call an admitted command runs as: `command` (the text a rewrite gave it, else its own), with its job count bounded to `limited` and below normal priority where that is on and changes no permission (lowpriority.ts). */
+/** The call an admitted command runs as: `command` (the text a rewrite gave it, else its own), with its job count bounded to `limited` and below normal priority where that is on and the engine allows both texts (lowpriority.ts); `e` itself when nothing changes. */
 export async function callToRun(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], command: string | null, limited: string | null): Promise<ToolCallArgs[1]> {
   if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return e
   const { tool, ...input } = e
   const asked = command ?? e.command
-  const unchanged = (): RunText => ({ ok: false })
-  const got = await within($, CHECK_MS, () => runText($, tool, input, asked, limited, c.cfg.lowPriority), { busy: unchanged, error: unchanged, late: () => undefined })
-  const text = got.ok ? got.text : asked
+  const text = await new Promise<string>(resolve => {
+    const timer = $.clock.after(CHECK_MS, () => resolve(asked))
+    runText($, tool, input, asked, limited, c.cfg.lowPriority).then(t => { timer.cancel(); resolve(t) }, () => { timer.cancel(); resolve(asked) })
+  })
+  if (text === e.command) return e
   return e.tool === 'Bash' ? { ...e, command: text } : { ...e, command: text }
 }
 
@@ -74,7 +74,7 @@ export async function refusal(c: Ctx, $: EngineInterface, who: Who, job: LockJob
     try {
       const look = { l: await layout(c, $), now: await $.clock.now() }
       // The job count the command's own flags ask for goes with the waiter: the owner's switch bars one above its limit.
-      const jobs = leases ? jobsAskedBy(job.demands, capacityIn(await capacitiesFor(c, $, look.l, ['cpu']), 'cpu').cap) : 0
+      const jobs = leases ? jobsAskedBy(job.demands, mostOf(capacityIn(await capacitiesFor(c, $, look.l, ['cpu']), 'cpu'))) : 0
       await queueWithin(c, $, look, { who, ids: missing.length > 0 ? missing : [...ids], hardware: labels, reason: job.command.slice(0, REASON_MAX), ...(res.amounts ? { amounts: res.amounts } : {}), ...(jobs > 0 ? { jobs } : {}) }, 0)
     } catch { /* the refusal stands */ }
   }
