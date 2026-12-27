@@ -202,8 +202,14 @@ export const stripProse = (command: string, shell: Shell = 'Bash'): string => {
     const lineEnd = text.indexOf('\n', end)
     const header = text.slice(text.lastIndexOf('\n', m.index) + 1, m.index) + text.slice(end, lineEnd < 0 ? text.length : lineEnd)
     const outside = text.slice(0, m.index) + text.slice(end)
-    const isData = (WRITES.test(header) || /^\s*\$\w+\s*=\s*$/.test(text.slice(text.lastIndexOf('\n', m.index) + 1, m.index))) && !INTERP.test(outside)
-    const marker = isData ? '' : hold(text.slice(m.index, end))
+    const before = text.slice(text.lastIndexOf('\n', m.index) + 1, m.index)
+    // As for a here-document: a commit or a pull request takes it as text, whatever its title or message names.
+    const owner = before.replace(WORDS_OPTION, '$1""').split(/&&|[;|(]|(?<![<>])&(?![\d>])/).pop() ?? ''
+    const isTaken = TEXT_TAKER.test(owner) || STDIN_DATA.test(header)
+    const isData = (isTaken || WRITES.test(header) || /^\s*\$\w+\s*=\s*$/.test(before)) && !INTERP.test(outside.replace(WORDS_OPTION, '$1""'))
+    // In @"..."@ a $(...) still runs.
+    const ran = m[1] === '"' ? substitutions(text.slice(m.index + 2, close), 'PowerShell') : ''
+    const marker = !isData ? hold(text.slice(m.index, end)) : ran === '' ? '' : hold(ran ?? text.slice(m.index, end))
     text = text.slice(0, m.index) + marker + text.slice(end)
     from = m.index + marker.length
   }

@@ -43,13 +43,27 @@ export const escapesNext = (text: string, i: number, shell: Shell): boolean =>
   text[i] === (shell === 'PowerShell' ? '`' : '\\') && /["'#\\`]/.test(text[i + 1] ?? '')
 
 /**
+ * Whether the position `i` sits in a `${...}`, an arithmetic `((...))` or a `[[ x =~ ...` pattern that its line has
+ * not closed: a `#` there is part of the expression and starts no comment.
+ */
+const isInExpression = (text: string, i: number): boolean => {
+  const line = text.slice(text.lastIndexOf('\n', i - 1) + 1, i).replace(/\\.|'[^']*'|"(?:\\.|[^"\\])*"/g, '_')
+  const open: string[] = []
+  for (const [token] of line.matchAll(/\$\{|\(\(|\)\)|\}|(?<![^\s;&|(])\[\[(?=\s)|\]\]/g)) {
+    if (token === '${' || token === '((' || token === '[[') open.push(token)
+    else if (open.at(-1) === (token === '}' ? '${' : token === '))' ? '((' : '[[')) open.pop()
+  }
+  return open.some(o => o !== '[[') || (open.length > 0 && line.includes('=~'))
+}
+
+/**
  * Where the comment that starts at `i` ends (exclusive), or `i` when none starts there. A `#` starts one only at the
  * start of a word; `inTicks`: a Bash backtick substitution is open, and its closing backtick ends the comment too.
  */
 export const commentEnd = (text: string, i: number, shell: Shell, inTicks: boolean): number => {
   const isBlock = shell === 'PowerShell' && text.startsWith('<#', i)
   if (text[i] !== '#' && !isBlock) return i
-  if (i > 0 && (!/[\s;&|(]/.test(text[i - 1] as string) || isEscaped(text, i - 1, shell))) return i
+  if (i > 0 && (!/[\s;&|(]/.test(text[i - 1] as string) || isEscaped(text, i - 1, shell) || isInExpression(text, i))) return i
   if (isBlock) {
     const close = text.indexOf('#>', i + 2)
     return close < 0 ? i : close + 2
