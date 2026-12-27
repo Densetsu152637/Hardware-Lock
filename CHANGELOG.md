@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `hardware_lock` with action `peek` (the inputs of `acquire`) answers whether the set would be granted now, by the same decision as `acquire`: what is short, who holds it and when they expect to finish (their estimate), how many wait before you, and the largest amount of each resource that would fit now. It takes, queues and writes nothing; the answer is a snapshot, not a promise.
+- Action `wait` (the inputs of `acquire`, or none when already queued) is for an agent with nothing else left to do: the one call stays open in line, without tokens, and returns with the lease held. One call waits at most 9 minutes (`maxWaitMinutes` for less), then answers with the place in line, which the next `wait` keeps. A wait that is cancelled, or whose session or subagent ends, leaves the queue and is given nothing.
+- `wait` is refused while its owner holds something (or its main loop shares a set with it): release it and wait for the full set in one call.
+- A refused `acquire`, build or other heavy command names both ways: go on and be told, or `wait`.
+
 ## 0.4.11
 
 - Text in quotes, in here-documents and in comments no longer counts as a build or other heavy command, read by each shell's own quoting rules.

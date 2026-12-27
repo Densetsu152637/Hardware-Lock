@@ -67,6 +67,12 @@ Test runners: `j` cores and disk load 20. `node --test`: `j` is `--test-concurre
 
 **The tool.** `hardware_lock acquire` with resource names only takes the **default share**: cpu 1 core, ram and vram 25 %, GPU compute 50 %, disk load 25 %, a device whole (`defaultShares` changes them). `amounts` gives exact figures (`{"cpu": 4, "ram": 8192}` or `"all"`), `exclusive: true` takes every named resource whole, as 0.3 did. Answers carry `granted`, `capacity`, and when refused the holders with their amounts and, for a build, `fitsWith` (a job count that fits now).
 
+**Look first, or stay.** `peek` takes the inputs of `acquire` and says whether they would be granted now: what is short, every holder with its own estimate of its end, how many wait before you, and `largestNow`, the most of each resource that fits now. It is the admission's own decision on a look, so it takes, queues and writes nothing, and it can be outdated at once. `wait` is for an agent with nothing else left to do: refused, the call stays open in line, at no token cost, and returns with the lease **held**, not reserved. After a refused command or acquire it needs no `resources`. It has the place of any queued owner; a main loop and each of its subagents are owners of their own.
+
+- One call waits at most 9 minutes (`maxWaitMinutes` for less), then answers `Still queued, place N`: the owner stays in line and the next `wait` keeps the place. A subagent that ends its turn leaves the line. The engine drops a hook after 10 s of its own time (40 s in some builds), even for a tool the plugin registered, but does not count a running process, so the wait sleeps in small child processes (`ping` on Windows, else `sleep`).
+- A cancelled wait, or one whose subagent or session ended, leaves the line; a lease granted at that moment goes back.
+- **No hold-and-wait.** `wait` is refused while its owner keeps a lease (or its main loop shares one with it), because nobody could release it meanwhile: release it and wait for the full set. A lease the main loop does not share is not seen, so do not start a subagent that must wait for what you hold.
+
 **Admission** (one decision inside the guard, all or none): the ledger clause `Σ grants + request ≤ capacity` for every resource (an exclusive lease counts as the capacity, a live 0.3 lock as the whole resource); for measured resources also the live clause `outside + Σ grants + request + margin ≤ total`, where for memory `outside = max(baseline, used − Σ grants)`, the baseline raised at once when `used − Σ grants` exceeds it and otherwise decaying toward it by EWMA at every sample, never under the outside use measured with no lease on the resource; for loads (cpu, disk, GPU compute) `outside = max(used − Σ grants the reading already saw, 0)` from the fresh reading (later grants count in full), so a lease's past overuse never holds waiters out. For memory the total is physical RAM or the GPU's VRAM and the margin `minFreeRamPercent` or `minFreeVramMiB`; for load the total is the ceiling and the margin 0. Waiters ahead claim their demand when they could run now (judged with the live readings, so a head that measured outside load refuses claims nothing), or once they have waited 5 minutes and the leases are what hold them back (a 0.3 waiter wants its resources whole); an owner holding a pinned tool lease on a resource is exempt from aged claims there. See *Backfill* under Known limits. A refusal names the holders and queues the owner with what it asked; the poll commits a reservation lease (2 minutes) when it fits, and the owner's next command or acquire converts it. On a spinning disk, two jobs that are not both read-heavy count 1.3 × their summed load *(est.)*.
 
 **Idle disk shares** (since 0.4.10). A build may hold 25 units of a disk for an hour and touch it only in the first minutes. So a lease that is **more than 5 minutes old** counts on a **solid-state disk** only with what is still used: all such leases together count the busiest load of the last 3 minutes plus 10 units, each of them at least 5 and at most its grant. Example: six leases hold 89 of 95 units and the disk is idle; they count 30, so 65 are free, and a job admitted into that room counts in full for its first 5 minutes.
@@ -268,6 +274,8 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `waiting.ts` | Queueing, polling, reserving a freed set and waking its owner. |
 | `tool.ts` | The `hardware_lock` tool's actions. |
 | `toolviews.ts` | The tool's input, schema, description, answers and status views. |
+| `waitcall.ts` | One open `wait` call: in line, asleep outside the hook's own time, until the poll hands it its set. |
+| `setwait.ts` | Mutex mode: the tool's take of a set, and its `peek` and `wait`. |
 | `command.ts` | `/hwlock`. |
 | `guard.ts` | The shell guard on Bash and PowerShell calls. |
 | `lifecycle.ts` | Register reset and options, session start and end, turns, the pane's buttons. |
@@ -299,6 +307,7 @@ Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` 
 | `leaseclaim.ts` | Lease mode: a command's lease or the tool lease that covers it; the tool's own lease. |
 | `leaseguard.ts` | Lease mode: the shell guard's path. |
 | `leasetool.ts` | Lease mode: the tool's acquire and release, and `/hwlock break` of leases. |
+| `leasewait.ts` | Lease mode: the tool's `peek` and `wait`. |
 | `leaseviews.ts` | Lease mode: refusals and holders as the texts and answers show them. |
 | `shelljob.ts` | What both shell guard paths share: the job, refusal text and queueing, advisory notes. |
 | `queueclaims.ts` | Lease mode: what waiters ahead claim (servable or aged; a 0.3 waiter wants its resources whole). |
