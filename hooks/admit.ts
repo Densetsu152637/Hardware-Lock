@@ -4,7 +4,7 @@ import { ownerKeyOf } from './logic'
 import type { Layout, Who } from './logic'
 import type { Amount, Lease, Owner, Waiter } from './records'
 import { readWaitersSettled } from './waiterfs'
-import { claimsOf } from './queueclaims'
+import { judgeLedger } from './queueclaims'
 import { resLayout, snapshot } from './lockfs'
 import { holderOf, legacyHolder } from './judge'
 import { v2Of } from './ledgerguard'
@@ -26,6 +26,7 @@ import { busyRule } from './busylive'
 import { barredBy, barredWaiter, busyCaps, isOwners, placeTaken } from './busygate'
 import type { BusyRule } from './busygate'
 import { capacityIn } from './capacity'
+import { countedLeases } from './diskuse'
 import type { Plan, Want } from './plan'
 import type { Capacity } from './capacity'
 import type { Ctx } from './state'
@@ -105,13 +106,13 @@ export const askedOf = (plan: Plan): Record<string, Amount> => {
 }
 
 /** The admission's answer from its serial step. */
-const answerOf = (step: StepResult, plan: Plan, caps: Record<string, Capacity>, ledgerOnly: string[], locks: LockHeld[], claimants: Record<string, Waiter>): AdmitResult => {
+const answerOf = (step: StepResult, plan: Plan, caps: Record<string, Capacity>, ledgerOnly: string[], locks: LockHeld[], claimants: Record<string, Waiter>, counted: (active: readonly Lease[]) => Lease[]): AdmitResult => {
   const asked = askedOf(plan)
   if (step.ok) return { ok: true, name: step.name, lease: step.lease, bridges: step.bridges, ledgerOnly }
   if (step.kind === 'busy') return { ok: false, kind: 'busy', why: step.why, asked }
   if (step.kind === 'locked') return { ok: false, kind: 'refused', short: [], active: [], locks: step.held, caps, asked }
   const active = step.active.map(e => e.lease)
-  return { ok: false, kind: 'refused', short: step.short, active, locks, caps, asked, claimants, fitsWith: isOwners(step.short) ? undefined : fitsWithOf(plan, ledgerUsed(active, caps, locks.map(x => x.id)), caps) }
+  return { ok: false, kind: 'refused', short: step.short, active, locks, caps, asked, claimants, fitsWith: isOwners(step.short) ? undefined : fitsWithOf(plan, ledgerUsed(counted(active), caps, locks.map(x => x.id)), caps) }
 }
 
 /**
@@ -159,14 +160,21 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   // A waiter the owner's switch bars claims nothing: capacity held back for it would idle for as long as the switch is on.
   const ahead = busy ? list.waiters.filter(w => !barredWaiter(busy.sw, w)) : list.waiters
   let claimants: Record<string, Waiter> = {}
+  // An old lease's idle share of a disk counts at what is still used of it (diskuse.ts); every other amount in full.
+  const measured = Object.fromEntries(Object.entries(inputs.live).map(([id, r]) => [id, r.used]))
+  const countAt = (at: number) => ({ use: inputs.use, measured, caps: capsAll, disks: c.s.disks, now: at })
+  let inFull: readonly string[] = []
+  let decidedAt = now
   const decide = (active: readonly Lease[], at: number): Decided => {
     if (inputs.at !== undefined && at - inputs.at > READING_GATE_MS) return { ok: false, stale: true }
     const taken = busy ? placeTaken(ask.who, active, at) : []
     if (taken.length > 0) return { ok: false, short: taken }
-    const used = ledgerUsed(active, caps, old.map(o => o.id))
-    // Only the leases the readings already saw are subtracted from a load's reading; later grants count in full.
-    const sampled = ledgerUsed(active.filter(x => (inputs.leaseIds ?? []).includes(x.leaseId)), caps, [])
-    const claims = claimsOf({ waiters: ahead, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps: capsAll, exempt: ask.exempt ?? [], live: inputs.live, sampled, leases: active })
+    decidedAt = at
+    const { used, sampled, claims, ...judged } = judgeLedger({
+      waiters: ahead, me: ownerKeyOf(ask.who), ids: plan.ids, now, caps: capsAll, exempt: ask.exempt ?? [], live: inputs.live,
+      active, count: countAt(at), sampledIds: inputs.leaseIds ?? [], ledger: { caps, locked: old.map(o => o.id) },
+    })
+    inFull = judged.inFull
     claimants = claims.by
     const d = decideWith(seekPenalized(plan, active, c.s.disks, profiles), { used, claimed: claims.claimed, caps, live: inputs.live, sampled })
     if (!d.fit.ok || !d.req) return { ok: false, short: d.fit.ok ? [] : d.fit.short }
@@ -175,5 +183,5 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   }
   const info: LeaseInfo = { ...ask.info, class: ask.info.class ?? plan.cls }
   const step = await admitStep(c, $, v, { who: ask.who, deadline: ask.deadline, info, bridgeIds, holders, precreated, ...(ask.replaces ? { replaces: ask.replaces } : {}) }, decide)
-  return answerOf(step, plan, caps, inputs.ledgerOnly.filter(id => plan.ids.includes(id)), locks, claimants)
+  return answerOf(step, plan, caps, inputs.ledgerOnly.filter(id => plan.ids.includes(id)), locks, claimants, active => countedLeases(active, { ...countAt(decidedAt), inFull }))
 }

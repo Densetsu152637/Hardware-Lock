@@ -84,13 +84,13 @@ export const parseDiskstats = (text: string, nowMs: number, ids: readonly string
 export const byThroughput = (d: Disk | undefined): boolean => d !== undefined && (d.bus === 'NVMe' || d.media === 'SCM' || /^disk-nvme/.test(d.id))
 
 /** The prior peak of a disk until one is measured. */
-const priorPeak = (d: Disk | undefined): number => (byThroughput(d) ? PRIOR_PEAK.nvme : d?.media === 'SSD' ? PRIOR_PEAK.ssd : PRIOR_PEAK.unknown)
+export const priorPeak = (d: Disk | undefined): number => (byThroughput(d) ? PRIOR_PEAK.nvme : d?.media === 'SSD' ? PRIOR_PEAK.ssd : PRIOR_PEAK.unknown)
 
 /** A peak decayed 1 % per day since it was seen. */
 export const decayedPeak = (p: Peak, now: number): number => p.bps * PEAK_DECAY_PER_DAY ** (Math.max(now - p.at, 0) / DAY_MS)
 
-/** What one disk did between two readings: its load (0-100), bytes/s, and the read share of its bytes. */
-export type DiskDelta = { load: number; bps: number; readShare?: number }
+/** What one disk did between two readings: its load (0-100), its busy share (0-100, also where throughput is the load), bytes/s, and the read share of its bytes. */
+export type DiskDelta = { load: number; busy: number; bps: number; readShare?: number }
 
 /** One disk's delta: busy share (or throughput share of `peak` for NVMe and SCM); undefined when the readings are too close or odd. */
 export const diskDelta = (prev: RawDisk, cur: RawDisk, d: Disk | undefined, peak: number): DiskDelta | undefined => {
@@ -103,7 +103,7 @@ export const diskDelta = (prev: RawDisk, cur: RawDisk, d: Disk | undefined, peak
   if (busyFrac === undefined) return undefined
   const share = byThroughput(d) ? bps / peak : busyFrac
   const total = bytesR + bytesW
-  return { load: Math.min(Math.max(share * PERCENT, 0), PERCENT), bps, ...(total > 0 ? { readShare: bytesR / total } : {}) }
+  return { load: Math.min(Math.max(share * PERCENT, 0), PERCENT), busy: Math.min(Math.max(busyFrac * PERCENT, 0), PERCENT), bps, ...(total > 0 ? { readShare: bytesR / total } : {}) }
 }
 
 /** The loads, read shares and peaks of every disk measured twice: each delta, and each peak raised to the throughput seen. */

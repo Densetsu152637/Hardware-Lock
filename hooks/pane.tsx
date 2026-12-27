@@ -96,9 +96,9 @@ const ownerLine = ({ k }: Draw, o: PaneOwner) => {
   )
 }
 
-/** A lease-mode row's use for people: granted of capacity, and the measured use. */
+/** A lease-mode row's use for people: granted of capacity, what of it counts where that is less, and the measured use. */
 const useOf = (r: PaneRow): string =>
-  r.capacity === undefined ? '' : `  ${r.used ?? 0}/${r.capacity} ${r.unit ?? ''}${r.live !== undefined ? ` · measured ${Math.round(r.live)}` : ''}`
+  r.capacity === undefined ? '' : `  ${r.used ?? 0}/${r.capacity} ${r.unit ?? ''}${r.counted !== undefined && r.counted < (r.used ?? 0) ? ` · ${r.counted} counted` : ''}${r.live !== undefined ? ` · measured ${Math.round(r.live)}` : ''}`
 
 const resourceLine = ({ k }: Draw, r: PaneRow) => {
   const { Text } = k

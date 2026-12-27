@@ -3,6 +3,8 @@ import type { Peak, RawDisks } from './diskload'
 import { nextBaseline, nextFloor } from './ledger'
 import type { LiveReading, Usage } from './ledger'
 import { kindOfId } from './demand'
+import { parseDiskUse } from './diskuse'
+import type { DiskUse } from './diskuse'
 
 // The machine-wide samples file (`v2/samples.json`) and what the live clause reads from it: measured memory per
 // resource, measured load per disk and GPU, the outside baselines, and which probes answered. Pure.
@@ -40,6 +42,8 @@ export type Samples = {
   leaseIds?: string[]
   /** The disks the last host query that answered listed (carried forward): a disk it did not list has no probe. */
   listed?: string[]
+  /** What each disk did over the last minutes (diskuse.ts). A session before 0.4.10 writes the file without it. */
+  diskUse?: DiskUse
 }
 
 const PROBES: readonly string[] = ['cpu', 'ram', 'vram', 'gpu', 'disk']
@@ -106,6 +110,7 @@ export const parseSamples = (text: string): Samples | null => {
       ...(Array.isArray(released) ? { released: released.filter((x): x is string => typeof x === 'string') } : {}),
       ...(Array.isArray(f.get('leaseIds')) ? { leaseIds: strings(f.get('leaseIds')) } : {}),
       ...(Array.isArray(f.get('listed')) ? { listed: strings(f.get('listed')) } : {}),
+      ...(f.has('diskUse') ? { diskUse: parseDiskUse(f.get('diskUse'), rawOf) } : {}),
     }
   } catch { return null }
 }

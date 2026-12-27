@@ -4,10 +4,11 @@ import { STALE_MS } from './logic'
 import type { Who } from './logic'
 import type { Lease, LeaseKind } from './records'
 import { agentNameOf } from './agents'
+import { settleWithin } from './io'
 import { layout } from './lockfs'
 import { tick } from './judge'
 import { v2Of } from './ledgerguard'
-import { writeLeaseRecord } from './leasefs'
+import { noteLeaseUse, writeLeaseRecord } from './leasefs'
 import { admit } from './admit'
 import type { AdmitResult } from './admit'
 import { capacitiesFor } from './machine'
@@ -21,6 +22,9 @@ import type { Ctx, LeaseHold } from './state'
 // Taking leases for this session in lease mode: a command's lease (or the pinned tool lease that covers it), the
 // tool's own lease, and a waiter's reservation. Each takes its own lease: one session's two background builds count
 // twice. A reservation is converted by the owner's next command or acquire, on the lock chain (F8).
+
+/** How long a command waits for the note that it starts inside a lease already its own (one `move`, normally well under this). */
+const NOTE_WAIT_MS = 1_500
 
 /** A command's use of a lease, and whether it is pinned once the command has run (a background job keeps it). */
 export type LeaseClaim = { hold: LeaseHold; pinAfter: boolean }
@@ -91,7 +95,7 @@ async function convert(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKin
   if (!fit) return admitHold(c, $, ask, kind, res)
   const now = await $.clock.now()
   const next: Lease = {
-    ...res.lease, kind, amounts: fit.req.amounts, exclusive: [...fit.req.exclusive], reservedUntil: 0, heartbeatAt: now, hardware: ask.hardware, reason: ask.reason,
+    ...res.lease, kind, amounts: fit.req.amounts, exclusive: [...fit.req.exclusive], reservedUntil: 0, acquiredAt: now, heartbeatAt: now, hardware: ask.hardware, reason: ask.reason,
     class: plan.cls || ask.hardware, ...(fit.jobs !== undefined ? { jobs: fit.jobs } : {}),
   }
   if (await writeLeaseRecord($, v2Of(l), res.name, next) !== 'kept') return admitHold(c, $, ask, kind, res)
@@ -109,7 +113,15 @@ async function convert(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKin
 export function claimLease(c: Ctx, $: EngineInterface, ask: LeaseAsk, run: RunKind): Promise<LeaseClaimResult> {
   return serial(c, async () => {
     const cover = coveringLease(c, ask.who, ask.ids)
-    if (cover) { cover.refs++; return { ok: true, claim: { hold: cover, pinAfter: false }, ledgerOnly: [] } }
+    if (cover) {
+      cover.refs++
+      // Before the command starts: an admission that looks from now on counts the lease's disk share in full again.
+      // The lease is the command's in any case, so it waits for the note only NOTE_WAIT_MS and never past its deadline;
+      // a slow note is finished behind it, and until then the measured load holds the share.
+      const noted = layout(c, $).then(l => noteLeaseUse($, v2Of(l), cover.name, cover.lease, ask.ids)).catch(() => undefined)
+      await settleWithin($, noted, Math.min(NOTE_WAIT_MS, ask.deadline - (await $.clock.now())))
+      return { ok: true, claim: { hold: cover, pinAfter: false }, ledgerOnly: [] }
+    }
     const kind = run === 'background' ? 'background' : 'command'
     const got = (await convert(c, $, ask, kind)) ?? (await admitHold(c, $, ask, kind))
     return got.ok ? { ok: true, claim: { hold: got.hold, pinAfter: run === 'background' }, ledgerOnly: got.ledgerOnly } : got
