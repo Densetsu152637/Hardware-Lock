@@ -180,6 +180,7 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   let decidedAt = now
   let own: OwnShare | undefined
   const decide = (active: readonly Lease[], at: number): Decided => {
+    own = undefined
     if (inputs.at !== undefined && at - inputs.at > READING_GATE_MS) return { ok: false, stale: true }
     const taken = busy ? placeTaken(ask.who, active, at) : []
     if (taken.length > 0) return { ok: false, short: taken }
