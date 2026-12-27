@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.12
+
+- A main loop waiting for more than is left beside its own subagent's lease no longer reserves its whole demand. Seen live: a wait for 23 of 24 cores held everybody behind it up for over two hours while a subagent of the same session held 10. It reserves again once the subagent is done. The same holds for a subagent that waits while its main loop keeps hardware it took with the tool.
+- A wait that its owner has not asked for again for 30 minutes stops reserving room. It keeps its place, its owner is told once, asking again brings the claim back at once, and it is still told when the hardware is free for it. Entries in line carry the new optional fields `askedAt` and `lapseTold`, which older versions ignore; entries without `askedAt` claim as before.
+- A lease on an NVMe disk counts for admission with what the disk really does after 20 seconds instead of 5 minutes. SATA solid-state disks keep the 5 minutes; mechanical, network and unknown disks always count in full. While a waiter of 0.4.10 or 0.4.11 has a claim on the disk, its 5 minutes apply to everybody behind it, so it is not passed for ever.
+- "The hardware lock was busy and could not be checked in time" no longer replaces a refusal that was already judged: a command that did not fit was tried again until its time ran out, and then lost the names of the holders. Older versions keep giving the false answer until their session reloads the plugin.
+
 ## 0.4.11
 
 - Text in quotes, in here-documents and in comments no longer counts as a build or other heavy command, read by each shell's own quoting rules.

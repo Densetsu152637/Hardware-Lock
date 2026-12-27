@@ -59,11 +59,12 @@ export async function leaseRows(c: Ctx, $: EngineInterface, l: Layout, ids: read
     const cap = caps[id], r = s && cap && isFresh(s.at, now) ? liveReading(s, id, boundOf(c, id, cap, s.derived.mem[id])) : undefined
     return r ? [[id, r] as const] : []
   }))
-  const inFull = ids.filter(id => probeOf(id) === 'disk' && judgeLedger({
+  const older = ids.filter(id => probeOf(id) === 'disk').map(id => judgeLedger({
     waiters: busy ? waiters.filter(w => !barredWaiter(busy.sw, w)) : waiters, me: '', ids: [id], now, caps, exempt: [], live, active, count, sampledIds: s?.leaseIds ?? [], ledger: { caps, locked: [] },
-  }).inFull.includes(id))
+  }))
+  const inFull = older.flatMap(j => j.inFull), slowOn = older.flatMap(j => j.slowOn)
   const idle = ledgerUsed(countedLeases(active, count), caps, [])
-  const counting = new Map(countedLeases(active, { ...count, inFull }).map(x => [x.leaseId, x]))
+  const counting = new Map(countedLeases(active, { ...count, inFull, slowOn }).map(x => [x.leaseId, x]))
   const none = new Set<string>()
   for (const id of ids) if (probeOf(id) !== undefined && !capacityIn(caps, id).mutex && (await probeUnavailable(c, $, l, id, s))) none.add(id)
   return new Map(ids.map((id): [string, LeaseRow] => {
@@ -86,7 +87,7 @@ export async function leaseRows(c: Ctx, $: EngineInterface, l: Layout, ids: read
 /** A row's use for people: `8/16 core granted`, what counts of it where that is less, measured use, ledger only, and the over-use warning. */
 export const useText = (r: LeaseRow): string => [
   `${r.used}/${r.capacity} ${r.unit} granted`,
-  r.counted < r.used ? `${r.counted} counted (idle disk shares held over 5 min count at the busiest of the last 3 min, ${Math.round(r.busiest ?? 0)}, plus a margin)` : '',
+  r.counted < r.used ? `${r.counted} counted (idle disk shares count at the busiest of the last 3 min, ${Math.round(r.busiest ?? 0)}, plus a margin)` : '',
   r.olderWaits ? 'idle disk shares count in full while a waiter of a session before 0.4.10 is in line' : '',
   r.measured !== undefined ? `measured ${Math.round(r.measured)} ${r.unit}` : '',
   r.ledgerOnly ? 'ledger only (no probe)' : '',

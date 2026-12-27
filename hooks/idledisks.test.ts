@@ -6,7 +6,7 @@ import { LEASES, guardAs, leaseAs, leasesOn, machineIs, v2Dir } from './leaserig
 import { askFor, disksDo, engineOf, noting, oldLease, pass } from './idlerig'
 import type { DiskWork } from './idlerig'
 import { capacitiesOf } from './capacity'
-import { IDLE_AFTER_MS, IDLE_FLOOR, IDLE_MARGIN, USE_WINDOW_MS, advanceUse, busiestOf, countedLeases, mergeUse } from './diskuse'
+import { IDLE_AFTER_MS, IDLE_FLOOR, IDLE_MARGIN, NVME_IDLE_AFTER_MS, USE_WINDOW_MS, advanceUse, busiestOf, countedLeases, mergeUse } from './diskuse'
 import type { CountInput, DiskUse } from './diskuse'
 import { admit } from './admit'
 import { leaseOf } from './admitcore'
@@ -48,7 +48,7 @@ test('goal 1: six old leases of 89 units on an idle SSD count at their floors; a
   expect(sumOn(counted, 'disk-0')).toBe(6 * IDLE_FLOOR)
   expect(sumOn(counted, 'cpu')).toBe(6)
   expect(counted.every(l => (l.amounts['disk-0'] ?? 0) >= IDLE_FLOOR)).toBe(true)
-  const young = held('young', { 'disk-0': 25 }, IDLE_AFTER_MS)
+  const young = held('young', { 'disk-0': 25 }, NVME_IDLE_AFTER_MS)
   expect(sumOn(countedLeases([...seen(), young], input()), 'disk-0')).toBe(6 * IDLE_FLOOR + 25)
   // A grant under the floor counts as it is, never more.
   expect(sumOn(countedLeases([held('small', { 'disk-0': 2 }, 20 * MIN), held('big', { 'disk-0': 80 }, 20 * MIN)], input()), 'disk-0')).toBe(IDLE_MARGIN)
@@ -313,6 +313,31 @@ test('goal 8: the evidence survives the file, and a damaged one is no evidence',
   expect(USE_WINDOW_MS < IDLE_AFTER_MS).toBe(true)
 })
 
+test('0.4.12: an NVMe lease counts by measured use after 20 seconds; every other disk keeps its rule', () => {
+  const four = (heldMs: number) => [1, 2, 3, 4].map(i => held(`n${i}`, { 'disk-0': 20 }, heldMs))
+  const on = (more: object, heldMs: number, load = 0) => sumOn(countedLeases(four(heldMs), input({ disks: [{ ...SSD, ...more }], use: evidence('disk-0', [...QUIET, load]) })), 'disk-0')
+  expect(on({}, NVME_IDLE_AFTER_MS)).toBe(80)
+  expect(on({}, NVME_IDLE_AFTER_MS + 1)).toBe(4 * IDLE_FLOOR)
+  // A disk that is really saturated still counts in full.
+  expect(on({}, NVME_IDLE_AFTER_MS + 1, 90)).toBe(80)
+  expect(on({ bus: 'SATA' }, IDLE_AFTER_MS)).toBe(80)
+  expect(on({ bus: 'SATA' }, IDLE_AFTER_MS + 1)).toBe(4 * IDLE_FLOOR)
+  for (const more of [{ media: 'HDD', bus: 'SATA' }, { media: 'Unspecified', bus: undefined }, { media: 'HDD', bus: 'NVMe' }]) expect(on(more, 60 * MIN)).toBe(80)
+  // A disk nobody detected (a network drive, say).
+  expect(sumOn(countedLeases(four(60 * MIN), input({ disks: [] })), 'disk-0')).toBe(80)
+})
+
+test('0.4.12: behind a waiter of 0.4.10 or 0.4.11 with a claim, an NVMe disk keeps that version\'s 5 minutes', () => {
+  const active = [1, 2, 3].map(i => held(`n${i}`, { 'disk-0': 25 }, 2 * MIN))
+  const judged = (waiter: Partial<Waiter>) => judgeLedger({
+    waiters: [{ ...waiterOf('waits', NOW - 6 * MIN, 40, NOW, true), ...waiter }], me: 'me', ids: ['disk-0'], now: NOW, caps: CAPS, exempt: [],
+    active, count: input(), sampledIds: [], ledger: { caps: CAPS, locked: [] },
+  })
+  expect(judged({}).used['disk-0']).toBe(75)
+  expect(judged({ askedAt: NOW }).used['disk-0']).toBe(3 * IDLE_FLOOR)
+  expect(judged({ registeredAt: NOW - MIN }).used['disk-0']).toBe(3 * IDLE_FLOOR)
+})
+
 /** A waiter for `n` units of disk-0 in line since `at`. */
 const waiterOf = (id: string, at: number, n: number, now: number, isNew: boolean): Waiter =>
   ({ sessionId: id, agentId: '', hardware: 'job', reason: '', resources: ['disk-0'], registeredAt: at, heartbeatAt: now, amounts: { 'disk-0': n }, ...(isNew ? { idleShares: true } : {}) })
@@ -408,11 +433,12 @@ test('goal 1: a build that starts inside an old tool lease counts in full again 
   expect((await askFor($, w, { 'disk-0': 40 }, 'other')).acquired).toBe(false)
   await lock($, { action: 'release', agentId: 'other' })
   // The lease's own record keeps its published fields, also after a heartbeat.
-  await pass(w, 1 * MIN)
+  await pass(w, 10_000)
   const mine = leasesOn(w).find(l => l.lease.sessionId === SID)
   expect(mine?.lease.usedAt).toBeUndefined()
   expect(await counted()).toBe(60)
-  await pass(w, 5 * MIN)
+  // On this NVMe disk 20 seconds after the build's start are enough.
+  await pass(w, 40_000)
   expect(await counted()).toBe(1 + IDLE_MARGIN)
   // A note that cannot be read is no proof of anything: in full.
   w.files.set(`${v2Dir(w)}/leases/${mine?.name}/used.json`, 'x')
