@@ -257,7 +257,7 @@ test('lapse: a notice the owner\'s switch held back is still given after a reloa
   leaseAs(w, 'rival', { cpu: 6 })
   waiterAs(w, SID, { cpu: 20 }, 141 * MIN)
   const file = `${w.waiters}/${SID}.json`
-  w.files.set(file, JSON.stringify({ ...JSON.parse(w.files.get(file) ?? '{}'), askedAt: w.clock.now() - 40 * MIN }))
+  w.files.set(file, JSON.stringify({ ...JSON.parse(w.files.get(file) ?? '{}'), jobs: 20, askedAt: w.clock.now() - 40 * MIN }))
   const busy = (isOn: boolean) => w.files.set(`${w.root}/owner-busy.json`, JSON.stringify({ v: 1, on: isOn, since: w.clock.now(), cores: 4, gpuBlocked: true }))
   busy(true)
   await $.session.start({ source: 'resume', cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
