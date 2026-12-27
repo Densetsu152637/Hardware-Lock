@@ -19,7 +19,7 @@ import { EXTERNAL_PREFIX, removeExternal } from './external'
 import { removeLeaseDir, scanLeases } from './leasefs'
 import { heldViewsOf } from './leaseviews'
 import { askedOf } from './admit'
-import { planOf } from './plan'
+import { planOf, wholeLoads } from './plan'
 import { leaveQueueFor, leaveQueueOnRelease, queueWithin, stopPollIfIdle } from './waiting'
 import { GO_ON_OR_WAIT, answer, heldAnswer } from './toolviews'
 import type { ToolAnswer, ToolInput } from './toolviews'
@@ -71,7 +71,7 @@ export async function leaseRequestOf(c: Ctx, $: EngineInterface, input: ToolInpu
   const checked = checkAmounts(input.amounts, id => known.has(id), id => capacityIn(caps, id).cap)
   if (!checked.ok) return { ok: false, answer: answer({ acquired: false, error: checked.error, resources: validIds(c) }) }
   const all = [...new Set([...ids, ...Object.keys(checked.amounts)])].sort()
-  return { ok: true, req: { l, caps, ids: all, want: { kind: 'tool', amounts: checked.amounts, exclusive: input.exclusive === true, shares: c.cfg.shares } } }
+  return { ok: true, req: { l, caps, ids: all, want: { kind: 'tool', amounts: wholeLoads(checked.amounts, caps), exclusive: input.exclusive === true, shares: c.cfg.shares } } }
 }
 
 /** Tries once, within `ms`, to take the tool's lease for a request (for a `wait`: handed to its `call`); with what a waiter for it asks of each resource. */
