@@ -97,7 +97,7 @@ export const BUILTIN_RULES: readonly Rule[] = [
   R(String.raw`\bcmake\s+--build\b`, ['cpu', 'disk'], 'cmake --build', 'build'),
   R(String.raw`\bgo\s+test\s+\./\.\.\.`, ['cpu', 'disk'], 'go test ./...', 'build'),
   // test runners whose plain form is the whole suite; one named test file is free
-  ...RUNNERS.map((t): Rule => ({ ...R(t.pattern, ['cpu', 'disk'], t.label, 'build'), free: t.free })),
+  ...RUNNERS.map((t): Rule => ({ ...R(t.pattern, ['cpu', 'ram', 'disk'], t.label, 'build'), free: t.free })),
 ]
 
 const TOKENS = new Set<string>([...BASE_RESOURCES, 'disk'])

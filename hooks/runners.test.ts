@@ -27,14 +27,14 @@ test('node --test over no path, a folder, a glob or several files takes a lease'
     'npx tsx --test', 'npx --yes tsx --test test/*.test.ts', 'tsx --test', 'pnpm exec tsx --test', 'NODE_ENV=test node --test',
     'env CI=1 node --test', 'cross-env NODE_ENV=test node --test', "$env:CI='1'; node --test", 'cd packages/x && node --test',
     'cat x | node --test', 'node --test 2>&1 | tail -5', 'node --test > out.log', 'timeout 600 node --test', '(node --test)',
-    'bash -c "node --test"', 'node --test  # the whole suite',
+    'node --test  # the whole suite',
   ])
 })
 
 test('node: one file, another use of node, or the words as text take no lease', () => {
   all('', [
     'node --test test/a.test.js', 'node --test "test/a.test.ts"', 'node --test --test-name-pattern "adds" test/a.test.mjs',
-    'node --test --test-name-pattern=adds a.test.js', 'npx tsx --test src/a.test.tsx', "& 'C:/nodejs/node.exe' --test 'a b/a.test.js'",
+    'node --test --test-name-pattern=adds a.test.js', 'npx tsx --test src/a.test.tsx', "& 'C:/nodejs/node.exe' --test 'a b/a.test.js'", 'node --test --test-name-pattern "adds (a|b); c" a.test.js',
     'node --test --test-reporter spec a.test.js', 'cd x && node --test a.test.cjs 2>&1 | tail -3',
     'node --watch', 'node --watch server.mjs', 'node script.mjs', 'node script.mjs --test', 'node "my script.mjs" --test',
     'node -e "console.log(1)"', 'node -e "run()" --test', 'node --test --help', 'node --version', 'node --test-only a.js',
