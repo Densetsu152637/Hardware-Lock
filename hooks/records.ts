@@ -51,6 +51,8 @@ export type Waiter = {
   idleShares?: boolean
   /** Written by 0.4.12 and later: when its owner last asked for it. Too long ago and it claims nothing (CLAIM_LAPSE_MS); without it, its session counts every idle disk share after 5 minutes only. */
   askedAt?: number
+  /** Its owner was told that it claims nothing any more, so a reloaded session does not say it again. */
+  lapseTold?: boolean
 }
 
 /** How a lease is used: by one command, kept for a background command, taken with the tool, or reserved for a waiter. */
@@ -176,6 +178,7 @@ export const parseWaiter = (text: string): Waiter | null => {
     ...(num(w.get('jobs')) ? { jobs: Number(w.get('jobs')) } : {}),
     ...(w.get('idleShares') === true ? { idleShares: true } : {}),
     ...(num(w.get('askedAt')) ? { askedAt: Number(w.get('askedAt')) } : {}),
+    ...(w.get('lapseTold') === true ? { lapseTold: true } : {}),
   }
 }
 

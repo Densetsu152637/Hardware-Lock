@@ -20,7 +20,8 @@ import type { LiveReading, Request, Usage } from './ledger'
 // AGING_MS, the bound on how long backfill can delay it); (2) an aged waiter that would not fit even with every lease
 // gone (measured outside load alone refuses it): nothing the others release helps it, so they run meanwhile; (3) an
 // aged waiter that would not fit even with every lease gone but its owner's own (it may be waiting for its own lease,
-// and a claim would block others for nothing; a main loop's are those of its whole session, subagents included). Owners holding an unrelated lease are still reserved for;
+// and a claim would block others for nothing; a main loop's are those of its whole session,
+// subagents included, and a subagent's include its main loop's tool leases). Owners holding an unrelated lease are still reserved for;
 // (4) an aged waiter that cannot run now and that its owner has not asked for again for CLAIM_LAPSE_MS.
 // Residual risk: a lease running above its grant (a build ignoring -j) shows as outside load, so while such leases keep
 // cycling an aged head may fail the check and not be reserved for; the same overuse also limits the backfilled jobs.
@@ -63,8 +64,13 @@ export type ClaimsInput = {
 const ownedBy = (l: Lease, key: string): boolean =>
   ownerKeyOf(l) === key || (l.shared && l.agentId === '' && key.startsWith(`${l.sessionId}.`))
 
-/** Whether waiter `key` cannot wait `l` out: it owns it, or is the main loop of the session whose subagent holds it (that subagent is its own work, and it may be waiting for it). */
-const holdsBack = (l: Lease, key: string): boolean => ownedBy(l, key) || l.sessionId === key
+/**
+ * Whether waiter `key` cannot wait `l` out: it owns it; or it is the main loop of the session whose subagent holds it
+ * (that subagent is its own work, and it may be waiting for it); or it is a subagent and its main loop took it with the
+ * tool, shared or not (kept until released, often while it waits for that subagent). A command's lease ends by itself.
+ */
+const holdsBack = (l: Lease, key: string): boolean =>
+  ownedBy(l, key) || l.sessionId === key || (l.agentId === '' && l.kind === 'tool' && key.startsWith(`${l.sessionId}.`))
 
 /** The readings as they would stand with every lease gone: the outside use they show, with no grants under it. */
 const drainedLive = (live: Readonly<Record<string, LiveReading>>, used: Readonly<Usage>, sampled: Readonly<Usage>, own: Readonly<Usage>, ownSampled: Readonly<Usage>): Record<string, LiveReading> =>

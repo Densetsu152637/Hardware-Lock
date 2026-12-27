@@ -174,6 +174,19 @@ test('claims: a main loop that cannot be served while its own subagent holds the
   expect(claimsOf(input([head({ cpu: 23 }, 141 * MIN)], { cpu: 5 }, { leases: [lease('other', '', 5)] })).claimed).toEqual({ cpu: 23 })
 })
 
+test('claims: a subagent that cannot be served while its main loop keeps a tool lease claims nothing', () => {
+  const lease = (kind: string, agentId = '', sessionId = 'big') => ({ sessionId, agentId, kind, amounts: { cpu: 10 }, exclusive: [], shared: false }) as never
+  const sub = (cpu: number): Waiter => ({ ...head({ cpu }, 141 * MIN), agentId: 'a1' })
+  const waits = (cpu: number, l: never) => claimsOf(input([sub(cpu)], { cpu: 15 }, { leases: [l] })).claimed
+  expect(waits(23, lease('tool'))).toEqual({})
+  // Beside those 10 cores it can be served once the others drain, so it claims.
+  expect(waits(14, lease('tool'))).toEqual({ cpu: 14 })
+  // These end without it: its main loop's command, a sibling's lease, another session's.
+  expect(waits(23, lease('command'))).toEqual({ cpu: 23 })
+  expect(waits(23, lease('tool', 'a2'))).toEqual({ cpu: 23 })
+  expect(waits(23, lease('tool', '', 'other'))).toEqual({ cpu: 23 })
+})
+
 test('claims: an aged head nobody has asked for again stops claiming, unless it can run now', () => {
   const asked = (ago: number, cpu = 20): Waiter => ({ ...head({ cpu }, 141 * MIN), askedAt: NOW - ago })
   expect(claimsOf(input([asked(CLAIM_LAPSE_MS)], { cpu: 6 })).claimed).toEqual({ cpu: 20 })
@@ -229,10 +242,30 @@ test('lapse: a session that is reloaded keeps the time it last asked and is not 
   waiterAs(w, SID, { cpu: 20 }, 141 * MIN)
   const file = `${w.waiters}/${SID}.json`
   const askedAt = w.clock.now() - 40 * MIN
-  w.files.set(file, JSON.stringify({ ...JSON.parse(w.files.get(file) ?? '{}'), askedAt }))
+  w.files.set(file, JSON.stringify({ ...JSON.parse(w.files.get(file) ?? '{}'), askedAt, lapseTold: true }))
   await $.session.start({ source: 'resume', cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
   await pass(w, 40_000)
-  expect(waiterFile(w, SID)).toMatchObject({ askedAt, idleShares: true })
+  expect(waiterFile(w, SID)).toMatchObject({ askedAt, idleShares: true, lapseTold: true })
   expect(w.submitted).toEqual([])
   expect((await ask($, w, { cpu: 4 }, 4_000)).acquired).toBe(true)
+})
+
+test('lapse: a notice the owner\'s switch held back is still given after a reload, once the switch is off', LONG, async ($, on) => {
+  shell(on)
+  const w = await rig($, on, { start: false })
+  machineIs(w, 24, 65_536, 8_192, 2)
+  leaseAs(w, 'rival', { cpu: 6 })
+  waiterAs(w, SID, { cpu: 20 }, 141 * MIN)
+  const file = `${w.waiters}/${SID}.json`
+  w.files.set(file, JSON.stringify({ ...JSON.parse(w.files.get(file) ?? '{}'), askedAt: w.clock.now() - 40 * MIN }))
+  const busy = (isOn: boolean) => w.files.set(`${w.root}/owner-busy.json`, JSON.stringify({ v: 1, on: isOn, since: w.clock.now(), cores: 4, gpuBlocked: true }))
+  busy(true)
+  await $.session.start({ source: 'resume', cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await pass(w, 40_000)
+  expect(w.submitted).toEqual([])
+  expect(waiterFile(w, SID)?.lapseTold).toBeUndefined()
+  busy(false)
+  await pass(w, 60_000)
+  expect(w.submitted.filter(t => t.includes('nothing was asked for it for 30 minutes'))).toHaveLength(1)
+  expect(waiterFile(w, SID)).toMatchObject({ lapseTold: true })
 })
