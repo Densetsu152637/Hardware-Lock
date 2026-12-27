@@ -73,10 +73,36 @@ test('cpu follows the worker flag, else the runner default; memory and disk are 
   expect(cpu('deno test --parallel')).toBe(16)
   expect(of('node --test').demands[0]?.terms).toMatchObject({ ram: { kind: 'fixed', n: 2048 }, disk: { kind: 'fixed', n: 20 } })
   expect(of('node --test')).toMatchObject({ resources: ['cpu', 'ram'], wantsDisk: true, buildOnly: true })
-  expect(countFlag(of('node --test').demands, 4)).toBe('--test-concurrency=4')
+  expect(countFlag(of('node --test').demands, 4)).toBe('node --test --test-concurrency=4 <files>, the flag before the files')
   expect(countFlag(of('cargo build').demands, 4)).toBe('-j 4')
   expect(countFlag(of('deno test').demands, 4)).toBeUndefined()
   expect(classify('node --test', RULES, { builds: false }).labels).toEqual([])
+})
+
+test('node reads its flags only before the first file', () => {
+  expect(cpu('node --test tests/ --test-concurrency=4')).toBe(15)
+  expect(cpu('node --test tests/ --test-concurrency 4')).toBe(15)
+  expect(cpu('node --test a.test.js b.test.js --test-isolation=none')).toBe(15)
+  expect(cpu('node --test -- --test-concurrency=4')).toBe(15)
+  expect(cpu('node --test --test-reporter spec --test-concurrency 4 tests/')).toBe(4)
+  expect(cpu('node --test > out.log --test-concurrency=4')).toBe(4)
+  // The other runners take their flags anywhere.
+  expect(cpu('jest src/ --maxWorkers=2')).toBe(2)
+  expect(cpu('vitest run src/ --maxWorkers 2')).toBe(2)
+  expect(cpu('npx playwright test tests/ --workers=2')).toBe(2)
+  expect(cpu('deno test tests/ --parallel')).toBe(16)
+})
+
+test('one file over a continued line or a loop is one file', () => {
+  all('', [
+    'node --test \\\n  test/a.test.js', 'node --test --test-name-pattern adds \\\n  test/a.test.js', "node --test `\n test/a.test.js",
+    'for f in test/*.test.js; do node --test "$f"; done', 'for f in a.test.js b.test.js; do node --test "${f}" || exit 1; done',
+    'for f in $(ls test/*.test.ts)\ndo\n  npx tsx --test $f\ndone', 'node --test "$ROOT/a.test.js"',
+  ])
+  all('node --test', [
+    'node --test \\\n  test/', 'cd C:\\x\\\nnode --test', 'node --test "$f"', 'for d in packages/*/; do node --test "$d"; done',
+  ])
+  expect(cpu('node --test --test-concurrency=3 \\\n  test/')).toBe(3)
 })
 
 test('a refused node --test is told a concurrency that fits', LEASES, async ($, on) => {
@@ -85,6 +111,6 @@ test('a refused node --test is told a concurrency that fits', LEASES, async ($, 
   machineIs(w, 16, 32_768, 2_048)
   leaseAs(w, 'other', { cpu: 12 })
   const got = await bashLater($, w, 'node --test')
-  expect(got.deny).toContain('for example --test-concurrency=4)')
+  expect(got.deny).toContain('for example node --test --test-concurrency=4 <files>, the flag before the files)')
   expect(seen.ran).toEqual([])
 })

@@ -17,14 +17,14 @@ export type Rule = {
   /** A command of this rule that also matches this (listing, dry run, help) needs nothing. */
   unless?: string
   /** Says which matches of this rule are one test file or no test run at all: they need nothing. */
-  free?: (segment: string) => boolean
+  free?: (segment: string, text: string) => boolean
   /** A user rule's demand in lease mode: an amount per resource kind; its other resources are taken whole. */
   demand?: Record<string, Amount>
   /** A user rule (resourcePatterns): its demand is its own, not a built-in prior. */
   isUser?: boolean
 }
 /** `re` has the g flag: it is matched with matchAll, which works on a copy and leaves this one untouched. */
-type Compiled = { re: RegExp; resources: string[]; label: string; kind?: 'build'; unless?: RegExp; free?: (segment: string) => boolean; demand?: Record<string, Amount>; isUser: boolean }
+type Compiled = { re: RegExp; resources: string[]; label: string; kind?: 'build'; unless?: RegExp; free?: (segment: string, text: string) => boolean; demand?: Record<string, Amount>; isUser: boolean }
 
 const R = (pattern: string, resources: string[], label: string, kind?: 'build', unless?: string): Rule => ({ pattern, resources, label, kind, unless })
 
@@ -179,7 +179,7 @@ const segmentAt = (text: string, index: number, matched: string): string => {
 const realMatch = (text: string, r: Compiled): string | null => {
   for (const m of text.matchAll(r.re)) {
     const segment = segmentAt(text, m.index, m[0])
-    if (!NOOP.test(segment) && !(r.unless && r.unless.test(segment)) && !r.free?.(segment)) return segment
+    if (!NOOP.test(segment) && !(r.unless && r.unless.test(segment)) && !r.free?.(segment, text)) return segment
   }
   return null
 }
@@ -196,9 +196,12 @@ const withGpu = <R extends { label: string; resources: string[]; isUser: boolean
 /** What a command needs, from its text with prose removed (quoted words, heredoc bodies and the like never count). `options.builds` false skips build rules. */
 export const classify = (command: string, rules: Rules, options: { builds: boolean }): Classified => {
   const text = stripProse(command)
+  // A test runner's arguments go on past a continued line. Only a `\` or backtick after a space continues one: a
+  // Windows folder ends in a `\` too.
+  const joined = text.replace(/(?<=\s)[\\`]\n/g, ' ')
   const hits = [
     ...rules.compiled.flatMap(r => {
-      const segment = r.kind !== 'build' || options.builds ? realMatch(text, r) : null
+      const segment = r.kind !== 'build' || options.builds ? realMatch(r.free ? joined : text, r) : null
       return segment === null ? [] : [{ r, segment }]
     }),
     ...(options.builds ? testBinaryRuns(text, command).map(segment => ({ r: TEST_BINARY, segment })) : []),

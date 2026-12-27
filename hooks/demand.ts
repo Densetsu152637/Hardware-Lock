@@ -236,5 +236,7 @@ export const countFlag = (demands: readonly RuleDemand[], k: number): string | u
   const cls = demands.find(d => d.jobs)?.cls
   if (cls === 'deno test') return undefined
   const flag = cls === undefined ? undefined : WORKER_FLAGS[cls]
-  return flag === undefined ? `-j ${k}` : `${flag}${k}`
+  if (flag === undefined) return `-j ${k}`
+  // Node ignores the flag after a file.
+  return cls === 'node test' ? `node --test ${flag}${k} <files>, the flag before the files` : `${flag}${k}`
 }

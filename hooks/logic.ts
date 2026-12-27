@@ -218,7 +218,7 @@ export const stripProse = (command: string): string => {
     const context = out.slice(-QUOTE_CONTEXT)
     if (QUOTE_RUNS[0]?.test(context)) out += inner.replace(/\s+/g, '_') // a path with spaces stays one word
     // A test runner's quoted argument, kept as one word with nothing in it that would start a command of its own.
-    else if (!/\$\(|`/.test(inner) && RUNNER_CONTEXT.test(context)) out += inner.replace(/[^\w.\\/:*?[\]{},=@+-]+/g, '_')
+    else if (!/\$\(|`/.test(inner) && RUNNER_CONTEXT.test(context)) out += inner.replace(/[^\w.\\/:*?[\]{},=@+$-]+/g, '_')
     else if (QUOTE_RUNS.slice(1).some(r => r.test(context))) out += inner
     else if (c === '"' && /\$\(|`/.test(inner)) out += substitutions(inner) ?? inner
     else if (TEST_WORD.test(inner) && TEST_CONTEXT.test(context)) out += inner.replace(/\s+/g, '_')

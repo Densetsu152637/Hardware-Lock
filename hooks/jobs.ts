@@ -1,5 +1,7 @@
 // The parallelism a build command asks for, read from its own flags. Pure.
 
+import { nodeOptions } from './runners'
+
 /** How a command gave its parallelism: a number, all cores, all cores but N (cargo's `-j -N`), or not at all. */
 export type JobsAsk = { kind: 'given'; j: number } | { kind: 'all' } | { kind: 'minus'; n: number } | { kind: 'default' }
 
@@ -81,8 +83,11 @@ const pytestJobs = (s: string): JobsAsk => firstOf(s, [
 /** go test: `-p N`. */
 const goJobs = (s: string): JobsAsk => firstOf(s, [[/(?:^|\s)-p(?:=|\s+)(\d+)(?=\s|$)/, given]])
 
-/** node --test: `--test-concurrency=N`; `--test-isolation=none` runs every file in the one process. */
-const nodeJobs = (s: string): JobsAsk => firstOf(s, [
+/**
+ * node --test: `--test-concurrency=N`; `--test-isolation=none` runs every file in the one process. Node ignores a flag
+ * that stands after a file, so only those before the first one are read.
+ */
+const nodeJobs = (s: string): JobsAsk => firstOf(nodeOptions(s), [
   [/(?:^|\s)--(?:experimental-)?test-isolation(?:=|\s+)none(?=\s|$)/, () => ({ kind: 'given', j: 1 })],
   [/(?:^|\s)--test-concurrency(?:=|\s+)(\d+)(?=\s|$)/, given],
 ])
