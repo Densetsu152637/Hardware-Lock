@@ -7,7 +7,7 @@ import { agentNameOf } from './agents'
 import { layout } from './lockfs'
 import { tick } from './judge'
 import { v2Of } from './ledgerguard'
-import { writeLeaseRecord } from './leasefs'
+import { noteLeaseUse, writeLeaseRecord } from './leasefs'
 import { admit } from './admit'
 import type { AdmitResult } from './admit'
 import { capacitiesFor } from './machine'
@@ -91,7 +91,7 @@ async function convert(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKin
   if (!fit) return admitHold(c, $, ask, kind, res)
   const now = await $.clock.now()
   const next: Lease = {
-    ...res.lease, kind, amounts: fit.req.amounts, exclusive: [...fit.req.exclusive], reservedUntil: 0, heartbeatAt: now, hardware: ask.hardware, reason: ask.reason,
+    ...res.lease, kind, amounts: fit.req.amounts, exclusive: [...fit.req.exclusive], reservedUntil: 0, acquiredAt: now, heartbeatAt: now, hardware: ask.hardware, reason: ask.reason,
     class: plan.cls || ask.hardware, ...(fit.jobs !== undefined ? { jobs: fit.jobs } : {}),
   }
   if (await writeLeaseRecord($, v2Of(l), res.name, next) !== 'kept') return admitHold(c, $, ask, kind, res)
@@ -109,7 +109,13 @@ async function convert(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKin
 export function claimLease(c: Ctx, $: EngineInterface, ask: LeaseAsk, run: RunKind): Promise<LeaseClaimResult> {
   return serial(c, async () => {
     const cover = coveringLease(c, ask.who, ask.ids)
-    if (cover) { cover.refs++; return { ok: true, claim: { hold: cover, pinAfter: false }, ledgerOnly: [] } }
+    if (cover) {
+      cover.refs++
+      // Before the command starts: an admission that looks from now on counts the lease's disk share in full again.
+      // Best effort: the lease is the command's in any case, and a share not noted is still held by the measured load.
+      await layout(c, $).then(l => noteLeaseUse($, v2Of(l), cover.name, cover.lease, ask.ids)).catch(() => undefined)
+      return { ok: true, claim: { hold: cover, pinAfter: false }, ledgerOnly: [] }
+    }
     const kind = run === 'background' ? 'background' : 'command'
     const got = (await convert(c, $, ask, kind)) ?? (await admitHold(c, $, ask, kind))
     return got.ok ? { ok: true, claim: { hold: got.hold, pinAfter: run === 'background' }, ledgerOnly: got.ledgerOnly } : got

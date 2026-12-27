@@ -13,7 +13,7 @@ import { scanLeases } from './leasefs'
 import type { V2 } from './ledgerguard'
 import { READ_SAMPLE_WINDOWS, diskLoads, parseDiskstats, parseWindowsSample } from './diskload'
 import type { RawDisks } from './diskload'
-import { advanceUse, newestUse } from './diskuse'
+import { advanceUse, mergeUse } from './diskuse'
 import type { DiskUse } from './diskuse'
 import { externalUsage, withoutExternal } from './external'
 import { baselinesAfter, floorsAfter, isFresh, liveReading, parseSamples, probeOf } from './samples'
@@ -39,11 +39,11 @@ export async function readSamples($: EngineInterface, v: V2): Promise<Samples | 
 }
 
 /**
- * What each disk did lately, up to sample `s`: the file's record or this session's, whichever was read last, moved on by
- * the sample's own counters. An older version writes the file without the record; the counters it writes are cumulative,
+ * What each disk did lately, up to sample `s`: the file's record and this session's joined, moved on by the sample's own
+ * counters. An older version writes the file without the record; the counters it writes are cumulative,
  * so its samples still carry the record on.
  */
-export const diskUseOf = (c: Ctx, s: Samples): DiskUse => (c.s.diskUse = advanceUse(newestUse(c.s.diskUse, s.diskUse ?? {}), s, c.s.disks))
+export const diskUseOf = (c: Ctx, s: Samples): DiskUse => (c.s.diskUse = advanceUse(mergeUse(c.s.diskUse, s.diskUse ?? {}, c.s.disks, s.peaks), s, c.s.disks))
 
 /** What the host measured: RAM, busy cores, and the raw disk counters. */
 type Host = { mem?: Memory; busyCores?: number; disks: RawDisks; /** The disks the host query listed, when it answered and parsed. */ listed?: string[]; /** Linux: /proc/stat now. */ jiffies?: Jiffies }
@@ -179,7 +179,7 @@ export type LiveInputs = {
 }
 
 /** The live clause's total and margin of a measured resource. */
-const boundOf = (c: Ctx, id: string, cap: Capacity, mem: Memory | undefined) => {
+export const boundOf = (c: Ctx, id: string, cap: Capacity, mem: Memory | undefined) => {
   const kind = probeOf(id)
   if (kind === 'ram') { const total = mem?.total ?? cap.total ?? cap.cap; return { total, margin: (total * c.cfg.th.minFreeRamPercent) / PERCENT } }
   if (kind === 'vram') return { total: mem?.total ?? cap.total ?? cap.cap, margin: c.cfg.th.minFreeVramMiB }

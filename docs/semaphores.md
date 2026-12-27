@@ -568,7 +568,7 @@ both shares; the live clause keeps the throughput share.
 
 `diskuse.ts` maps the active leases to what an admission counts, and the ledger, the claims, the reservation check and
 the poll's pre-check all work on that. The lease records are never changed. For the leases on one solid-state disk that are
-older than `IDLE_AFTER_MS` (5 min), of kind command, background or tool, and not the whole disk:
+older than `IDLE_AFTER_MS` (5 min, from the later of `acquiredAt` and `used.json`), of kind command, background or tool, and not the whole disk:
 `Σ counted = min(Σ grants, max(Σ min(grant, 5), max(busiest span, reading) + 10))`, spread over them in proportion to their
 grants above the floor. The counters cannot say whose use it is, so young leases' and outside use is charged to the old
 ones as well; that errs on the strict side.
@@ -585,7 +585,22 @@ once overload it until some end. Alternatives rejected: shrinking the lease reco
 and breaks older readers), a decay by age alone (no evidence), attributing use per process (no such counter without a
 driver or administrator rights).
 
-Older sessions: see "Older sessions on the same lock folder" in the README.
+A lease and its job do not always start together: a build may start in a tool lease that has stood idle for long. So a
+command that needs a disk and joins such a lease writes `used.json` into the lease's directory before it runs, and the age
+counts from there. It is a file of its own because the published lease schema is closed: a new field would need a new
+record version, which older sessions could not read at all. A note that exists but cannot be read counts as new. A reservation that a
+command converts gets the time of the conversion as its `acquiredAt`.
+
+Two records of the evidence are joined, not chosen between: the one that reaches back further is moved on by the later
+one's counters (at most 30 s apart, the counters sound), and a burst the later one saw meanwhile is kept. Otherwise the
+first, empty record of each session that starts would switch the rule off for everybody for 3 minutes.
+
+Older sessions (0.4.0 to 0.4.9) judge by the full grants alone. Admitting others into idle shares keeps that sum high, so
+an older waiter, even an aged one at the head, was passed without limit (simulated: 72 jobs in four hours, never served;
+before, served after 8 minutes). `judgeLedger` therefore first works out the claims by the full grants; each disk on which
+a waiter without the `idleShares` mark has a claim there counts in full for everybody behind it. That is the old rule for
+exactly those askers. The wait is bounded by the jobs admitted before the claim began. A waiter that has none yet (under
+5 minutes in line and not fitting) may be passed, also as before.
 
 ### 0.4.3: RAM leases sized at the peak
 

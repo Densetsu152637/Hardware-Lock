@@ -6,14 +6,16 @@ import { LEASES, guardAs, leaseAs, leasesOn, machineIs, v2Dir } from './leaserig
 import { askFor, disksDo, engineOf, noting, oldLease, pass } from './idlerig'
 import type { DiskWork } from './idlerig'
 import { capacitiesOf } from './capacity'
-import { IDLE_AFTER_MS, IDLE_FLOOR, IDLE_MARGIN, USE_WINDOW_MS, advanceUse, busiestOf, countedLeases, newestUse } from './diskuse'
+import { IDLE_AFTER_MS, IDLE_FLOOR, IDLE_MARGIN, USE_WINDOW_MS, advanceUse, busiestOf, countedLeases, mergeUse } from './diskuse'
 import type { CountInput, DiskUse } from './diskuse'
 import { admit } from './admit'
 import { leaseOf } from './admitcore'
+import { claimsOf, judgeLedger, waiterRequest } from './queueclaims'
+import { fits, ledgerUsed } from './ledger'
 import { layout } from './lockfs'
 import { detectDisks } from './probes'
 import { newCtx } from './state'
-import type { Lease } from './records'
+import type { Lease, Waiter } from './records'
 import { parseSamples } from './samples'
 
 // 0.4.10: a disk lease held for more than five minutes counts for admission only with what the disk was measured to do
@@ -259,10 +261,10 @@ test('goal 5: two sessions decide at the same moment on the same room: the guard
 })
 
 /** Another session's waiter for `n` units of disk-0 since `forMs`. */
-const waits = (w: World, id: string, forMs: number, n: number): void => {
+const waits = (w: World, id: string, forMs: number, n: number, more: Partial<Waiter> = { idleShares: true }): void => {
   addWaiter(w, id, w.clock.now() - forMs, w.clock.now(), ['disk-0'])
   const path = `${w.waiters}/${id}.json`
-  w.files.set(path, JSON.stringify({ ...JSON.parse(w.files.get(path) ?? '{}'), amounts: { 'disk-0': n } }))
+  w.files.set(path, JSON.stringify({ ...JSON.parse(w.files.get(path) ?? '{}'), amounts: { 'disk-0': n }, ...more }))
 }
 
 test('goal 5: the freed room goes to who waited longest, and a large request waiting over five minutes is not passed by small ones', LONG, async ($, on) => {
@@ -307,8 +309,131 @@ test('goal 8: the evidence survives the file, and a damaged one is no evidence',
   expect(file(bad)).toEqual({})
   expect(file({ 'disk-0': { at: NOW, spans: [] } })).toEqual({})
   expect(file('x')).toEqual({})
-  expect(newestUse(good, evidence('disk-0', [9], 60_000))).toEqual(good)
+  expect(mergeUse(good, evidence('disk-0', [9], 60_000), [SSD])).toEqual(good)
   expect(USE_WINDOW_MS < IDLE_AFTER_MS).toBe(true)
+})
+
+/** A waiter for `n` units of disk-0 in line since `at`. */
+const waiterOf = (id: string, at: number, n: number, now: number, isNew: boolean): Waiter =>
+  ({ sessionId: id, agentId: '', hardware: 'job', reason: '', resources: ['disk-0'], registeredAt: at, heartbeatAt: now, amounts: { 'disk-0': n }, ...(isNew ? { idleShares: true } : {}) })
+
+/**
+ * Four hours of an idle SSD, minute by minute: the six leases, each ending in turn, 30-minute jobs, and a new request for
+ * 20 units every `everyMin`, all of 0.4.10 sessions; one waiter for `need` units, first in line, that sees only the full
+ * grants when it is `older`. Returns when it was served (minutes) and how many jobs were admitted before.
+ */
+const servedAfter = (need: number, everyMin: number, older: boolean): { at?: number; passed: number } => {
+  const end = NOW + 240 * MIN
+  let leases = SIX.map((n, i) => ({ lease: held(`h${i}`, { 'disk-0': n }, (28 - i * 4) * MIN), until: NOW + (2 + i * 4) * MIN }))
+  let line = [waiterOf('waits', NOW - 1, need, NOW, !older)]
+  let passed = 0
+  for (let now = NOW, minute = 0; now < end; now += MIN, minute++) {
+    leases = leases.filter(l => l.until > now)
+    if (minute % everyMin === 0) line.push(waiterOf(`j${minute}`, now, 20, now, true))
+    line = line.map(w => ({ ...w, heartbeatAt: now }))
+    for (const w of [...line]) {
+      const active = leases.map(l => l.lease)
+      const use = { 'disk-0': { ...evidence('disk-0', QUIET)['disk-0']!, at: now, spans: QUIET.map((load, i) => ({ from: now - (25 - i) * 8_000, to: now - (24 - i) * 8_000, load })) } }
+      const q = { waiters: line, me: w.sessionId, ids: ['disk-0'], now, caps: CAPS, exempt: [] }
+      const fullUsed = ledgerUsed(active, CAPS, [])
+      const { used, claims } = w.idleShares
+        ? judgeLedger({ ...q, active, count: input({ now, use }), sampledIds: [], ledger: { caps: CAPS, locked: [] } })
+        : { used: fullUsed, claims: claimsOf({ ...q, used: fullUsed, leases: active }) }
+      if (!fits({ req: waiterRequest(w, CAPS), used, claimed: claims.claimed, caps: CAPS, live: {} }).ok) continue
+      if (w.sessionId === 'waits') return { at: minute, passed }
+      passed++
+      line = line.filter(x => x !== w)
+      leases.push({ lease: { ...held(w.sessionId, { 'disk-0': 20 }, 0), acquiredAt: now }, until: now + 30 * MIN })
+    }
+  }
+  return { passed }
+}
+
+test('goal 5, 8: a waiter of an older session at the head is served in bounded time while newer sessions keep asking', () => {
+  for (const every of [3, 5]) {
+    for (const need of [20, 40, 60, 90]) {
+      const got = servedAfter(need, every, true)
+      // At most its five minutes of being passed, then the longest job admitted by then has to end.
+      expect(got.at ?? 999, `${need} units, one request every ${every} min`).toBeLessThan(5 + 30 + 2)
+      expect(got.passed).toBeLessThan(6)
+    }
+  }
+  // A waiter of this version sees the idle shares itself.
+  expect(servedAfter(60, 3, false)).toEqual({ at: 0, passed: 0 })
+})
+
+test('goal 5, 8: while an older session waits with a claim, the disk counts in full for those behind it, and status says why', LONG, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  await watched($, w)
+  // It waits for less than five minutes and cannot run by the full grants: it may still be passed, as before.
+  waits(w, 'older', 1 * MIN, 20, {})
+  expect((await askFor($, w, { 'disk-0': 10 }, 'a')).acquired).toBe(true)
+  await lock($, { action: 'release', agentId: 'a' })
+  waits(w, 'older', 6 * MIN, 20, {})
+  expect((await askFor($, w, { 'disk-0': 5 }, 'a')).acquired).toBe(false)
+  await lock($, { action: 'release', agentId: 'a' })
+  expect(rowOf(await lock($, { action: 'status' }), 'disk-0')).toMatchObject({ used: 89, counted: 89, countedInFullFor: 'a waiter of a session before 0.4.10' })
+  expect(await runCommand($, 'hwlock', 'status')).toContain('count in full while a waiter of a session before 0.4.10 is in line')
+  // The same waiter of a 0.4.10 session holds back its 20 units and no more.
+  waits(w, 'older', 6 * MIN, 20)
+  expect((await askFor($, w, { 'disk-0': 10 }, 'a')).acquired).toBe(true)
+  expect(rowOf(await lock($, { action: 'status' }), 'disk-0')).toMatchObject({ used: 99, counted: 6 * IDLE_FLOOR + 10 })
+})
+
+test('goal 8: what this session writes into line says that it counts idle shares', LONG, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 24, 65_536, 4_096)
+  oldLease(w, 'run0', { 'disk-0': 89 }, 1 * MIN)
+  expect((await askFor($, w, { 'disk-0': 20 }, '')).acquired).toBe(false)
+  await w.clock.advance(1_000)
+  expect(waiterFile(w, SID)).toMatchObject({ idleShares: true, amounts: { 'disk-0': 20 } })
+})
+
+test('goal 1: a build that starts inside an old tool lease counts in full again from its start', LONG, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 24, 65_536, 4_096)
+  disksDo(w, { d0: 0, mb0: 0.1, d1: 0, answers: true })
+  expect((await askFor($, w, { cpu: 4, ram: 8_000, 'disk-0': 60 }, '')).acquired).toBe(true)
+  const counted = async () => rowOf(await lock($, { action: 'status' }), 'disk-0')?.counted
+  await pass(w, 8 * MIN)
+  expect(await counted()).toBe(1 + IDLE_MARGIN)
+  // What needs no disk leaves it so; a build is noted before it runs.
+  const run = bash($, 'cargo build -j 2')
+  await w.clock.advance(5_000)
+  expect((await run).deny).toBeUndefined()
+  expect(await counted()).toBe(60)
+  expect((await askFor($, w, { 'disk-0': 40 }, 'other')).acquired).toBe(false)
+  await lock($, { action: 'release', agentId: 'other' })
+  // The lease's own record keeps its published fields, also after a heartbeat.
+  await pass(w, 1 * MIN)
+  const mine = leasesOn(w).find(l => l.lease.sessionId === SID)
+  expect(mine?.lease.usedAt).toBeUndefined()
+  expect(await counted()).toBe(60)
+  await pass(w, 5 * MIN)
+  expect(await counted()).toBe(1 + IDLE_MARGIN)
+  // A note that cannot be read is no proof of anything: in full.
+  w.files.set(`${v2Dir(w)}/leases/${mine?.name}/used.json`, 'x')
+  expect(await counted()).toBe(60)
+})
+
+test('goal 2, 8: the empty record of a session that has just started does not wipe the evidence of the others', () => {
+  const raw = (s: number) => ({ ti: s, tb: s, read: 1e9, write: 1e9, idle: s })
+  let use: DiskUse = {}
+  for (let i = 0; i <= 30; i++) use = advanceUse(use, { raw: { 'disk-0': raw(i * 8) }, rawAt: NOW + i * 8_000 }, [SSD])
+  const at = NOW + 246_000
+  const late = (more: Partial<DiskUse[string]> = {}, when = at): DiskUse => ({ 'disk-0': { at: when, raw: raw((when - NOW) / 1000), spans: [], ...more } })
+  for (const both of [mergeUse(use, late(), [SSD]), mergeUse(late(), use, [SSD])]) {
+    expect(busiestOf(both, 'disk-0', at)).toBe(0)
+    expect(both['disk-0']?.at).toBe(at)
+  }
+  // What the newer record saw since then is kept, not averaged away.
+  expect(busiestOf(mergeUse(use, late({ spans: [{ from: at - 4_000, to: at, load: 70 }] }), [SSD]), 'disk-0', at)).toBe(70)
+  // Too long a gap, or counters that do not follow on: nothing to join, and no evidence.
+  expect(busiestOf(mergeUse(use, late({}, NOW + 280_000), [SSD]), 'disk-0', NOW + 280_000)).toBeUndefined()
+  expect(busiestOf(mergeUse(use, late({ raw: { ...raw(246), read: 0 } }), [SSD]), 'disk-0', at)).toBeUndefined()
 })
 
 test('goal 9: a command refused as busy is in line for what it asked, not for the whole of each resource', LONG, async ($, on) => {

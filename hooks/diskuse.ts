@@ -14,7 +14,7 @@ import type { Lease } from './records'
 // was missed, failed or overwritten by another session leaves a longer span, never a hole that reads as idle.
 
 /**
- * A lease younger than this counts in full. Five minutes is also when a waiter at the head starts to reserve (AGING_MS),
+ * A lease younger than this counts in full, and so does a tool lease inside which a command started less than this ago. Five minutes is also when a waiter at the head starts to reserve (AGING_MS),
  * and it leaves the whole of USE_WINDOW_MS inside the lease's own life after the couple of minutes a build may take to
  * get to its compile.
  */
@@ -75,12 +75,28 @@ export const advanceUse = (prev: Readonly<DiskUse>, s: { raw?: RawDisks; rawAt?:
   return { ...prev, ...Object.fromEntries(Object.entries(raw).map(([id, r]) => [id, advanced(prev[id], r, rawAt, disks.find(d => d.id === id), s.peaks?.[id])])) }
 }
 
-/** Of two records of the evidence, the one read last for each disk (the longer one of two as new). */
-export const newestUse = (a: Readonly<DiskUse>, b: Readonly<DiskUse>): DiskUse => ({
-  ...a, ...Object.fromEntries(Object.entries(b).filter(([id, e]) => {
-    const other = a[id]
-    return !other || e.at > other.at || (e.at === other.at && e.spans.length > other.spans.length)
-  })),
+/** How far back a record's gapless spans reach. */
+const reachOf = (e: DiskEvidence): number => e.spans[0]?.from ?? e.at
+
+/**
+ * Of two records of one disk, the one that reaches back further, moved on by the other's counters when those were read
+ * later: a session that has just started writes a new but empty record, which must not wipe what others watched. A burst
+ * the later record saw within the span that joins them is kept. The later record itself, when they cannot be joined.
+ */
+const joined = (a: DiskEvidence, b: DiskEvidence, disk: Disk | undefined, peak: Peak | undefined): DiskEvidence => {
+  const [old, late] = a.at <= b.at ? [a, b] : [b, a]
+  if (reachOf(old) >= reachOf(late)) return late
+  const on = advanced(old, late.raw, late.at, disk, peak)
+  const seen = Math.max(0, ...late.spans.filter(s => s.to > old.at).map(s => s.load))
+  const last = on.spans.at(-1)
+  // Read at nearly the same moment: nothing to join, unless the later one saw something in between.
+  if (on === old) return seen > 0 ? late : old
+  return last ? { ...on, spans: [...on.spans.slice(0, -1), { ...last, load: Math.max(last.load, seen) }] } : late
+}
+
+/** Two records of the evidence as one, disk by disk (see `joined`). */
+export const mergeUse = (a: Readonly<DiskUse>, b: Readonly<DiskUse>, disks: readonly Disk[], peaks: Readonly<Record<string, Peak>> = {}): DiskUse => ({
+  ...a, ...Object.fromEntries(Object.entries(b).map(([id, e]) => { const mine = a[id]; return [id, mine ? joined(mine, e, disks.find(d => d.id === id), peaks[id]) : e] })),
 })
 
 /** The busiest span of `id` in the USE_WINDOW_MS before `now`; undefined when the evidence is missing, too old or does not reach back that far. */
@@ -100,6 +116,8 @@ export type CountInput = {
   caps: Readonly<Record<string, Capacity>>
   disks: readonly Disk[]
   now: number
+  /** Disks whose leases all count in full: an older session's waiter, who sees nothing but full grants, has the claim (queueclaims.ts). */
+  inFull?: 'all' | readonly string[]
 }
 
 /** Whether a disk is known to be solid-state; an unknown one is treated as mechanical. */
@@ -108,10 +126,11 @@ const isSolid = (d: Disk | undefined): boolean => d !== undefined && d.media !==
 /** Whether `l`'s share of disk `id` may count less than granted: a job's or the tool's, old enough, and not the whole disk. */
 const mayShrink = (l: Lease, id: string, f: CountInput): boolean =>
   (l.kind === 'command' || l.kind === 'background' || l.kind === 'tool') && !l.exclusive.includes(id)
-  && (l.amounts[id] ?? 0) < capacityIn(f.caps, id).cap && f.now - l.acquiredAt > IDLE_AFTER_MS
+  && (l.amounts[id] ?? 0) < capacityIn(f.caps, id).cap && f.now - Math.max(l.acquiredAt, l.usedAt ?? 0) > IDLE_AFTER_MS
 
 /** What the old leases on disk `id` count for, by lease id: together the busiest use measured and a margin, each at least the floor and at most its grant. */
 const countedOn = (id: string, leases: readonly Lease[], f: CountInput): Map<string, number> => {
+  if (f.inFull === 'all' || f.inFull?.includes(id)) return new Map()
   const now = f.measured[id], busiest = busiestOf(f.use, id, f.now)
   if (now === undefined || busiest === undefined || !isSolid(f.disks.find(d => d.id === id))) return new Map()
   const old = leases.filter(l => id in l.amounts && mayShrink(l, id, f)).map(l => ({ key: l.leaseId, amount: l.amounts[id] ?? 0, floor: Math.min(l.amounts[id] ?? 0, IDLE_FLOOR) }))

@@ -4,7 +4,7 @@ import { ownerKeyOf } from './logic'
 import type { Layout, Who } from './logic'
 import type { Amount, Lease, Owner, Waiter } from './records'
 import { readWaitersSettled } from './waiterfs'
-import { claimsOf } from './queueclaims'
+import { judgeLedger } from './queueclaims'
 import { resLayout, snapshot } from './lockfs'
 import { holderOf, legacyHolder } from './judge'
 import { v2Of } from './ledgerguard'
@@ -162,18 +162,19 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   let claimants: Record<string, Waiter> = {}
   // An old lease's idle share of a disk counts at what is still used of it (diskuse.ts); every other amount in full.
   const measured = Object.fromEntries(Object.entries(inputs.live).map(([id, r]) => [id, r.used]))
-  const counted = (leases: readonly Lease[], at: number): Lease[] => countedLeases(leases, { use: inputs.use, measured, caps: capsAll, disks: c.s.disks, now: at })
+  const countAt = (at: number) => ({ use: inputs.use, measured, caps: capsAll, disks: c.s.disks, now: at })
+  let inFull: readonly string[] = []
   let decidedAt = now
   const decide = (active: readonly Lease[], at: number): Decided => {
     if (inputs.at !== undefined && at - inputs.at > READING_GATE_MS) return { ok: false, stale: true }
     const taken = busy ? placeTaken(ask.who, active, at) : []
     if (taken.length > 0) return { ok: false, short: taken }
     decidedAt = at
-    const counting = counted(active, at)
-    const used = ledgerUsed(counting, caps, old.map(o => o.id))
-    // Only the leases the readings already saw are subtracted from a load's reading; later grants count in full.
-    const sampled = ledgerUsed(counting.filter(x => (inputs.leaseIds ?? []).includes(x.leaseId)), caps, [])
-    const claims = claimsOf({ waiters: ahead, me: ownerKeyOf(ask.who), ids: plan.ids, now, used, caps: capsAll, exempt: ask.exempt ?? [], live: inputs.live, sampled, leases: counting })
+    const { used, sampled, claims, ...judged } = judgeLedger({
+      waiters: ahead, me: ownerKeyOf(ask.who), ids: plan.ids, now, caps: capsAll, exempt: ask.exempt ?? [], live: inputs.live,
+      active, count: countAt(at), sampledIds: inputs.leaseIds ?? [], ledger: { caps, locked: old.map(o => o.id) },
+    })
+    inFull = judged.inFull
     claimants = claims.by
     const d = decideWith(seekPenalized(plan, active, c.s.disks, profiles), { used, claimed: claims.claimed, caps, live: inputs.live, sampled })
     if (!d.fit.ok || !d.req) return { ok: false, short: d.fit.ok ? [] : d.fit.short }
@@ -182,5 +183,5 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   }
   const info: LeaseInfo = { ...ask.info, class: ask.info.class ?? plan.cls }
   const step = await admitStep(c, $, v, { who: ask.who, deadline: ask.deadline, info, bridgeIds, holders, precreated, ...(ask.replaces ? { replaces: ask.replaces } : {}) }, decide)
-  return answerOf(step, plan, caps, inputs.ledgerOnly.filter(id => plan.ids.includes(id)), locks, claimants, active => counted(active, decidedAt))
+  return answerOf(step, plan, caps, inputs.ledgerOnly.filter(id => plan.ids.includes(id)), locks, claimants, active => countedLeases(active, { ...countAt(decidedAt), inFull }))
 }

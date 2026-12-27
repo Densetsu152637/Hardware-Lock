@@ -95,7 +95,7 @@ export async function statusOf(c: Ctx, $: EngineInterface, who: Who) {
   const legacy = await legacyHolder(c, $, l)
   const rows: ResourceRow[] = []
   const ids = validIds(c)
-  const leases = c.cfg.lockModel === 'leases' ? await leaseRows(c, $, l, ids) : new Map<string, LeaseRow>()
+  const leases = c.cfg.lockModel === 'leases' ? await leaseRows(c, $, l, ids, all) : new Map<string, LeaseRow>()
   for (const id of ids) {
     const snap = await snapshot($, resLayout(l, id))
     const lease = leases.get(id)
@@ -119,6 +119,7 @@ const rowView = (c: Ctx, r: ResourceRow, who: Who, now: number) => ({
   holder: r.holder ? holderView(r.id, r.holder, now) : undefined,
   ...(r.lease ? {
     capacity: r.lease.capacity, used: r.lease.used, counted: r.lease.counted, unit: r.lease.unit, measured: r.lease.measured !== undefined ? Math.round(r.lease.measured) : undefined,
+    countedInFullFor: r.lease.olderWaits ? 'a waiter of a session before 0.4.10' : undefined,
     busiestLast3Min: r.lease.busiest !== undefined ? Math.round(r.lease.busiest) : undefined,
     ledgerOnly: r.lease.ledgerOnly || undefined, overuse: r.lease.overuse || undefined,
     holders: r.lease.holders.map(h => ({ ...holderView(r.id, ownerOfLease(h.lease), now), amount: h.amount, counted: h.counted < h.amount ? h.counted : undefined, exclusive: h.lease.exclusive.includes(r.id) || undefined })),

@@ -47,6 +47,8 @@ export type Waiter = {
   amounts?: Record<string, Amount>
   /** Lease mode: the job count its command's own flags ask for, when they ask for one (the owner's switch bars one above its limit). */
   jobs?: number
+  /** Written by 0.4.10 and later: its session counts idle disk shares (diskuse.ts). Without it the waiter is judged by full grants. */
+  idleShares?: boolean
 }
 
 /** How a lease is used: by one command, kept for a background command, taken with the tool, or reserved for a waiter. */
@@ -75,6 +77,8 @@ export type Lease = {
   /** Held by a main loop with shareWithSubagents. */
   shared: boolean
   acquiredAt: number
+  /** In memory only, from `used.json` beside the record: when a command last started inside it (a tool lease). Never written into `lease.json`. */
+  usedAt?: number
   expectedEndAt: number
   heartbeatAt: number
   /** Random per lease: proves a record is this holder's. */
@@ -168,6 +172,7 @@ export const parseWaiter = (text: string): Waiter | null => {
     agentName: nameOf(w.get('agentName')),
     ...(amounts ? { amounts } : {}),
     ...(num(w.get('jobs')) ? { jobs: Number(w.get('jobs')) } : {}),
+    ...(w.get('idleShares') === true ? { idleShares: true } : {}),
   }
 }
 
