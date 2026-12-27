@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.9
+
+- With `lockBuilds` on, Node's own test runner takes a lease: `node --test` (and `tsx --test`) over no path, a folder, a glob or several files. One named test file stays free, as do `node --watch`, `node script.mjs --test` and `node -e`. It asks for `--test-concurrency` cores (default: all but one), 2048 MiB of RAM and disk load 20, and a refusal names a concurrency that fits.
+- `jest`, `vitest run`, `playwright test`, `deno test` and `python -m unittest` are recognised the same way. `bun test` was already counted.
+- Quoted arguments of these runners are read, so a quoted file name or name pattern is told apart from a glob.
+
 ## 0.4.8
 
 - The disk of the session's start folder counts only when a command uses it: the disks are those of the paths in the command and of the folder it runs in, following its `cd`, `pushd` and `Set-Location`. When that folder cannot be told, the session's folder is assumed, and a refusal says why each disk is counted (#23).
