@@ -246,6 +246,8 @@ Reload every session after upgrading. A session still running 0.1.x does not see
 
 ## Development
 
+Changes go by pull request into `release/<next version>`, which runs no hosted CI; the full tests run on the train's pull request from that branch into `main`, and each train makes one release.
+
 Tests run with `claude plugin test <folder>`; `claude plugin validate <folder>` checks the manifests and type-checks the hooks. Type declarations are laid in `.claude-plugin/types/` by the engine and are not committed. The tests run against an in-memory file system and process runner, so the real `cmd` and file-system behaviour is covered only by the manual check below. The disk and load commands were run once by hand on Windows to confirm the JSON the parsers read.
 
 ### Modules
