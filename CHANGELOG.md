@@ -6,6 +6,7 @@
 - Action `wait` (the inputs of `acquire`, or none when already queued) is for an agent with nothing else left to do: the one call stays open in line, without tokens, and returns with the lease held. One call waits at most 9 minutes (`maxWaitMinutes` for less), then answers with the place in line, which the next `wait` keeps. A wait that is cancelled, or whose session or subagent ends, leaves the queue and is given nothing.
 - `wait` is refused while its owner holds something (or its main loop shares a set with it): release it and wait for the full set in one call. While a `wait` is open, its owner's `acquire` is refused.
 - A refused `acquire`, build or other heavy command names both ways: go on and be told, or `wait`.
+- An `acquire` that uses a reservation made for its owner now also records its own `expectedMinutes` and `shareWithSubagents`; the lease kept the reservation's.
 
 ## 0.4.11
 

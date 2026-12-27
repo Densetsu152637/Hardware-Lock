@@ -10,7 +10,7 @@ import { coveringHold, holderOf, legacyHolder, sameOwner, tick } from './judge'
 import { tryAcquire } from './take'
 import type { TakeInfo } from './take'
 import { readWaitersSettled } from './waiterfs'
-import { claimHolds, dropHoldNow, ensureHeartbeat, giveBack } from './holds'
+import { claimHolds, dropHoldNow, ensureHeartbeat, giveBack, reservedHolds } from './holds'
 import type { Claim, RunKind } from './holds'
 import { WAITERS_UNREADABLE, holdKey, serial } from './state'
 import type { Ctx, Hold, Look } from './state'
@@ -134,18 +134,34 @@ export type PinInfo = AcquireInfo & { onTaken?: (taken: Hold[]) => void }
  * owner can count on it. Rejects as acquireSetNow.
  */
 export function acquirePinned(c: Ctx, $: EngineInterface, who: Who, ids: readonly string[], info: PinInfo): Promise<SetResult> {
+  return serial(c, () => acquirePinnedNow(c, $, who, ids, info))
+}
+
+/** {@link acquirePinned}, on the chain already. */
+async function acquirePinnedNow(c: Ctx, $: EngineInterface, who: Who, ids: readonly string[], info: PinInfo): Promise<SetResult> {
+  const res = await acquireSetNow(c, $, who, ids, info)
+  if (!res.ok) return res
+  const own = ids.flatMap(id => c.s.holds.get(holdKey(who, id)) ?? [])
+  if (info.abandoned?.()) {
+    for (const h of own.filter(x => res.taken.includes(x.id))) await dropHoldNow(c, $, h)
+    return busy()
+  }
+  const taken = own.filter(h => res.taken.includes(h.id) || h.reservedUntil > 0)
+  for (const h of own) { h.pinned = true; h.reservedUntil = 0; h.shared = h.shared || info.shared }
+  info.onTaken?.(taken)
+  return { ok: true, taken: taken.map(h => h.id) }
+}
+
+/**
+ * Settles what the poll reserved for the owner of a `wait` that is in line, in one step on the lock chain: when it has
+ * all of `ids`, they become the wait's (handed over with `onTaken`); whatever is reserved besides goes back, because it
+ * would be held while waiting.
+ */
+export function settleReserved(c: Ctx, $: EngineInterface, who: Who, ids: readonly string[], info: PinInfo): Promise<void> {
   return serial(c, async () => {
-    const res = await acquireSetNow(c, $, who, ids, info)
-    if (!res.ok) return res
-    const own = ids.flatMap(id => c.s.holds.get(holdKey(who, id)) ?? [])
-    if (info.abandoned?.()) {
-      for (const h of own.filter(x => res.taken.includes(x.id))) await dropHoldNow(c, $, h)
-      return busy()
-    }
-    const taken = own.filter(h => res.taken.includes(h.id) || h.reservedUntil > 0)
-    for (const h of own) { h.pinned = true; h.reservedUntil = 0; h.shared = h.shared || info.shared }
-    info.onTaken?.(taken)
-    return { ok: true, taken: taken.map(h => h.id) }
+    if (reservedHolds(c, who).length === 0) return
+    if (!info.abandoned?.() && ids.every(id => c.s.holds.has(holdKey(who, id)))) await acquirePinnedNow(c, $, who, ids, info)
+    for (const h of reservedHolds(c, who)) await dropHoldNow(c, $, h)
   })
 }
 

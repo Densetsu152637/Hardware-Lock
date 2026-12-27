@@ -11,7 +11,7 @@ import { dequeue, dropWaiter, readWaiters, readWaitersSettled, touchWaiter, wait
 import { setStatus } from './panelive'
 import { dropHold, releaseHold } from './holds'
 import { dropLease, releaseLease } from './leasehold'
-import { acquireLease, reserveLease } from './leaseclaim'
+import { acquireLease, reservationOf, reserveLease } from './leaseclaim'
 import type { LeaseAsk } from './leaseclaim'
 import { capacitiesFor } from './machine'
 import { liveFor } from './sampler'
@@ -22,7 +22,7 @@ import { judgeLedger, waiterRequest } from './queueclaims'
 import { busyRule } from './busylive'
 import { barredWaiter } from './busygate'
 import type { BusySwitch } from './ownerbusy'
-import { acquirePinned, acquireSetNow, claimsByAge, servable } from './acquire-set'
+import { acquirePinned, acquireSetNow, busy, claimsByAge, servable } from './acquire-set'
 import type { SetResult } from './acquire-set'
 import { holdKey, serial, waiterSerial } from './state'
 import type { Ctx, Look, Wait, WaitCall } from './state'
@@ -45,6 +45,18 @@ async function registeredOnDisk($: EngineInterface, look: Look, key: string): Pr
 }
 
 /**
+ * When the entry that a `wait` call found for its owner registered, if it is for the set that is queued now: the poll may
+ * have reserved that set and taken the entry out of line meanwhile, and a call that did not get it after all has not lost its place.
+ */
+const registeredBefore = (ask: QueueAsk): number | undefined => {
+  const before = ask.call?.before
+  const amounts = Object.entries(ask.amounts ?? {})
+  const isSame = before !== undefined && before.resources.length === ask.ids.length && ask.ids.every(id => before.resources.includes(id)) &&
+    (before.amounts === undefined) === (ask.amounts === undefined) && amounts.every(([id, n]) => before.amounts?.[id] === n)
+  return isSame ? before.registeredAt : undefined
+}
+
+/**
  * Puts an owner in line for a set (keeping its place if it is queued already) and starts polling for it. The owner is in
  * this session's line at once; its entry is written behind that (`written`), one write at a time, and a write that is
  * slow or fails is made again by the next poll. While a `wait` call of the owner is open its entry is that call's: a
@@ -55,7 +67,7 @@ async function queueOwner(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk)
   const key = ownerKeyOf(who)
   const isTaken = () => { const open = openCallOf(c.s.waits.get(key)); return open !== undefined && open !== ask.call }
   if (isTaken()) return { written: Promise.resolve() }
-  const registeredAt = c.s.waits.get(key)?.registeredAt ?? (await registeredOnDisk($, look, key))
+  const registeredAt = c.s.waits.get(key)?.registeredAt ?? registeredBefore(ask) ?? (await registeredOnDisk($, look, key))
   // Read the line again after the awaits: a queueing of the same owner meanwhile keeps its place.
   const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}), ...(ask.jobs !== undefined ? { jobs: ask.jobs } : {}), ...(ask.call ? { call: ask.call } : {}) }
   if (isTaken()) return { written: Promise.resolve() }
@@ -75,7 +87,7 @@ export async function queueWithin(c: Ctx, $: EngineInterface, look: Look, ask: Q
 }
 
 /** Whether a `wait` call still waits for its set. */
-const isOpen = (call: WaitCall): boolean => !call.isOver && !call.granted && !call.isGone()
+export const isOpen = (call: WaitCall): boolean => !call.isOver && !call.granted && !call.isGone()
 
 /** The call that queued this entry, while it waits. An entry of an earlier acquire has none: its set is not what the call asked for. */
 const openCallOf = (wait: Wait | undefined): WaitCall | undefined => (wait?.call && isOpen(wait.call) ? wait.call : undefined)
@@ -104,6 +116,20 @@ async function dropDeadCalls(c: Ctx, $: EngineInterface): Promise<void> {
     if (call.isGone() || (call.who.agentId && !(await agentRunning($, call.who.agentId)))) await dropCall(c, $, call)
   }
 }
+
+/** What `who` would keep while it waits: what it took on purpose or kept for a background job, and its main loop's shared set. An unused reservation is not kept: it expires. */
+export const keptBy = (c: Ctx, who: Who): string[] => {
+  const mine = (o: Who, shared: boolean) => o.sessionId === who.sessionId && (o.agentId === who.agentId || (o.agentId === '' && shared))
+  const leases = [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind !== 'reservation' && mine(h.who, h.lease.shared)).flatMap(h => Object.keys(h.lease.amounts))
+  const holds = [...c.s.holds.values()].filter(h => h.pinned && h.reservedUntil === 0 && mine(h.who, h.shared)).map(h => h.id)
+  return [...new Set([...leases, ...holds])].sort()
+}
+
+/**
+ * Whether an open `wait` call of the owner answers for what the poll has just reserved: once in line it takes that or
+ * gives it back, so nobody is told. Not one that will be refused because its owner keeps something.
+ */
+const isCallsOwn = (c: Ctx, who: Who): boolean => c.s.waitCalls.get(ownerKeyOf(who))?.isOver === false && keptBy(c, who).length === 0
 
 /** Wake the waiting session: a note to a turn that is running, a prompt to one that is idle (or that ended meanwhile). */
 async function wake(c: Ctx, $: EngineInterface, resources: string[]) {
@@ -134,9 +160,10 @@ async function isHeadOfAll(c: Ctx, $: EngineInterface, look: Look, all: readonly
   return true
 }
 
-/** Takes a waiter's set for it as a reservation, on the chain: pinned until used or until it expires. */
+/** Takes a waiter's set for it as a reservation, on the chain, unless its entry was replaced: pinned until used or until it expires. */
 function reserveFor(c: Ctx, $: EngineInterface, wait: Wait, now: number): Promise<SetResult> {
   return serial(c, async () => {
+    if (c.s.waits.get(ownerKeyOf(wait.who)) !== wait) return busy()
     const got = await acquireSetNow(c, $, wait.who, wait.resources, { hardware: wait.hardware, reason: wait.reason, minutes: DEFAULT_EXPECTED_MIN, shared: false })
     if (!got.ok) return got
     for (const id of wait.resources) {
@@ -178,6 +205,7 @@ async function pollWait(c: Ctx, $: EngineInterface, round: Round, key: string, w
   }
   const got = await reserveFor(c, $, wait, now)
   if (!got.ok) { await touchWaiter(c, $, l, key, wait, now); return }
+  if (isCallsOwn(c, wait.who)) { await dequeue(c, $, l, key, wait); return }
   if (c.s.waits.get(key) !== wait || (wait.who.agentId && !(await agentRunning($, wait.who.agentId)))) {
     // It was dequeued, or it ended, while its set was being taken: give back what was reserved for it.
     for (const id of wait.resources) {
@@ -233,7 +261,8 @@ async function pollLeaseWait(c: Ctx, $: EngineInterface, round: Round, key: stri
   const got = call ? await acquireLease(c, $, ask) : await reserveLease(c, $, ask)
   if (!got.ok) { await touchWaiter(c, $, l, key, wait, now); return }
   await dequeue(c, $, l, key, wait)
-  if (call) return // the call has it and answers with it
+  if (call || isCallsOwn(c, wait.who)) return // the call has it, or takes it in its next step, and answers with it
+  if (reservationOf(c, wait.who) !== got.hold) return // used or given back meanwhile
   if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) { await dropLease(c, $, got.hold); return }
   toast($, `The hardware is free (${wait.resources.join(', ')}) and reserved for you (Hardware Lock).`, TOAST_MS)
   await deliver(c, $, wait)

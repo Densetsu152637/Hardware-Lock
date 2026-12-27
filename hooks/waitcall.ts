@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 import { DEFAULT_EXPECTED_MIN, ownerKeyOf } from './logic'
 import type { Who } from './logic'
 import { run } from './io'
-import { queueWithin, startPoll, stopPollIfIdle } from './waiting'
+import { keptBy, queueWithin, startPoll, stopPollIfIdle } from './waiting'
 import type { QueueAsk } from './waiting'
 import { serial } from './state'
 import type { Ctx, Look, WaitCall, WaitGrant } from './state'
@@ -90,16 +90,21 @@ export function closeCall(c: Ctx, call: WaitCall): void {
   stopPollIfIdle(c)
 }
 
+/** Puts the owner of an open `call` in line for `ask` (its place is kept if it is in line): from here on the poll hands its set to this call only. */
+export async function standInLine(c: Ctx, $: EngineInterface, look: Look, ask: Omit<QueueAsk, 'call'>, info: { minutes: number; shared: boolean }, call: WaitCall): Promise<void> {
+  call.minutes = info.minutes
+  call.shared = info.shared
+  await queueWithin(c, $, look, { ...ask, call }, QUEUE_WRITE_WAIT_MS)
+}
+
 /**
- * Queues `ask.who` (its place is kept if it is in line) and waits until the poll has taken its set for it, `ms` are over, or
+ * Waits, after {@link standInLine}, until `call` is given its set, `ms` are over, or
  * the caller is gone. On a time-out the owner stays in line as after a refused acquire; so it does when it has come to
  * keep something else meanwhile (hold-and-wait), which ends the wait. A caller that is gone is left to {@link dropCall}.
  */
-export async function waitInLine(c: Ctx, $: EngineInterface, look: Look, ask: Omit<QueueAsk, 'call'>, info: { minutes: number; shared: boolean }, ms: number, call: WaitCall): Promise<WaitOutcome> {
+export async function waitInLine(c: Ctx, $: EngineInterface, look: Look, who: Who, ms: number, call: WaitCall): Promise<WaitOutcome> {
   const { s, generation } = c
-  const key = ownerKeyOf(ask.who)
-  call.minutes = info.minutes
-  call.shared = info.shared
+  const key = ownerKeyOf(who)
   /** The outcome if there is one now: read and closed in one step, so no grant slips in between. */
   const settled = (kept: string[]): WaitOutcome | null => {
     const out = ((): WaitOutcome | null => {
@@ -112,24 +117,15 @@ export async function waitInLine(c: Ctx, $: EngineInterface, look: Look, ask: Om
     if (out) call.isOver = true
     return out
   }
-  await queueWithin(c, $, look, { ...ask, call }, QUEUE_WRITE_WAIT_MS)
   startPoll(c, $)
   const deadline = (await $.clock.now()) + ms
   for (;;) {
     const left = deadline - (await $.clock.now())
     // On the lock chain, so a grant to this very call in its last step is not taken for something kept besides.
-    const kept = keptBy(c, ask.who).length > 0 ? await serial(c, async () => keptBy(c, ask.who)) : []
+    const kept = keptBy(c, who).length > 0 ? await serial(c, async () => keptBy(c, who)) : []
     const out = settled(kept)
     if (out) return out
     const isOut = left <= 0 || !(await sleepApart($, Math.min(left, SLICE_MS), look.l.isWindows, call))
     if (isOut && !call.granted && !call.isGone()) { call.isOver = true; return { kind: 'timeout' } }
   }
-}
-
-/** What `who` would keep while it waits: what it took on purpose or kept for a background job, and its main loop's shared set. An unused reservation is not kept: it expires. */
-export const keptBy = (c: Ctx, who: Who): string[] => {
-  const mine = (o: Who, shared: boolean) => o.sessionId === who.sessionId && (o.agentId === who.agentId || (o.agentId === '' && shared))
-  const leases = [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind !== 'reservation' && mine(h.who, h.lease.shared)).flatMap(h => Object.keys(h.lease.amounts))
-  const holds = [...c.s.holds.values()].filter(h => h.pinned && h.reservedUntil === 0 && mine(h.who, h.shared)).map(h => h.id)
-  return [...new Set([...leases, ...holds])].sort()
 }

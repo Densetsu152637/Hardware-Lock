@@ -6,15 +6,15 @@ import { layout } from './lockfs'
 import { tick } from './judge'
 import { loadCheck } from './probes'
 import { setStatus } from './panelive'
-import { dropHold, dropHoldNow, reservedHolds } from './holds'
-import { acquirePinned, acquireSetNow, busy } from './acquire-set'
+import { dropHold } from './holds'
+import { acquirePinned, acquireSetNow, busy, settleReserved } from './acquire-set'
 import type { SetResult } from './acquire-set'
 import type { TakeInfo } from './take'
-import { leaveQueueFor, stopPollIfIdle } from './waiting'
+import { isOpen, keptBy, leaveQueueFor, stopPollIfIdle } from './waiting'
 import { SNAPSHOT, answer, heldRows, keepsAnswer, placeInLine, timeoutAnswer, waitersAhead } from './toolviews'
 import type { ToolAnswer, ToolInput } from './toolviews'
-import { CANCELLED, LEFT, keptBy, waitInLine, waitMsOf } from './waitcall'
-import { holdKey, minutesOf, serial } from './state'
+import { CANCELLED, LEFT, standInLine, waitInLine, waitMsOf } from './waitcall'
+import { holdKey, minutesOf } from './state'
 import type { Ctx, Look, WaitCall } from './state'
 
 // Mutex mode: the hardware_lock tool's take of a set, and its peek and wait, on the one acquisition of acquire-set.ts.
@@ -26,13 +26,6 @@ function releaseLate(c: Ctx, $: EngineInterface, who: Who, late: SetResult) {
     const h = c.s.holds.get(holdKey(who, id))
     if (h) void dropHold(c, $, h)
   }
-}
-
-/** Gives back what the poll reserved for `who` and nobody used yet, on the lock chain. */
-function dropReserved(c: Ctx, $: EngineInterface, who: Who): Promise<void> {
-  return serial(c, async () => {
-    for (const h of reservedHolds(c, who)) await dropHoldNow(c, $, h)
-  })
 }
 
 /** The answer to an acquire that took its set: the lock is held, so the bookkeeping and advice here cannot fail it. */
@@ -82,18 +75,15 @@ export async function waitSet(c: Ctx, $: EngineInterface, who: Who, ids: string[
   if (first.error && first.error !== 'busy') return answer({ acquired: false, error: first.error, note: 'The lock could not be taken: do not wait for it; tell the user.' })
   const kept = keptBy(c, who)
   if (kept.length > 0) return keepsAnswer(c, who, kept, ids)
-  // An unused reservation would be held while waiting too: it goes back.
-  if (!first.error) await dropReserved(c, $, who)
-  const out = await waitInLine(c, $, from, { who, ids, hardware: info.hardware, reason: info.reason }, info, waitMsOf(input.maxWaitMinutes), call)
+  await standInLine(c, $, from, { who, ids, hardware: info.hardware, reason: info.reason }, info, call)
+  // In line first, so the poll makes no further reservation for the entry this call replaced; what it made is settled now.
+  await settleReserved(c, $, who, ids, { ...info, abandoned: () => !isOpen(call), onTaken: taken => call.grant({ hold: null, existing: false, ledgerOnly: [], taken }) })
+  const out = await waitInLine(c, $, from, who, waitMsOf(input.maxWaitMinutes), call)
   const look = await lookNow()
   const waitedMs = look.now - from.now
   switch (out.kind) {
     case 'granted': return acquiredAnswer(c, $, look, who, { ids, info, waitedMs })
-    case 'left': {
-      // The poll may have reserved the set just before this call was in line: it is taken now, as any acquire would.
-      if (!c.s.ended && ids.every(id => c.s.holds.has(holdKey(who, id))) && (await takeSet(c, $, who, ids, info, ms, call)).ok) return acquiredAnswer(c, $, look, who, { ids, info, waitedMs })
-      return answer({ acquired: false, queued: false, error: LEFT })
-    }
+    case 'left': return answer({ acquired: false, queued: false, error: LEFT })
     case 'keeps': return keepsAnswer(c, who, out.kept, ids)
     case 'cancelled': return answer({ acquired: false, queued: false, error: CANCELLED })
     case 'timeout': {

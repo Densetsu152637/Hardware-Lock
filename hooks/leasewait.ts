@@ -3,15 +3,16 @@ import type { EngineInterface } from 'claude-code'
 import type { Who } from './logic'
 import { messageOf } from './io'
 import { capacityIn } from './capacity'
-import { dropReservation, peekLease, reservationOf } from './leaseclaim'
-import type { LeaseLook } from './leaseclaim'
+import { peekLease, settleReservation } from './leaseclaim'
+import type { LeaseAsk, LeaseLook } from './leaseclaim'
 import { heldViewsOf, holdersOn, ownerOfLease } from './leaseviews'
 import { attemptLease, grantedAnswer, leaseRequestOf } from './leasetool'
 import type { LeaseRequest } from './leasetool'
 import { SNAPSHOT, answer, holderView, keepsAnswer, placeInLine, timeoutAnswer, waitersAhead } from './toolviews'
 import type { ToolAnswer, ToolInput } from './toolviews'
 import type { TakeInfo } from './take'
-import { CANCELLED, LEFT, keptBy, waitInLine, waitMsOf } from './waitcall'
+import { CANCELLED, LEFT, standInLine, waitInLine, waitMsOf } from './waitcall'
+import { isOpen, keptBy } from './waiting'
 import type { Ctx, WaitCall } from './state'
 
 // The hardware_lock tool's peek and wait in lease mode, on the same request and admission as its acquire (leasetool.ts).
@@ -28,9 +29,14 @@ const holdersOfLook = (look: LeaseLook, now: number): Record<string, unknown>[] 
   ]
 }
 
+/** What an acquire of `req` asks of the ledger, to be decided within `ms`. */
+async function askOf($: EngineInterface, who: Who, req: LeaseRequest, info: TakeInfo, ms: number): Promise<LeaseAsk> {
+  return { who, ids: req.ids, want: req.want, hardware: info.hardware, reason: info.reason, minutes: info.minutes, shared: info.shared, deadline: (await $.clock.now()) + ms }
+}
+
 /** The look of a peek, or of a wait whose time is up: what an acquire of `req` would come to now. */
 async function lookAt(c: Ctx, $: EngineInterface, who: Who, req: LeaseRequest, info: TakeInfo, ms: number): Promise<LeaseLook> {
-  return peekLease(c, $, { who, ids: req.ids, want: req.want, hardware: info.hardware, reason: info.reason, minutes: info.minutes, shared: info.shared, deadline: (await $.clock.now()) + ms })
+  return peekLease(c, $, await askOf($, who, req, info, ms))
 }
 
 /** The tool's `peek` in lease mode: the acquire's own decision made on a look, with nothing taken, queued or written. */
@@ -64,11 +70,15 @@ export async function waitLeased(c: Ctx, $: EngineInterface, who: Who, input: To
   if (first.res.ok) return grantedAnswer(c, $, first.look, who, first.res.hold, info, first.res.ledgerOnly)
   const kept = keptBy(c, who)
   if (kept.length > 0) return keepsAnswer(c, who, kept, req.ids)
-  // An unused reservation for something else would be held while waiting too: it goes back.
-  if (first.res.kind === 'refused') await dropReservation(c, $, who)
   const queue = { who, ids: req.ids, hardware: info.hardware, reason: info.reason, amounts: first.asked, ...(jobs !== undefined ? { jobs } : {}) }
   const from = first.look.now
-  const out = await waitInLine(c, $, first.look, queue, info, waitMsOf(input.maxWaitMinutes), call)
+  await standInLine(c, $, first.look, queue, info, call)
+  // In line first, so the poll makes no further reservation for the entry this call replaced; one it made is settled now.
+  await settleReservation(c, $, {
+    ...(await askOf($, who, req, info, ms)), abandoned: () => !isOpen(call),
+    onTaken: got => call.grant({ hold: got.hold, existing: got.existing, ledgerOnly: got.ledgerOnly, taken: [] }),
+  })
+  const out = await waitInLine(c, $, first.look, who, waitMsOf(input.maxWaitMinutes), call)
   const now = await $.clock.now()
   const look = { l: req.l, now }
   switch (out.kind) {
@@ -76,14 +86,7 @@ export async function waitLeased(c: Ctx, $: EngineInterface, who: Who, input: To
       if (!out.grant.hold) return answer({ acquired: false, error: 'the lease was lost while it was handed over' })
       return grantedAnswer(c, $, look, who, out.grant.hold, info, out.grant.ledgerOnly, now - from)
     }
-    case 'left': {
-      // The poll may have reserved the set just before this call was in line: it is taken now, as any acquire would.
-      if (!c.s.ended && reservationOf(c, who)) {
-        const last = await attemptLease(c, $, who, req, info, ms, call)
-        if (last.res.ok) return grantedAnswer(c, $, last.look, who, last.res.hold, info, last.res.ledgerOnly, now - from)
-      }
-      return answer({ acquired: false, queued: false, error: LEFT })
-    }
+    case 'left': return answer({ acquired: false, queued: false, error: LEFT })
     case 'keeps': return keepsAnswer(c, who, out.kept, req.ids)
     case 'cancelled': return answer({ acquired: false, queued: false, error: CANCELLED })
     case 'timeout': {

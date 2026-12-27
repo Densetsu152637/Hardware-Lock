@@ -16,7 +16,7 @@ import { fitInto, planOf } from './plan'
 import type { Want } from './plan'
 import { coveringLease, dropLeaseNow, ensureLeaseBeat, releaseLease } from './leasehold'
 import type { RunKind, RunOutcome } from './holds'
-import { serial } from './state'
+import { MINUTE_MS, serial } from './state'
 import type { Ctx, LeaseHold } from './state'
 
 // Taking leases for this session in lease mode: a command's lease (or the pinned tool lease that covers it), the
@@ -96,7 +96,7 @@ async function convert(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKin
   const now = await $.clock.now()
   const next: Lease = {
     ...res.lease, kind, amounts: fit.req.amounts, exclusive: [...fit.req.exclusive], reservedUntil: 0, acquiredAt: now, heartbeatAt: now, hardware: ask.hardware, reason: ask.reason,
-    class: plan.cls || ask.hardware, ...(fit.jobs !== undefined ? { jobs: fit.jobs } : {}),
+    shared: ask.shared, expectedEndAt: now + ask.minutes * MINUTE_MS, class: plan.cls || ask.hardware, ...(fit.jobs !== undefined ? { jobs: fit.jobs } : {}),
   }
   if (await writeLeaseRecord($, v2Of(l), res.name, next) !== 'kept') return admitHold(c, $, ask, kind, res)
   res.lease = next
@@ -166,11 +166,27 @@ export function acquireLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise
   })
 }
 
-/** Gives back the owner's unused reservation, if there still is one, on the lock chain. */
-export function dropReservation(c: Ctx, $: EngineInterface, who: Who): Promise<void> {
+/** Whether the owner's reservation holds all that `ask` wants. */
+async function reservationFits(c: Ctx, $: EngineInterface, ask: LeaseAsk, reserved: LeaseHold): Promise<boolean> {
+  const l = await layout(c, $)
+  return fitInto(planOf(ask.want, ask.ids, await capacitiesFor(c, $, l, ask.ids)), reserved.lease) !== null
+}
+
+/**
+ * Settles the owner's unused reservation for a `wait` that is in line, in one step on the lock chain: one that holds all
+ * the wait asks for becomes its lease (handed over with `onTaken`); one for something else goes back, because it would be
+ * held while waiting.
+ */
+export function settleReservation(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise<void> {
   return serial(c, async () => {
-    const reserved = reservationOf(c, who)
-    if (reserved) await dropLeaseNow(c, $, reserved)
+    const reserved = reservationOf(c, ask.who)
+    if (!reserved) return
+    if (!ask.abandoned?.() && (await reservationFits(c, $, ask, reserved))) {
+      const got = await convert(c, $, ask, 'tool')
+      if (got) await handOver(c, $, ask, got)
+    }
+    const unused = reservationOf(c, ask.who)
+    if (unused) await dropLeaseNow(c, $, unused)
   })
 }
 
@@ -186,7 +202,7 @@ export async function peekLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Prom
   if (own && own.who.agentId === ask.who.agentId) return { ok: true, held: own }
   const l = await layout(c, $)
   const reserved = reservationOf(c, ask.who)
-  if (reserved && fitInto(planOf(ask.want, ask.ids, await capacitiesFor(c, $, l, ask.ids)), reserved.lease)) return { ok: true, held: reserved }
+  if (reserved && (await reservationFits(c, $, ask, reserved))) return { ok: true, held: reserved }
   tick(c, await $.clock.now())
   return admit(c, $, l, {
     who: ask.who, ids: ask.ids, want: ask.want, deadline: ask.deadline, exempt: toolIdsOf(c, ask.who), look: true, ...(reserved ? { replaces: reserved.name } : {}),

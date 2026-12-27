@@ -66,7 +66,8 @@ test('mutex mode: a poll still looking at an older entry hands nothing to the wa
   expect(waiterFile(w, SID)?.resources).toEqual(['ram'])
   w.slowReads = undefined
   await w.clock.advance(5_000)
-  expect(ownerOf(w, 'cpu')).toBeUndefined()
+  // Nothing is taken for the entry that was replaced: the dead holder's lock is left to the next that asks for it.
+  expect(ownerOf(w, 'cpu')?.sessionId).toBe('other')
   holdAs(w, 'other', 0, {}, 'ram')
   freeLock(w, 'ram')
   await w.clock.advance(20_000)
