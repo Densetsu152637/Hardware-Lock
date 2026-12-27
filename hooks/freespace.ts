@@ -92,11 +92,23 @@ async function configured($: EngineInterface, project: string): Promise<boolean>
   return (await cargoConfigs($, project))?.some(text => MOVES_TARGET.test(text)) ?? true
 }
 
-/** `build.jobs` in a Cargo configuration, as a key of its `[build]` table or dotted; undefined when it names none. */
-const jobsIn = (text: string): string | undefined => {
-  const [root = '', ...tables] = text.split(/^(?=[ \t]*\[)/m)
-  const build = tables.find(t => /^[ \t]*\[\s*build\s*\]/.test(t)) ?? ''
-  return (/^[ \t]*build\s*\.\s*jobs\s*=\s*["']?(-?\w+)/m.exec(root) ?? /^[ \t]*jobs\s*=\s*["']?(-?\w+)/m.exec(build))?.[1]
+/** The forms of `build.jobs` that are read: dotted or in an inline table before any table, and a key of the `[build]` table. */
+const JOBS_AT_TOP = /^[ \t]*build[ \t]*(?:\.[ \t]*jobs[ \t]*=[ \t]*["']?(-?\d+|default)["']?\s*$|=[ \t]*\{[^{}"'\n]*\bjobs[ \t]*=[ \t]*(-?\d+)[ \t]*[,}])/m
+const JOBS_IN_BUILD = /^[ \t]*\[[ \t]*build[ \t]*\][^\n]*\n(?:[^\n]*\n)*?[ \t]*jobs[ \t]*=[ \t]*["']?(-?\d+|default)["']?\s*$/m
+
+/**
+ * `build.jobs` in a Cargo configuration; undefined when it names none, null when it may name one in a form not read here
+ * (or in a file it includes): the word `jobs` anywhere else but in the one place that was understood.
+ */
+const jobsIn = (text: string): string | undefined | null => {
+  const bare = text.replace(/^[ \t]*#.*$|#[^"'\n]*$/gm, '')
+  const named = bare.match(/\bjobs\b/g)?.length ?? 0
+  if (named === 0) return /^[ \t]*include\b/m.test(bare) ? null : undefined
+  // Split before each line that starts with `[`, the first included: a table, or a line of an array, which hides what follows.
+  const [root = '', ...tables] = `\n${bare}`.split(/\n(?=[ \t]*\[)/)
+  const top = JOBS_AT_TOP.exec(root)
+  const found = top?.[1] ?? top?.[2] ?? tables.map(t => JOBS_IN_BUILD.exec(t)?.[1]).find(x => x !== undefined)
+  return named === 1 ? found ?? null : null
 }
 
 /** A job count as Cargo reads it on `cores` cores: a number, or below 0 all cores but that many; undefined for `default` and text. */
@@ -117,7 +129,9 @@ export async function cargoCounts($: EngineInterface, folders: readonly string[]
   if (!folders || folders.length === 0) return null
   const all = await Promise.all(folders.map(f => cargoConfigs($, nativePath(f, isWindows))))
   if (all.some(texts => texts === null)) return null
-  const jobs = all.map(texts => cargoCount(texts?.map(jobsIn).find(x => x !== undefined), cores))
+  const texts = all.map(files => files?.map(jobsIn).find(x => x !== undefined))
+  if (texts.some(x => x === null)) return null
+  const jobs = texts.map(x => cargoCount(x ?? undefined, cores))
   // Folders that disagree: a limit for the whole line could raise one of them.
   if (new Set(jobs).size > 1) return null
   return known(jobs[0])

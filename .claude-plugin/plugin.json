@@ -156,11 +156,11 @@
     "lowPriority": {
       "type": "string",
       "title": "Run admitted commands below normal priority",
-      "description": "on: a command the lock admits runs below normal priority, with all it starts, where your permission rules allow it by themselves. always: also where you or auto mode would be asked; the question then shows the longer command. off: normal priority (for benchmarks).",
-      "default": "on",
+      "description": "always: a command the lock admits runs below normal priority, with all it starts; where you or auto mode are asked, the question shows the longer command. on: only where your permission rules allow the longer command by themselves. off: normal priority (for benchmarks).",
+      "default": "always",
       "options": [
-        "on",
         "always",
+        "on",
         "off"
       ]
     }

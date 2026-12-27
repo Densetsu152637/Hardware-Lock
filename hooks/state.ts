@@ -233,7 +233,7 @@ export const newCtx = (): Ctx => ({
     learn: LEASE_DEFAULTS.learn,
     minFreeDiskGiB: DEFAULT_MIN_FREE_DISK_GIB,
     ownerActive: { ...OWNER_ACTIVE_DEFAULTS },
-    lowPriority: 'on',
+    lowPriority: 'always',
   },
   layoutCache: null,
   agentNames: new Map<string, string>(),

@@ -101,6 +101,16 @@ async function boundToReserve(c: Ctx, $: EngineInterface, who: Who, job: LockJob
   return cargo && { ...cargo, k }
 }
 
+/** While the owner is active: says when a command uses more cores than the tool lease it runs in holds, which nobody else's admission then sees. */
+async function overLease(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadline'>, claim: LeaseClaim): Promise<string[]> {
+  const { kind, amounts, exclusive } = claim.hold.lease
+  const has = amounts.cpu
+  if (kind !== 'tool' || has === undefined || exclusive.includes('cpu')) return []
+  const caps = await capacitiesFor(c, $, await layout(c, $), ['cpu'])
+  const uses = capacityIn(caps, 'cpu').full === undefined ? 0 : planOf(ask.want, ask.ids, caps).fixed?.amounts.cpu ?? 0
+  return uses > has ? [`${TAG} This command can use ${uses} cores and its lease holds ${has}: give it a count of ${has}, or acquire cpu ${uses} for it.`] : []
+}
+
 /** Runs a command with its lease, taken within the hook's budget, or refuses it; releases the lease when it ends (a background job keeps it). */
 export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: ToolCallArgs[2], job: LockJob, budget: Budget): Promise<CallResult> {
   const who = await whoOf($, job.agentId)
@@ -114,7 +124,7 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   // The permission check comes before the admission, so a command that must run as written is admitted for all it uses.
   const heldCall = held?.text && !adjust ? await callToRun(c, $, e, null, held.text) : null
   // A count adjustJobs chooses stays open; the test threads are bounded either way.
-  const demands = !held ? job.demands : adjust ? job.demands.map((d, i) => (d.jobs ? { ...d, jobs: { ...d.jobs, testThreads: held.demands[i]?.jobs?.testThreads } } : d)) : heldCall === e ? held.asWritten : held.demands
+  const demands = !held ? job.demands : adjust ? job.demands.map((d, i) => (d.jobs ? { ...d, jobs: { ...d.jobs, testThreads: held.demands[i]?.jobs?.testThreads } } : d)) : heldCall?.call === e ? held.asWritten : held.demands
   const gpu = Number(/\bCUDA_VISIBLE_DEVICES\s*=\s*['"]?(\d+)/.exec(job.command)?.[1] ?? 0)
   const ask = { who, ids: job.ids, want: { kind: 'rules' as const, demands, adjustJobs: adjust, gpu }, hardware: job.labels, reason: job.command.slice(0, REASON_MAX), minutes: DEFAULT_EXPECTED_MIN, shared: false }
   const got = await leaseFor(c, $, ask, job, budget).catch((err: unknown) => ({ thrown: messageOf(err) }))
@@ -131,10 +141,11 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   const rewritten = threads !== undefined ? limitTestThreads(sized ?? job.command, job.demands, Math.min(k ?? threads, threads), shell) ?? sized : sized
   let ran = false
   try {
-    const call = heldCall ?? await callToRun(c, $, e, rewritten, sized ? null : held?.text ?? null)
+    const over = await overLease(c, $, ask, claim).catch(() => [])
+    const { call, notes: missed } = heldCall ?? await callToRun(c, $, e, rewritten, sized ? null : held?.text ?? null)
     const result = await budget.beneath(() => next(call))
     ran = result.deny === undefined && result.isError !== true
-    return withNotes(result, ran ? notes : [])
+    return withNotes(result, ran ? [...notes, ...missed, ...over] : [])
   } finally {
     const frees = unclaimLease(c, $, claim, ran ? 'ran' : 'not-run')
     if (frees.length > 0) await settleWithin($, Promise.all(frees), (await budget.left()) - BUDGET_MARGIN_MS)

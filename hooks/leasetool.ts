@@ -43,6 +43,9 @@ async function grantedAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, h
   setStatus(c, $)
   const caps = await capacitiesFor(c, $, look.l, ids)
   const warnings = await loadCheck(c, $, ids)
+  // More than the owner's reserve leaves is granted as asked, since the run may use it, and nothing runs beside it.
+  const { cap, full } = capacityIn(caps, 'cpu')
+  const over = full !== undefined && (hold.lease.amounts.cpu ?? 0) > cap ? ` The owner is active and leaves ${cap} cores: hold the run to that (-j ${cap}) where you can.` : ''
   return answer({
     acquired: true, resources: ids, granted: hold.lease.amounts, exclusive: hold.lease.exclusive.length > 0 ? hold.lease.exclusive : undefined,
     capacity: Object.fromEntries(ids.map(id => [id, { amount: capacityIn(caps, id).cap, unit: capacityIn(caps, id).unit }])),
@@ -50,7 +53,7 @@ async function grantedAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, h
     ledgerOnly: ledgerOnly.length > 0 ? ledgerOnly : undefined,
     loadWarnings: warnings.length > 0 ? warnings : undefined,
     problems: queueProblem === undefined ? undefined : [queueProblem],
-    note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends. Only the granted amounts are yours: other jobs may run beside them. If the run needs more, acquire again with amounts or exclusive.',
+    note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends. Only the granted amounts are yours: other jobs may run beside them. If the run needs more, acquire again with amounts or exclusive.' + over,
   })
 }
 

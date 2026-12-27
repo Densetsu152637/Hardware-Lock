@@ -564,9 +564,9 @@ say. Every version ignores fields it does not know; a version before 0.5.0 drops
 then uses the value it read last, and measures again at most once a minute when it asks for cores or RAM.
 
 While `now − inputAt` is under `ownerActiveMinutes`, `capacitiesFor` gives the cpu a capacity of cores − reserve, and
-keeps the full one beside it (`full`). Only a count the lock itself sets or tells is cut to the first: a build whose
-command is rewritten before its admission, `adjustJobs`, and the tool's grant. Every other request, claim and waiter keeps
-the count its command runs with, up to `full`, so a lease never understates its job. The ledger clause admits up to
+keeps the full one beside it (`full`). Only a count the lock itself sets is cut to the first: a build whose
+command is rewritten before its admission, and `adjustJobs`. Every other request, claim and waiter, a tool call's too, keeps
+the count it names or its command runs with, up to `full`, so a lease never understates its job. The ledger clause admits up to
 `max(capacity, min(request, full))`: a request over the capacity needs a machine with no other grant, and is servable. The
 live clause keeps the machine's full core count: the owner's own programs use the reserve first, and for a request over
 the capacity their use up to the reserve counts as none. RAM keeps its capacity; its margin

@@ -46,14 +46,19 @@ test('active: new admissions leave 4 of 24 cores free, status says so; away for 
   shell(on)
   const w = await rig($, on)
   inputWas(w, 1_000)
-  expect((await lock($, cpu(24))).granted).toEqual({ cpu: 20 })
+  leaseAs(w, 'other', { cpu: 18 })
+  const p = lock($, cpu(3))
+  await w.clock.advance(7_000)
+  expect((await p).acquired).toBe(false)
+  await lock($, { action: 'release' })
+  expect((await lock($, cpu(2))).granted).toEqual({ cpu: 2 })
   const status = await lock($, { action: 'status' })
   expect(status.owner).toBe('owner active, 4 cores and 10922 MiB of RAM reserved (a job that cannot be held to that runs alone)')
   expect(await runCommand($, 'hwlock', 'status')).toContain('owner active, 4 cores')
   await lock($, { action: 'release' })
   inputWas(w, 5 * MIN)
   await w.clock.advance(11_000)
-  expect((await lock($, cpu(24))).granted).toEqual({ cpu: 24 })
+  expect((await lock($, cpu(6))).granted).toEqual({ cpu: 6 })
   expect((await lock($, { action: 'status' })).owner).toBe('not active, nothing reserved')
 })
 
@@ -86,7 +91,7 @@ test('no starvation: a job queued for more cores than are left is served with th
   for (const k of [...w.files.keys(), ...w.dirs.keys()]) if (k.includes(other)) { w.files.delete(k); w.dirs.delete(k) }
   await w.clock.advance(60_000)
   expect(waiterFile(w, SID)).toBeFalsy()
-  expect((await lock($, cpu(24))).granted).toEqual({ cpu: 20 })
+  expect((await lock($, cpu(24))).granted).toEqual({ cpu: 24 })
 })
 
 test('no starvation: the RAM reserve holds beside other jobs and gives way to one that could not run beside it even alone', () => {
@@ -113,7 +118,9 @@ test('options: the minutes and the reserve are the owner\'s to set', { options: 
   shell(on)
   const w = await rig($, on)
   inputWas(w, 29 * MIN)
-  expect((await lock($, cpu(24))).granted).toEqual({ cpu: 14 })
+  const got = await lock($, cpu(24))
+  expect(got.capacity).toEqual({ cpu: { amount: 14, unit: 'core' } })
+  expect(got.note).toContain('-j 14')
 })
 
 test('unknown input (null on Windows, no answer elsewhere) counts as not active', LEASES, async ($, on) => {
@@ -144,12 +151,12 @@ test('an older session writes the samples without the last input: it is measured
   await lock($, { action: 'release' })
   const first = samples()
   older()
-  expect((await lock($, cpu(24))).granted).toEqual({ cpu: 20 })
+  expect((await lock($, cpu(24))).note).toContain('leaves 20 cores')
   expect(samples()).toBe(first)
   await lock($, { action: 'release' })
   await w.clock.advance(61_000)
   older()
-  expect((await lock($, cpu(24))).granted).toEqual({ cpu: 20 })
+  expect((await lock($, cpu(24))).note).toContain('leaves 20 cores')
   expect(samples()).toBe(first + 1)
 })
 

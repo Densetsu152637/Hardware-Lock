@@ -141,10 +141,10 @@ async function runLocked(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], next: T
   const notes = await notesFor(c, $, job, claims.filter(cl => cl.hold.who.agentId === who.agentId).map(cl => cl.hold.id))
   let ran = false
   try {
-    const call = await callToRun(c, $, e, null, null)
+    const { call, notes: missed } = await callToRun(c, $, e, null, null)
     const result = await budget.beneath(() => next(call))
     ran = result.deny === undefined && result.isError !== true
-    return withNotes(result, ran ? notes : [])
+    return withNotes(result, ran ? [...notes, ...missed] : [])
   } finally {
     // A background job that did not run (refused, failed or thrown) keeps nothing: its holds are freed like a foreground command's.
     const frees = unclaim(c, $, claims, ran ? 'ran' : 'not-run')

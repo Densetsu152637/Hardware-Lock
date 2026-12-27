@@ -94,6 +94,45 @@ for (const tool of ['Bash', 'PowerShell'] as const) {
   })
 }
 
+for (const [name, text, cpu] of [
+  ['[build] on the first line', '[build]\njobs = 4\n', 4],
+  ['[build] on the first line, CRLF', '[build]\r\njobs = 4 # few\r\n', 4],
+  ['an inline table', 'build = { jobs = 4 }\n', 4],
+  ['all cores by name', '[build]\njobs = "default"\n', 20],
+  // Not read: left as written, and booked with every core.
+  ['a line of an array before it', '[build]\nrustflags = [\n["-C"],\n]\njobs = 4\n', 24],
+  ['a number form it does not know', '[build]\njobs = 1_0\n', 24],
+  ['a quoted key', '[build]\n"jobs" = 4\n', 24],
+  ['an included file', 'include = ["other.toml"]\n', 24],
+] as const) {
+  test(`Cargo's configuration never has its count raised: ${name}`, LEASES, async ($, on) => {
+    const { w, seen } = await active($, on)
+    w.files.set(CONFIG, text)
+    expect((await granted($, w, 'cargo build')).cpu).toBe(cpu)
+    expect(seen.ran[0]?.includes('CARGO_BUILD_JOBS')).toBe(cpu === 20)
+  })
+}
+
+test('a tool lease for more cores than are left holds them all, so nothing is added beside the job in it when the owner leaves', LEASES, async ($, on) => {
+  const { w } = await active($, on)
+  const got = await lock($, { action: 'acquire', amounts: { cpu: 24 }, resources: ['cpu', 'ram', 'disk'], reason: 'x' })
+  expect((got.granted as Record<string, number>).cpu).toBe(24)
+  expect(got.note).toContain('-j 20')
+  expect((await bash($, 'dotnet build')).context?.join() ?? '').not.toContain('its lease holds')
+  inputWas(w, 60 * 60_000)
+  await w.clock.advance(11_000)
+  const p = lock($, { action: 'acquire', amounts: { cpu: 4 }, reason: 'x', agentId: 'a1' })
+  await w.clock.advance(7_000)
+  expect((await p).acquired).toBe(false)
+})
+
+test('a command that uses more cores than the tool lease it runs in says so', LEASES, async ($, on) => {
+  await active($, on)
+  await lock($, { action: 'acquire', amounts: { cpu: 20 }, resources: ['cpu', 'ram', 'disk'], reason: 'x' })
+  expect((await bash($, 'dotnet build')).context?.join()).toContain('can use 24 cores and its lease holds 20')
+  expect((await bash($, 'cargo build')).context?.join() ?? '').not.toContain('its lease holds')
+})
+
 test('what the limit would not reach is left as written; the variables in front never raise a count the shell has', () => {
   const bound = (command: string, known = {}) => boundCargo(command, classify(command, compileRules([]), { builds: true, shell: 'Bash' }).demands, 20, 'Bash', known)
   for (const c of ['cargo build && cargo build -j 24', 'cargo --config build.jobs=24 build', 'cargo build && cargo test -- --test-threads 24', 'cargo build && make', "cargo build 'x"]) expect(bound(c)).toBeNull()
@@ -101,7 +140,7 @@ test('what the limit would not reach is left as written; the variables in front 
   expect(bound('cargo test', { jobs: 4, threads: 2 })).toMatchObject({ text: null, demands: [{ jobs: { ask: { kind: 'given', j: 4 }, testThreads: 2 } }] })
 })
 
-test('the engine would ask: the question is about the command as written, and that runs', LEASES, async ($, on) => {
+test('lowPriority on: where the engine would ask, the question is about the command as written, and that runs', { options: { lockModel: 'leases', lowPriority: 'on' } }, async ($, on) => {
   const put: string[] = []
   // The lock's own questions carry no call id; the call's own check is the one a person would see.
   on('tool.check', (_$, e) => {
@@ -116,7 +155,7 @@ test('the engine would ask: the question is about the command as written, and th
   expect(put).toEqual(['cargo build', 'cargo build'])
 })
 
-test('lowPriority always: where the engine would ask, it asks about the lowered text; a denied text is never put to it', { options: { lockModel: 'leases', lowPriority: 'always' } }, async ($, on) => {
+test('by default, where the engine would ask, it asks about the lowered and bounded text; a denied text is never put to it', LEASES, async ($, on) => {
   const put: string[] = []
   let changed = 'ask'
   on('tool.check', (_$, e) => {
@@ -126,11 +165,13 @@ test('lowPriority always: where the engine would ask, it asks about the lowered 
     return { decision: 'allow' } as never
   })
   shell(on)
-  machineIs(await rig($, on), 24, 65_536, 2_048)
-  await bash($, 'cargo build')
+  const w = await rig($, on)
+  inputWas(w, 0)
+  expect(await granted($, w, 'cargo build')).toEqual({ cpu: 20, ram: 16_384 })
+  await lock($, { action: 'release' })
   changed = 'deny'
-  await bash($, 'cargo build')
-  expect(put).toEqual([lowered('cargo build', 'Bash'), 'cargo build'])
+  expect((await bash($, 'cargo build')).context?.join()).toContain('ran at normal priority and without the job limit')
+  expect(put).toEqual([lowered(`${JOBS_20}cargo build`, 'Bash'), 'cargo build'])
 })
 
 test('two permission checks per command at most, and a slow engine holds it for 20 ms at most', LEASES, async ($, on) => {
@@ -147,7 +188,7 @@ test('two permission checks per command at most, and a slow engine holds it for 
   slow = 2
   const p = bash($, 'dotnet build')
   await w.clock.advance(20)
-  await p
+  expect((await p).context?.join()).toContain('ran at normal priority: the permission check of its longer text took over 20 ms')
   for (const done of waiting) done()
   expect(seen.ran.at(-1)).toBe('dotnet build')
 })

@@ -13,7 +13,7 @@ import type { Profiles } from './profiles'
 /** What a job wants: the demands of its matched rules, or a tool call's amounts (the rest of its ids at the default share, or all exclusive). */
 export type Want =
   | { kind: 'rules'; demands: readonly RuleDemand[]; adjustJobs: boolean; /** The GPU the command names with CUDA_VISIBLE_DEVICES (else GPU 0). */ gpu?: number }
-  | { kind: 'tool'; amounts: Readonly<Record<string, Amount>>; exclusive: boolean; shares: Readonly<Shares>; /** A waiter's reservation: its job's real count, not cut to what the owner's reserve leaves. */ isReservation?: boolean }
+  | { kind: 'tool'; amounts: Readonly<Record<string, Amount>>; exclusive: boolean; shares: Readonly<Shares> }
 
 /** A request ready for the ledger: fixed, or elastic in the parallelism `j` from `lo` to `hi` (the largest that fits wins). */
 export type Plan = {
@@ -73,9 +73,9 @@ const rulesAt = (demands: readonly RuleDemand[], ids: readonly string[], cores: 
 /**
  * The plan of a job that needs `ids`. Rules: each rule's prior at its parallelism; with adjustJobs on and no count given,
  * elastic in [max(2, cores/4), cores]. A tool call: its amounts, the rest of its ids at the default share (or whole
- * when exclusive), told what it was granted. Undetected resources (mutexes) are taken whole, as in 0.3. While the owner is
- * active only a count this lock chooses or tells the caller is cut to what the reserve leaves: a command that runs on
- * every core, or names a larger count, is recorded with it.
+ * when exclusive). Undetected resources (mutexes) are taken whole, as in 0.3. While the owner is
+ * active only a count this lock chooses is cut to what the reserve leaves: a command or
+ * a tool call that names a larger count, or runs on every core, is recorded with it.
  */
 export const planOf = (want: Want, asked: readonly string[], caps: Readonly<Record<string, Capacity>>, profiles?: Profiles): Plan => {
   const gpu = want.kind === 'rules' ? want.gpu ?? 0 : 0
@@ -85,9 +85,7 @@ export const planOf = (want: Want, asked: readonly string[], caps: Readonly<Reco
   const most = cpu.mutex ? 1 : mostOf(cpu)
   if (want.kind === 'tool') {
     const amounts: Record<string, Amount> = Object.fromEntries([...new Set([...ids, ...Object.keys(want.amounts)])].map(id => {
-      const given = want.amounts[id]
-      if (typeof given === 'number' && !want.isReservation) return [id, Math.min(given, capacityIn(caps, id).cap)]
-      return [id, given ?? (want.exclusive ? 'all' : shareOf(id, capacityIn(caps, id), want.shares))]
+      return [id, want.amounts[id] ?? (want.exclusive ? 'all' : shareOf(id, capacityIn(caps, id), want.shares))]
     }))
     return { ids: Object.keys(amounts).sort(), cls: '', fixed: requestOf(amounts, caps) }
   }

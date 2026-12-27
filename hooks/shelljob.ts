@@ -14,7 +14,7 @@ import { queueWithin } from './waiting'
 import { jobsAskedBy } from './busygate'
 import { capacityIn, mostOf } from './capacity'
 import { capacitiesFor } from './machine'
-import { runText } from './lowpriority'
+import { mayPrefix, runText } from './lowpriority'
 import type { Ctx } from './state'
 
 // What the shell guard's two lock models share: the job a command is, its refusal text (and queueing), the advisory
@@ -39,20 +39,24 @@ export type CallResult = EventResult<'tool.call'>
 /** A command to run with its locks: its text, how it runs, its agent, the resource ids it needs, its labels, whether only build rules matched, and (lease mode) its rules' demands. */
 export type LockJob = { command: string; run: RunKind; agentId: unknown; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** Why each disk is counted. */ disks?: string }
 
-/** The longest the two permission checks of a changed command (made at once) may hold the hook: past it the command runs unchanged. */
+/** The longest the two permission checks of a changed command (made at once) may hold the hook: past it the command runs unchanged, and its result says so. */
 const CHECK_MS = 20
 
-/** The call an admitted command runs as: `command` (the text a rewrite gave it, else its own), with its job count bounded to `limited` and below normal priority where that is on and the engine allows both texts (lowpriority.ts); `e` itself when nothing changes. */
-export async function callToRun(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], command: string | null, limited: string | null): Promise<ToolCallArgs[1]> {
-  if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return e
+/** The call an admitted command runs as: `command` (the text a rewrite gave it, else its own), with its job count bounded to `limited` and below normal priority where that is on and the engine allows both texts (lowpriority.ts); `e` itself when nothing changes. `notes` say when it runs at normal priority or without the bound all the same. */
+export async function callToRun(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], command: string | null, limited: string | null): Promise<{ call: ToolCallArgs[1]; notes: string[] }> {
+  if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return { call: e, notes: [] }
   const { tool, ...input } = e
   const asked = command ?? e.command
+  let why = mayPrefix(asked, tool) ? 'your permission rules allow it, but not the longer text that lowers it' : 'its text must stay first in the script'
   const text = await new Promise<string>(resolve => {
-    const timer = $.clock.after(CHECK_MS, () => resolve(asked))
-    runText($, tool, input, asked, limited, c.cfg.lowPriority).then(t => { timer.cancel(); resolve(t) }, () => { timer.cancel(); resolve(asked) })
+    const asWritten = (reason: string) => { why = reason; resolve(asked) }
+    const timer = $.clock.after(CHECK_MS, () => asWritten(`the permission check of its longer text took over ${CHECK_MS} ms`))
+    runText($, tool, input, asked, limited, c.cfg.lowPriority).then(t => { timer.cancel(); resolve(t) }, () => { timer.cancel(); asWritten('the permission check of its longer text failed') })
   })
-  if (text === e.command) return e
-  return e.tool === 'Bash' ? { ...e, command: text } : { ...e, command: text }
+  const missed = [...(c.cfg.lowPriority !== 'off' ? ['at normal priority'] : []), ...(limited !== null ? ['without the job limit for the active owner'] : [])]
+  const notes = text === asked && missed.length > 0 ? [`${TAG} This command ran ${missed.join(' and ')}: ${why}.`] : []
+  if (text === e.command) return { call: e, notes }
+  return { call: e.tool === 'Bash' ? { ...e, command: text } : { ...e, command: text }, notes }
 }
 
 /** Why the locks of a command were not had: who holds what, or an error ('busy': not in time; the owner may queue). */

@@ -44,7 +44,7 @@ test('a permission rule that covers only the command itself goes on working: it 
   decides(on, c => (c.startsWith('cargo') ? 'allow' : 'ask'))
   const seen = shell(on)
   machineIs(await rig($, on), 24, 65_536, 2_048)
-  await bash($, BUILD)
+  expect((await bash($, BUILD)).context?.join()).toContain('ran at normal priority: your permission rules')
   expect(seen.ran).toEqual([BUILD])
 })
 
