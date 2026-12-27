@@ -89,6 +89,7 @@ export type WaitCall = {
   leave: () => void
   /** It stopped waiting in line (answered, timed out or cancelled): nothing is granted to it there any more. */
   isOver: boolean
+  /** What it was given. Its own first attempt sets it; the poll grants it with `grant`, which also wakes it. */
   granted: WaitGrant | null
   grant: (g: WaitGrant) => void
   /** Settles when it is granted or its caller is gone. */

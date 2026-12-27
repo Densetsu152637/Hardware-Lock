@@ -79,7 +79,7 @@ export async function attemptLease(c: Ctx, $: EngineInterface, who: Who, req: Le
   const deadline = (await $.clock.now()) + ms - STEP_MARGIN_MS
   const res = await within<LeaseTaken | LeaseRefusal>($, ms, abandoned => acquireLease(c, $, {
     who, ids: req.ids, want: req.want, hardware: info.hardware, reason: info.reason, minutes: info.minutes, shared: info.shared, deadline,
-    abandoned: () => abandoned() || call?.isGone() === true, onTaken: t => call?.grant({ hold: t.hold, existing: t.existing, ledgerOnly: t.ledgerOnly, taken: [] }),
+    abandoned: () => abandoned() || call?.isGone() === true, onTaken: t => { if (call) call.granted = { hold: t.hold, existing: t.existing, ledgerOnly: t.ledgerOnly, taken: [] } },
   }), {
     busy: () => busyLease('busy'), error: message => busyLease(message),
     late: late => {

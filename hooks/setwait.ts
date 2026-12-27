@@ -54,7 +54,7 @@ export async function acquiredAnswer(c: Ctx, $: EngineInterface, look: Look, who
 /** Takes the named set for `who` within `ms`, all or none (for a `wait`: handed to its `call`); what comes too late is given back. */
 export function takeSet(c: Ctx, $: EngineInterface, who: Who, ids: string[], info: TakeInfo, ms: number, call?: WaitCall): Promise<SetResult> {
   return within<SetResult>($, ms, abandoned => acquirePinned(c, $, who, ids, {
-    ...info, abandoned: () => abandoned() || call?.isGone() === true, onTaken: taken => call?.grant({ hold: null, existing: false, ledgerOnly: [], taken }),
+    ...info, abandoned: () => abandoned() || call?.isGone() === true, onTaken: taken => { if (call) call.granted = { hold: null, existing: false, ledgerOnly: [], taken } },
   }), {
     busy, error: message => ({ ok: false, held: [], error: message }),
     late: late => {

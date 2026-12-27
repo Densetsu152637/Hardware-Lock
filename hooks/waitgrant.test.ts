@@ -98,8 +98,9 @@ test('wait: cancelled while its answer is being made after the grant, the lease 
   await pass(w, 30_000, [name])
   freeLease(w, name)
   w.slowProcess = 700
-  for (let i = 0; i < 200 && !(mine(w).length > 0 && waiterFile(w, SID) === undefined); i++) await w.clock.advance(100)
+  for (let i = 0; i < 600 && !(mine(w).length > 0 && waiterFile(w, SID) === undefined); i++) await w.clock.advance(100)
   expect(mine(w)).toHaveLength(1)
+  expect(waiterFile(w, SID)).toBeUndefined()
   expect(call.done).toBe(null)
   w.files.set('C:/give-up', '')
   await w.clock.advance(5_000)
