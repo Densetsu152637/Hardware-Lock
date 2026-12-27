@@ -174,3 +174,37 @@ test('a wait that names nothing brings a lapsed claim back, from its old place',
   await pass(w, 40_000)
   expect(got).toMatchObject({ acquired: true, granted: BIG })
 })
+
+test('a repeated wait for every core lets the owner of the disk it waits for finish its job, and is served after it', { ...LEASES, timeoutMs: 180_000 }, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  measured(w)
+  for (const id of ['holder', 'big', 'stranger']) w.agents.push({ id, status: 'running' })
+  const tries = async (agentId: string, amounts: Record<string, number>): Promise<boolean> => {
+    const asked = lock($, { action: 'acquire', amounts, reason: agentId, agentId })
+    await w.clock.advance(3_000)
+    return (await asked).acquired === true
+  }
+  // The mechanical disk: its lease counts in full however idle it is.
+  expect(await tries('holder', { 'disk-1': 60 })).toBe(true)
+  const from = w.clock.now()
+  const answers: Answer[] = []
+  const again = (): void => {
+    void lock($, { action: 'wait', ...(answers.length === 0 ? { amounts: { cpu: CORES, 'disk-1': 60 } } : {}), reason: 'big', agentId: 'big' })
+      .then(a => { answers.push(a); if (!a.acquired && w.clock.now() - from < 60 * MIN) again() })
+  }
+  again()
+  await pass(w, 32 * MIN)
+  expect(answers.length > 2).toBe(true)
+  expect(answers.some(a => a.acquired)).toBe(false)
+  // Somebody big does not wait for is still held back; the owner of the disk is not.
+  expect(await tries('stranger', { cpu: 1, ram: 500 })).toBe(false)
+  await lock($, { action: 'release', agentId: 'stranger' })
+  expect(await tries('holder', { cpu: 1, ram: 500 })).toBe(true)
+  await pass(w, 2 * MIN)
+  await lock($, { action: 'release', agentId: 'holder' })
+  measured(w)
+  await pass(w, MIN)
+  expect(answers.at(-1)).toMatchObject({ acquired: true, granted: { cpu: CORES, 'disk-1': 60 } })
+  expect(leasesOn(w)).toHaveLength(1)
+})

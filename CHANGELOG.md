@@ -8,6 +8,7 @@
 - A refused `acquire`, build or other heavy command names both ways: go on and be told, or `wait`.
 - An `acquire` that uses a reservation made for its owner now also records its own `expectedMinutes` and `shareWithSubagents`; the lease kept the reservation's.
 - A waiter for a whole load is served while small jobs keep coming. Seen live on 0.4.12: a wait for 24 of 24 cores stood in line for over an hour while newer leases of 2 to 8 cores went past it. Written as the number 24 it was judged with the desktop's own use added, so it did not fit even on a machine without any lease, and such a waiter reserves nothing. An amount of cpu, GPU compute or a disk that equals the capacity now means the whole resource (`"all"`), in `acquire`, `peek` and `wait`: granted once no other lease holds any of it, and reserved for after 5 minutes in line. Sessions of 0.4 on the same lock folder honour that claim too. RAM and VRAM stay exact amounts.
+- An owner that keeps hardware a long waiter needs is no longer refused the rest of its job because of that waiter's claim. Example: one agent keeps a disk and asks for a core, while another has reserved every core and waits for that disk. Before, the claim was waived only on the resources the owner already held, so both waited, with a repeated `wait` for ever. Owners whose tool leases are not in the waiter's way are held back as before.
 - A wait queued by 0.4 with such a number keeps it when the session is reloaded: ask again to have it reserved for.
 
 ## 0.4.12
