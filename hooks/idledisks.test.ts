@@ -3,12 +3,16 @@ import { expect, test } from 'claude-code/testing'
 import { MIN, NOW, SID, addWaiter, bash, lock, rig, rowOf, runCommand, shell, waiterFile } from './harness'
 import type { World } from './harness'
 import { LEASES, guardAs, leaseAs, leasesOn, machineIs, v2Dir } from './leaserig'
-import { askFor, disksDo, oldLease, pass } from './idlerig'
+import { askFor, disksDo, engineOf, noting, oldLease, pass } from './idlerig'
 import type { DiskWork } from './idlerig'
 import { capacitiesOf } from './capacity'
 import { IDLE_AFTER_MS, IDLE_FLOOR, IDLE_MARGIN, USE_WINDOW_MS, advanceUse, busiestOf, countedLeases, newestUse } from './diskuse'
 import type { CountInput, DiskUse } from './diskuse'
+import { admit } from './admit'
 import { leaseOf } from './admitcore'
+import { layout } from './lockfs'
+import { detectDisks } from './probes'
+import { newCtx } from './state'
 import type { Lease } from './records'
 import { parseSamples } from './samples'
 
@@ -229,6 +233,28 @@ test('goal 5: another session takes the room while this one waits for the guard:
   w.dirs.delete(`${v2Dir(w)}/guard`)
   await w.clock.advance(3_000)
   expect((await mine).acquired).toBe(false)
+  expect(leasesOn(w).filter(l => l.lease.amounts['disk-0'] === 40)).toHaveLength(1)
+})
+
+test('goal 5: two sessions decide at the same moment on the same room: the guard lets one have it', LONG, async ($, on) => {
+  const noted = noting(on)
+  shell(on)
+  const w = await rig($, noted.on)
+  await watched($, w)
+  // Two sessions as two processes have them: each its own state and lock chain, one lock folder.
+  const twins = ['one', 'two'].map(sessionId => ({ sessionId, c: newCtx(), engine: engineOf(w, noted.handlers) }))
+  const run = Promise.all(twins.map(async ({ sessionId, c, engine }) => {
+    const l = await layout(c, engine)
+    await detectDisks(c, engine, l, 'fresh')
+    return admit(c, engine, l, {
+      who: { sessionId, agentId: '' }, ids: ['disk-0'], want: { kind: 'tool', amounts: { 'disk-0': 40 }, exclusive: false, shares: c.cfg.shares }, deadline: w.clock.now() + 8_000,
+      info: { sessionId, agentId: '', hardware: 'job', reason: '', kind: 'tool', shared: false, minutes: 30, reserveMs: 0 },
+    })
+  }))
+  await w.clock.advance(10_000)
+  const got = await run
+  expect(got.filter(r => r.ok)).toHaveLength(1)
+  expect(got.find(r => !r.ok)).toMatchObject({ kind: 'refused', short: [{ id: 'disk-0', free: 25, need: 40 }] })
   expect(leasesOn(w).filter(l => l.lease.amounts['disk-0'] === 40)).toHaveLength(1)
 })
 

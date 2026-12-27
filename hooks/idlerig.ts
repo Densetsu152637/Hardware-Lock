@@ -1,4 +1,6 @@
-import { NOW, lock } from './harness'
+import type { EngineInterface, On } from 'claude-code'
+
+import { HOME_WIN, NOW, lock } from './harness'
 import type { World } from './harness'
 import { leaseAs, leasesOn } from './leaserig'
 
@@ -54,4 +56,32 @@ export const askFor = async ($: Parameters<typeof lock>[0], w: World, amounts: R
   const p = lock($, { action: 'acquire', amounts, reason: agentId, agentId })
   await w.clock.advance(3_000)
   return p
+}
+
+/** Notes the rig's handlers as they are registered, so that another session's engine can be made of them (engineOf). */
+export const noting = (on: On): { on: On; handlers: Map<string, (...args: any[]) => any> } => {
+  const handlers = new Map<string, (...args: any[]) => any>()
+  const noted = (event: string, ...rest: any[]) => { handlers.set(event, rest.at(-1)); return (on as any)(event, ...rest) }
+  return { on: noted as never, handlers }
+}
+
+/**
+ * An engine for lock work as a second process has it, over the rig's files, processes and clock: for sessions beside the
+ * one the test drives. Its timers that repeat never fire.
+ */
+export const engineOf = (w: World, handlers: ReadonlyMap<string, (...args: any[]) => any>): EngineInterface => {
+  const call = async (event: string, e: Record<string, unknown>) => (await handlers.get(event)?.(null, e))?.value
+  const after = (ms: number, run: () => void) => { let live = true; void w.clock.sleep(ms).then(() => { if (live) run() }); return { cancel: () => { live = false } } }
+  return {
+    clock: { now: async () => w.clock.now(), sleep: (ms: number) => w.clock.sleep(ms), after, every: () => ({ cancel: () => undefined }) },
+    env: { get: async (name: string) => (name === 'USERPROFILE' ? HOME_WIN : undefined) },
+    store: { get: async () => undefined, set: async () => undefined },
+    session: { cwd: async () => w.cwd },
+    agent: { list: () => call('agent.list', {}) },
+    fs: {
+      read: (path: string) => call('fs.read', { path }), stat: (path: string) => call('fs.stat', { path }), list: (path: string) => call('fs.list', { path }),
+      exists: (path: string) => call('fs.exists', { path }), write: (path: string, text: string) => call('fs.write', { path, text }),
+    },
+    process: { run: (argv: readonly string[]) => call('process.run', { argv }) },
+  } as never
 }
