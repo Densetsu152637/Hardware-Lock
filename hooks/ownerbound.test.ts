@@ -179,11 +179,11 @@ for (const [name, text] of [['an alias', '[alias]\nb = "build --jobs 4"\n'], ['a
 
 test('a tool lease smaller than its command: the acquire the note names enlarges it, keeps the rest, and ends the note', LEASES, async ($, on) => {
   const { w } = await active($, on)
-  await lock($, { action: 'acquire', amounts: { cpu: 20, gpu: 30 }, resources: ['cpu', 'ram', 'disk', 'gpu'], reason: 'x' })
+  await lock($, { action: 'acquire', amounts: { cpu: 20 }, resources: ['cpu', 'ram', 'disk', 'device'], reason: 'x' })
   expect((await bash($, 'dotnet build')).context?.join()).toContain('acquire cpu 24, which enlarges your lease')
   const got = await lock($, { action: 'acquire', amounts: { cpu: 24 }, reason: 'x' })
   expect(got.acquired).toBe(true)
-  expect(got.granted).toMatchObject({ cpu: 24, gpu: 30 })
+  expect(got.granted).toMatchObject({ cpu: 24, device: 1 })
   expect(leasesOn(w).map(x => x.lease.amounts.cpu)).toEqual([24])
   expect((await bash($, 'dotnet build')).context?.join() ?? '').not.toContain('its lease holds')
   // A smaller amount, or names only, is answered with the lease as it is.
