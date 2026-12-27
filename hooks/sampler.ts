@@ -141,9 +141,10 @@ const answeredOf = (d: Derived): Probe[] =>
 /**
  * Takes a sample of what `probes` cover, outside the guard, and writes it for every session: the measurements (only
  * what was measured now), the baselines moved by them and the active grants, the raw disk counters and peaks, and the
- * probes that answered. The resources measured are remembered by this session. Returns it.
+ * probes that answered. The resources measured are remembered by this session. With `write` false (a peek) no file is
+ * written. Returns it.
  */
-export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: ReadonlySet<Probe>, caps: Readonly<Record<string, Capacity>>): Promise<Samples> {
+export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: ReadonlySet<Probe>, caps: Readonly<Record<string, Capacity>>, write = true): Promise<Samples> {
   const prev = await readSamples($, v)
   // The leases are listed before measuring: one committed after the listing counts in full on top of the reading, never
   // subtracted from a reading that may not hold its use yet.
@@ -163,7 +164,7 @@ export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: Read
     ...(m.peaks ? { peaks: m.peaks } : {}), ...(m.listed ?? prev?.listed ? { listed: m.listed ?? prev?.listed } : {}), ...(m.cpuRaw ? { cpuRaw: m.cpuRaw } : {}),
   }
   const kept: Samples = { ...fresh, diskUse: diskUseOf(c, { ...fresh, ...(prev?.diskUse ? { diskUse: prev.diskUse } : {}) }) }
-  await writeSamples($, v, kept)
+  if (write) await writeSamples($, v, kept)
   return kept
 }
 
@@ -206,9 +207,10 @@ export async function probeUnavailable(c: Ctx, $: EngineInterface, l: Layout, id
 /**
  * The live readings for the measured resources of a request: from the samples file when it is at most READING_GATE_MS
  * old, else from a sample taken now (outside the guard). A resource whose probe exists but has no fresh reading waits
- * ('waiting for a reading'); one no probe can measure here is judged on the ledger alone. Never throws.
+ * ('waiting for a reading'); one no probe can measure here is judged on the ledger alone. With `write` false (a peek)
+ * the sample is not kept for others. Never throws.
  */
-export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly string[], caps: Readonly<Record<string, Capacity>>): Promise<LiveInputs> {
+export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly string[], caps: Readonly<Record<string, Capacity>>, write = true): Promise<LiveInputs> {
   const measured = ids.filter(id => probeOf(id) !== undefined && !(caps[id]?.mutex ?? true))
   if (measured.length === 0) return { live: {}, waiting: [], ledgerOnly: [], use: {} }
   const probes = new Set(measured.flatMap(id => probeOf(id) ?? []))
@@ -217,7 +219,7 @@ export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly s
   const none = new Set<string>()
   for (const id of measured) if (await probeUnavailable(c, $, v.base, id, known)) none.add(id)
   const covered = (s: Samples | null) => s !== null && isFresh(s.at, now) && measured.every(id => s.derived.mem[id] !== undefined || s.derived.load[id] !== undefined || none.has(id))
-  const s = covered(known) ? known : await takeSample(c, $, v, probes, caps).catch(() => null)
+  const s = covered(known) ? known : await takeSample(c, $, v, probes, caps, write).catch(() => null)
   for (const id of measured) if (!none.has(id) && s && (await probeUnavailable(c, $, v.base, id, s))) none.add(id)
   const out: LiveInputs = { live: {}, waiting: [], ledgerOnly: [], use: s ? diskUseOf(c, s) : {}, ...(s ? { at: s.at, leaseIds: s.leaseIds ?? [] } : {}) }
   const at = await $.clock.now()

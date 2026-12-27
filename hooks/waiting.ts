@@ -11,7 +11,8 @@ import { dequeue, dropWaiter, readWaiters, readWaitersSettled, touchWaiter, wait
 import { setStatus } from './panelive'
 import { releaseHold } from './holds'
 import { releaseLease } from './leasehold'
-import { reserveLease } from './leaseclaim'
+import { acquireLease, reserveLease } from './leaseclaim'
+import type { LeaseAsk } from './leaseclaim'
 import { capacitiesFor } from './machine'
 import { liveFor } from './sampler'
 import { scanLeases } from './leasefs'
@@ -21,10 +22,10 @@ import { judgeLedger, waiterRequest } from './queueclaims'
 import { busyRule } from './busylive'
 import { barredWaiter } from './busygate'
 import type { BusySwitch } from './ownerbusy'
-import { acquireSetNow, claimsByAge, servable } from './acquire-set'
+import { acquirePinned, acquireSetNow, claimsByAge, servable } from './acquire-set'
 import type { SetResult } from './acquire-set'
 import { holdKey, serial, waiterSerial } from './state'
-import type { Ctx, Look, Wait } from './state'
+import type { Ctx, Look, Wait, WaitCall } from './state'
 
 // Waiting in line: queueing an owner, polling for its set, reserving it when it is first and free, and waking the owner.
 
@@ -32,7 +33,7 @@ import type { Ctx, Look, Wait } from './state'
 const RESERVE_GUARD_MS = 4_000
 
 /** What an owner queues for: the set, and the label and reason the others read. */
-export type QueueAsk = { who: Who; ids: string[]; hardware: string; reason: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number }
+export type QueueAsk = { who: Who; ids: string[]; hardware: string; reason: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number; /** The open `wait` call this queueing is for. */ call?: WaitCall }
 
 /** One poll's look at the locks: their layout and time, the waiting list read, the live 0.1.x holder if any, and (lease mode) the owner's switch while it is on. */
 type Round = Look & { all: readonly Waiter[]; legacy: Owner | null; busy: BusySwitch | null }
@@ -46,14 +47,18 @@ async function registeredOnDisk($: EngineInterface, look: Look, key: string): Pr
 /**
  * Puts an owner in line for a set (keeping its place if it is queued already) and starts polling for it. The owner is in
  * this session's line at once; its entry is written behind that (`written`), one write at a time, and a write that is
- * slow or fails is made again by the next poll.
+ * slow or fails is made again by the next poll. While a `wait` call of the owner is open its entry is that call's: a
+ * command refused beside it does not replace it.
  */
 async function queueOwner(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk): Promise<{ written: Promise<void> }> {
   const { who } = ask
   const key = ownerKeyOf(who)
+  const isTaken = () => { const open = openCall(c, key); return open !== undefined && open !== ask.call }
+  if (isTaken()) return { written: Promise.resolve() }
   const registeredAt = c.s.waits.get(key)?.registeredAt ?? (await registeredOnDisk($, look, key))
   // Read the line again after the awaits: a queueing of the same owner meanwhile keeps its place.
   const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}), ...(ask.jobs !== undefined ? { jobs: ask.jobs } : {}) }
+  if (isTaken()) return { written: Promise.resolve() }
   c.s.waits.set(key, wait)
   startPoll(c, $)
   setStatus(c, $)
@@ -67,6 +72,39 @@ async function queueOwner(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk)
 export async function queueWithin(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk, ms: number): Promise<void> {
   const q = await queueOwner(c, $, look, ask)
   await settleWithin($, q.written, ms)
+}
+
+/** The `wait` call of owner `key` that still waits, if any. */
+const openCall = (c: Ctx, key: string): WaitCall | undefined => {
+  const call = c.s.waitCalls.get(key)
+  return call && !call.isOver && !call.aborted() ? call : undefined
+}
+
+/**
+ * Ends a `wait` call whose caller is gone (interrupted, cancelled or ended): what it was granted is given back and its
+ * owner leaves the queue, so no lease is held and no place kept for nobody. May run twice for one call.
+ */
+export async function dropCall(c: Ctx, $: EngineInterface, call: WaitCall): Promise<void> {
+  const key = ownerKeyOf(call.who)
+  const { granted } = call
+  call.isOver = true
+  if (c.s.waitCalls.get(key) === call) c.s.waitCalls.delete(key)
+  if (granted?.hold && !granted.existing) await releaseLease(c, $, granted.hold).catch(() => false)
+  for (const id of granted?.taken ?? []) {
+    const h = c.s.holds.get(holdKey(call.who, id))
+    if (h) await releaseHold(c, $, h, { kind: 'on-purpose' })
+  }
+  const wait = c.s.waits.get(key)
+  if (wait && !granted) await dequeue(c, $, await layout(c, $), key, wait)
+  if (c.s.waits.size === 0) stopPoll(c)
+  setStatus(c, $)
+}
+
+/** Ends the `wait` calls whose dispatch was given up or whose subagent ended, when the call itself could not. */
+async function dropDeadCalls(c: Ctx, $: EngineInterface): Promise<void> {
+  for (const call of [...c.s.waitCalls.values()]) {
+    if (call.aborted() || (call.who.agentId && !(await agentRunning($, call.who.agentId)))) await dropCall(c, $, call)
+  }
 }
 
 /** Wake the waiting session: a note to a turn that is running, a prompt to one that is idle (or that ended meanwhile). */
@@ -129,6 +167,17 @@ async function pollWait(c: Ctx, $: EngineInterface, round: Round, key: string, w
   if (!(await setIsFree(c, $, round, wait)) || !(await isHeadOfAll(c, $, round, queue, me))) { await touchWaiter(c, $, l, key, wait, now); return }
   // First in line for all of it and all of it is free: take it for this owner, as a reservation, then tell it.
   if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) { await dequeue(c, $, l, key, wait); return } // the subagent ended: nothing to reserve for
+  const call = openCall(c, key)
+  if (call) {
+    const res = await acquirePinned(c, $, wait.who, wait.resources, { hardware: wait.hardware, reason: wait.reason, minutes: call.minutes, shared: call.shared, abandoned: () => call.isOver || call.aborted() })
+    if (!res.ok) { await touchWaiter(c, $, l, key, wait, now); return }
+    call.grant({ hold: null, existing: false, ledgerOnly: [], taken: res.taken })
+    // It timed out or was given up just then: the set goes back; only a time-out keeps the place in line.
+    if (call.isOver || call.aborted()) await dropCall(c, $, call)
+    if (call.isOver && !call.aborted()) await touchWaiter(c, $, l, key, wait, now)
+    else await dequeue(c, $, l, key, wait)
+    return
+  }
   const got = await reserveFor(c, $, wait, now)
   if (!got.ok) { await touchWaiter(c, $, l, key, wait, now); return }
   if (c.s.waits.get(key) !== wait || (wait.who.agentId && !(await agentRunning($, wait.who.agentId)))) {
@@ -168,20 +217,36 @@ async function leaseWaitFits(c: Ctx, $: EngineInterface, round: Round, key: stri
   return fits({ req: waiterRequest(waiterRecord(wait, round.now), caps), used, claimed: claims.claimed, caps, live: {} }).ok
 }
 
-/** One lease-mode poll for one wait: when its demand fits behind the waiters ahead, a reservation lease is committed for it under the guard (F8), and it is told. */
+/** One lease-mode poll for one wait: when its demand fits behind the waiters ahead, a reservation lease is committed for it under the guard (F8), and it is told. An owner whose `wait` call is open gets the lease itself, handed to that call. */
 async function pollLeaseWait(c: Ctx, $: EngineInterface, round: Round, key: string, wait: Wait) {
   const { l, now } = round
   // Barred by the owner's switch: no reservation is made for it; it stays in line and is looked at again at the next poll.
   if (round.busy && barredWaiter(round.busy, wait)) { await touchWaiter(c, $, l, key, wait, now); return }
   if (round.legacy !== null || !(await leaseWaitFits(c, $, round, key, wait))) { await touchWaiter(c, $, l, key, wait, now); return }
   if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) { await dequeue(c, $, l, key, wait); return }
-  const got = await reserveLease(c, $, {
-    who: wait.who, ids: wait.resources, hardware: wait.hardware, reason: wait.reason, minutes: DEFAULT_EXPECTED_MIN, shared: false, deadline: now + RESERVE_GUARD_MS,
+  const call = openCall(c, key)
+  const ask: LeaseAsk = {
+    who: wait.who, ids: wait.resources, hardware: wait.hardware, reason: wait.reason, minutes: call?.minutes ?? DEFAULT_EXPECTED_MIN, shared: call?.shared ?? false, deadline: now + RESERVE_GUARD_MS,
     want: { kind: 'tool', amounts: wait.amounts ?? {}, exclusive: wait.amounts === undefined, shares: c.cfg.shares },
-  })
+  }
+  const got = call ? await acquireLease(c, $, ask) : await reserveLease(c, $, ask)
   if (!got.ok) { await touchWaiter(c, $, l, key, wait, now); return }
-  if (c.s.waits.get(key) !== wait || (wait.who.agentId && !(await agentRunning($, wait.who.agentId)))) {
-    await releaseLease(c, $, got.hold).catch(() => false)
+  if (call && c.s.waits.get(key) === wait) {
+    if (call.isOver && !call.aborted()) {
+      // It timed out while its set was being taken: the lease goes back, the place in line stays, and the next poll reserves.
+      if (!got.existing) await releaseLease(c, $, got.hold).catch(() => false)
+      await touchWaiter(c, $, l, key, wait, now)
+      return
+    }
+    if (!call.isOver && !call.aborted()) {
+      // Handed over before anything else is awaited: from here on the call gives it back if its caller is gone.
+      call.grant({ hold: got.hold, existing: got.existing, ledgerOnly: got.ledgerOnly, taken: [] })
+      await dequeue(c, $, l, key, wait)
+      return
+    }
+  }
+  if (call || c.s.waits.get(key) !== wait || (wait.who.agentId && !(await agentRunning($, wait.who.agentId)))) {
+    if (!got.existing) await releaseLease(c, $, got.hold).catch(() => false)
     await dequeue(c, $, l, key, wait)
     return
   }
@@ -191,13 +256,14 @@ async function pollLeaseWait(c: Ctx, $: EngineInterface, round: Round, key: stri
 }
 
 async function pollOnce(c: Ctx, $: EngineInterface) {
-  if (c.s.polling || c.s.waits.size === 0 || c.s.ended) return
+  if (c.s.polling || (c.s.waits.size === 0 && c.s.waitCalls.size === 0) || c.s.ended) return
   c.s.polling = true
   const gen = c.generation
   try {
     const l = await layout(c, $)
     const now = await $.clock.now()
     tick(c, now)
+    await dropDeadCalls(c, $)
     const list = await readWaitersSettled($, l, now)
     if (list.kind === 'failed') return // the list cannot be read now: nobody is taken out of line; the next poll looks again
     const round: Round = { l, now, all: list.waiters, legacy: await legacyHolder(c, $, l), busy: c.cfg.lockModel === 'leases' ? (await busyRule(c, $))?.sw ?? null : null }

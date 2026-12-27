@@ -337,6 +337,9 @@ export const holderText = (o: Owner, now: number): string => {
 /** A resource a command could not take: held by an owner, or next in line for a waiter that has not been given it yet. */
 export type HeldView = { resource: string; holder: Owner | null; queuedFor?: Waiter; /** Lease mode: why it does not fit, when no holder alone explains it (measured use, a share too large). */ note?: string }
 
+/** The other way of a refused, queued owner: said by the shell guard. */
+export const OR_WAIT = 'When nothing else is left to do, call hardware_lock with action "wait" (no resources needed): it returns with the lease held, then run the command and release.'
+
 /** The deny text of the hook: what the command needs, who has it, and what happens next for the caller. */
 export const denyHeld = (labels: string, held: HeldView[], now: number, ctx: { agent: boolean; queued: boolean; ownMain: boolean; leases?: boolean }): string => {
   const who = (w: Waiter) => `session ${w.sessionId}${w.agentId ? ` (agent ${w.agentId})` : ''}`
@@ -344,9 +347,9 @@ export const denyHeld = (labels: string, held: HeldView[], now: number, ctx: { a
   const tail = ctx.ownMain
     ? ' It is held by your own main loop: ask it to acquire with shareWithSubagents (or to release it), then retry; the hardware_lock tool is the main loop\'s to call.'
     : ctx.agent && ctx.queued
-      ? ' You are queued: do other ready work and retry this command later; it will run once the lock is reserved for you (check with hardware_lock status).'
+      ? ` You are queued: do other ready work and retry this command later; it will run once the lock is reserved for you (check with hardware_lock status). ${OR_WAIT}`
       : ctx.queued
-        ? ' This session is queued for it and is told when it is reserved for this session (hardware_lock status shows the queue): do other ready work meanwhile, do not poll, and do not run the command another way.'
+        ? ` This session is queued for it and is told when it is reserved for this session (hardware_lock status shows the queue): do other ready work meanwhile, do not poll, and do not run the command another way. ${OR_WAIT}`
         : ' Do other ready work meanwhile, or call the hardware_lock tool with action "acquire" for the resources to queue and be told when they are free. Do not poll, and do not run the command another way.'
   return `${TAG} This command needs ${ctx.leases ? 'a share of' : 'exclusive use of'} hardware (${labels}), and ${parts.join('; ')}.${tail}`
 }

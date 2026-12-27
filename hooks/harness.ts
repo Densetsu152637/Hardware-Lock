@@ -51,6 +51,8 @@ export type World = {
   afterOwnerMove?: () => void
   /** The next this many renames of the lock directory fail while it still exists (a scanner holding it). */
   failMoves: number
+  /** The child process the tool's wait sleeps in cannot be started. */
+  noSleeper?: boolean
   /** The next this many renames onto owner.json fail while the lock directory exists. */
   failOwnerMoves: number
   /** Renames of a file onto a path that ends in this fail, for as long as it is set. */
@@ -199,6 +201,12 @@ export const rig = async ($: Engine, on: On, opts: Options = {}): Promise<World>
       const secs = Math.max(Math.round((clock.now() - (start ?? clock.now())) / 1000), 0)
       return answered(`${image.replace(/\.exe$/, '')} ${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}
 `)
+    }
+    // The sleeping child of the tool's wait: it takes its seconds of mock time.
+    if (argv[0] === 'ping' || argv[0] === 'sleep') {
+      if (w.noSleeper) throw new Error('ENOENT ping')
+      await clock.sleep((argv[0] === 'ping' ? Number(argv[2]) - 1 : Number(argv[1])) * 1000)
+      return res(0)
     }
     if (argv[0] === 'df') return answered(w.answers.free)
     if (argv[0] === 'powershell') return answered(joined.includes('DriveInfo') ? w.answers.free : joined.includes('Get-PhysicalDisk') ? w.answers.disks : joined.includes('NumberOfLogicalProcessors') ? w.answers.machine : joined.includes('PerfDisk') ? (w.perfAt ? w.perfAt(clock.now()) : w.answers.perf ? (w.answers.perf.length > 1 ? w.answers.perf.shift() ?? null : w.answers.perf[0] ?? null) : w.answers.readings) : joined.includes('Win32_OperatingSystem') ? w.answers.readings : null)

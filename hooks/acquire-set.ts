@@ -26,7 +26,7 @@ export type SetResult = { ok: true; taken: string[] } | Refused
 export const busy = (): Refused => ({ ok: false, held: [], error: 'busy' })
 
 /** What a take writes in the owner records (label, reason, expected minutes, shared with subagents), and whether its caller gave up. */
-export type AcquireInfo = TakeInfo & { /** The caller gave up: what was taken is given back. */ abandoned?: () => boolean }
+export type AcquireInfo = TakeInfo & { /** The caller gave up: what was taken is given back. */ abandoned?: () => boolean; /** A peek: look at every resource, take none, clean up nothing. */ look?: boolean }
 
 /**
  * A waiter queued for AGING_MS keeps its place on all its resources even while it cannot run yet, so jobs that overlap
@@ -81,11 +81,11 @@ export async function acquireSetNow(c: Ctx, $: EngineInterface, who: Who, ids: r
   const l = await layout(c, $)
   const t0 = await $.clock.now()
   tick(c, t0)
-  await sweepTombs($, l, t0)
+  if (!info.look) await sweepTombs($, l, t0)
   const wanted = sortIds(ids)
   const legacy = await legacyHolder(c, $, l)
   if (legacy) return { ok: false, held: wanted.map(resource => ({ resource, holder: legacy })) }
-  const list = await readWaitersSettled($, l, t0)
+  const list = await readWaitersSettled($, l, t0, !info.look)
   if (list.kind === 'failed') return { ok: false, held: [], error: WAITERS_UNREADABLE }
   const line: Line = { look: { l, now: t0 }, waiters: list.waiters, who }
   const taken: Hold[] = []
@@ -98,8 +98,8 @@ export async function acquireSetNow(c: Ctx, $: EngineInterface, who: Who, ids: r
     if (!own && coveringHold(c, who, id)) continue
     const rl = resLayout(l, id)
     const head = own ? undefined : await nextInLine(c, $, line, id)
-    if (held.length > 0 || error || head) {
-      // Failing, or not first in line: only look, so the answer names every holder.
+    if (info.look || held.length > 0 || error || head) {
+      // A peek, failing, or not first in line: only look, so the answer names every holder.
       const holder = holderOf(c, await snapshot($, rl), await $.clock.now())
       if (holder && !sameOwner(holder, who)) held.push({ resource: id, holder })
       else if (head) held.push({ resource: id, holder: null, queuedFor: head })

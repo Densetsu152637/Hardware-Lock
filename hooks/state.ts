@@ -70,6 +70,15 @@ export type LeaseHold = { name: string; who: Who; lease: Lease; refs: number; pi
 /** One owner of this session in line for a set. This record, not the file, says what it waits for and since when. */
 export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number }
 
+/** What a call of the tool that waits is given when its set is granted: the lease (null in mutex mode: its holds are pinned). */
+export type WaitGrant = { hold: LeaseHold | null; /** The owner held it before this grant: it is not given back when the call ends. */ existing: boolean; ledgerOnly: string[]; /** Mutex mode: the resources this grant took. */ taken: string[] }
+
+/**
+ * One open call of the tool's `wait`: who waits, what its lease will say, whether its dispatch was given up, and how the
+ * poll hands it the set. `isOver` once it stopped waiting (answered, timed out or cancelled): nothing is granted to it then.
+ */
+export type WaitCall = { who: Who; minutes: number; shared: boolean; aborted: () => boolean; isOver: boolean; granted: WaitGrant | null; grant: (g: WaitGrant) => void }
+
 /** Runs work one item at a time, in the order asked; a failed item does not stop the next. */
 const makeQueue = () => {
   let tail: Promise<unknown> = Promise.resolve()
@@ -86,6 +95,8 @@ export const freshState = () => ({
   heartbeat: null as Timer | null,
   waits: new Map<string, Wait>(),
   poll: null as Timer | null,
+  /** The open calls of the tool's `wait`, by owner key: the poll gives such an owner its lease itself, not a reservation. */
+  waitCalls: new Map<string, WaitCall>(),
   ticker: null as Timer | null,
   /** When this session last ran a timer or looked at a lock; a long gap means the machine slept. */
   lastTick: 0,

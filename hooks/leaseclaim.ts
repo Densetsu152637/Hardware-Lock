@@ -39,14 +39,14 @@ export type LeaseClaimResult = { ok: true; claim: LeaseClaim; ledgerOnly: string
 export type LeaseAsk = { who: Who; ids: readonly string[]; want: Want; hardware: string; reason: string; minutes: number; shared: boolean; deadline: number }
 
 /** A lease taken: the hold, the resources judged on the ledger alone, and whether it was there already. */
-type Taken = { ok: true; hold: LeaseHold; ledgerOnly: string[]; existing: boolean }
+export type LeaseTaken = { ok: true; hold: LeaseHold; ledgerOnly: string[]; existing: boolean }
 
 /** The resources `who` holds under a pinned tool lease of its own: aged waiters' claims on them are waived. */
 const toolIdsOf = (c: Ctx, who: Who): string[] =>
   [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind === 'tool' && h.who.sessionId === who.sessionId && h.who.agentId === who.agentId).flatMap(h => Object.keys(h.lease.amounts))
 
 /** The reservation the poll made for `who`, unused yet. */
-const reservationOf = (c: Ctx, who: Who): LeaseHold | undefined =>
+export const reservationOf = (c: Ctx, who: Who): LeaseHold | undefined =>
   [...c.s.leases.values()].find(h => h.lease.kind === 'reservation' && h.refs === 0 && h.who.sessionId === who.sessionId && h.who.agentId === who.agentId)
 
 /** Keeps a lease admitted for `who` in the session. */
@@ -59,7 +59,7 @@ function keep(c: Ctx, $: EngineInterface, who: Who, res: Extract<AdmitResult, { 
 }
 
 /** Admits a new lease of `kind` for `ask` (replacing the lease `replaces` in the same step) and keeps it in the session. */
-async function admitHold(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKind, replaces?: LeaseHold): Promise<Taken | LeaseRefusal> {
+async function admitHold(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKind, replaces?: LeaseHold): Promise<LeaseTaken | LeaseRefusal> {
   const gen = c.generation
   const l = await layout(c, $)
   tick(c, await $.clock.now())
@@ -86,7 +86,7 @@ async function admitHold(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseK
  * its kind and demand, freeing the rest; a larger demand is admitted under the guard with the reservation counted free
  * to it and removed in the same step. Null when there is no reservation to convert.
  */
-async function convert(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKind): Promise<Taken | LeaseRefusal | null> {
+async function convert(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKind): Promise<LeaseTaken | LeaseRefusal | null> {
   const res = reservationOf(c, ask.who)
   if (!res) return null
   const l = await layout(c, $)
@@ -140,7 +140,7 @@ export function unclaimLease(c: Ctx, $: EngineInterface, claim: LeaseClaim, outc
 }
 
 /** The tool's lease, on the lock chain: pinned until released. One the owner holds already for all of `ids` is answered as it is; a reservation is converted. */
-export function acquireLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise<Taken | LeaseRefusal> {
+export function acquireLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise<LeaseTaken | LeaseRefusal> {
   return serial(c, async () => {
     const own = coveringLease(c, ask.who, ask.ids)
     if (own && own.who.agentId === ask.who.agentId) return { ok: true, hold: own, ledgerOnly: [], existing: true }
@@ -148,7 +148,27 @@ export function acquireLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise
   })
 }
 
+/** What a peek found: the owner holds a lease (or a reservation) for all of it already, or the answer of the admission it would get now. */
+export type LeaseLook = { ok: true; held: LeaseHold } | AdmitResult
+
+/**
+ * What {@link acquireLease} would come to now, by the same steps (the lease that covers it, the reservation converted,
+ * else the admission), taking and writing nothing. Not on the lock chain: it changes nothing the chain guards.
+ */
+export async function peekLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise<LeaseLook> {
+  const own = coveringLease(c, ask.who, ask.ids)
+  if (own && own.who.agentId === ask.who.agentId) return { ok: true, held: own }
+  const l = await layout(c, $)
+  const reserved = reservationOf(c, ask.who)
+  if (reserved && fitInto(planOf(ask.want, ask.ids, await capacitiesFor(c, $, l, ask.ids)), reserved.lease)) return { ok: true, held: reserved }
+  tick(c, await $.clock.now())
+  return admit(c, $, l, {
+    who: ask.who, ids: ask.ids, want: ask.want, deadline: ask.deadline, exempt: toolIdsOf(c, ask.who), look: true, ...(reserved ? { replaces: reserved.name } : {}),
+    info: { sessionId: ask.who.sessionId, agentId: ask.who.agentId, hardware: ask.hardware, reason: ask.reason, kind: 'tool', shared: ask.shared, minutes: ask.minutes, reserveMs: 0 },
+  })
+}
+
 /** A waiter's reservation, on the lock chain: pinned until its owner uses it or it expires (STALE_MS). */
-export function reserveLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise<Taken | LeaseRefusal> {
+export function reserveLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise<LeaseTaken | LeaseRefusal> {
   return serial(c, () => admitHold(c, $, ask, 'reservation'))
 }

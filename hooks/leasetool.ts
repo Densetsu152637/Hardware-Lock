@@ -12,7 +12,7 @@ import { checkAmounts } from './demand'
 import { capacityIn } from './capacity'
 import { capacitiesFor } from './machine'
 import { acquireLease } from './leaseclaim'
-import type { LeaseRefusal } from './leaseclaim'
+import type { LeaseRefusal, LeaseTaken } from './leaseclaim'
 import { leaseIds, releaseLease, shrinkLease, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
 import { v2Of } from './ledgerguard'
 import { EXTERNAL_PREFIX, removeExternal } from './external'
@@ -21,9 +21,14 @@ import { heldViewsOf } from './leaseviews'
 import { askedOf } from './admit'
 import { planOf } from './plan'
 import { leaveQueueFor, leaveQueueOnRelease, queueWithin, stopPoll } from './waiting'
-import { answer, heldAnswer } from './toolviews'
+import { GO_ON_OR_WAIT, answer, heldAnswer } from './toolviews'
 import type { ToolAnswer, ToolInput } from './toolviews'
 import type { TakeInfo } from './take'
+import type { Capacity } from './capacity'
+import type { Want } from './plan'
+import type { Layout } from './logic'
+import type { Amount } from './records'
+import { minutesOf } from './state'
 import type { Ctx, LeaseHold, Look } from './state'
 
 // The hardware_lock tool in lease mode: acquire takes one lease for the named set (exact amounts, the default share, or
@@ -35,8 +40,8 @@ const STEP_MARGIN_MS = 500
 /** A refused or late acquire as a lease refusal. */
 const busyLease = (why: string): LeaseRefusal => ({ ok: false, kind: 'busy', why })
 
-/** The answer to an acquire that took its lease: what was granted of each resource, of what capacity. */
-async function grantedAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, hold: LeaseHold, info: TakeInfo, ledgerOnly: readonly string[]): Promise<ToolAnswer> {
+/** The answer to an acquire (or a wait of `waitedMs`) that took its lease: what was granted of each resource, of what capacity. */
+export async function grantedAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, hold: LeaseHold, info: TakeInfo, ledgerOnly: readonly string[], waitedMs?: number): Promise<ToolAnswer> {
   const ids = leaseIds(hold)
   const queueProblem = await leaveQueueFor(c, $, look, who, ids).then(() => undefined, (err: unknown) => `the queue entry could not be updated (${messageOf(err)})`)
   if (c.s.waits.size === 0) stopPoll(c)
@@ -47,11 +52,38 @@ async function grantedAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, h
     acquired: true, resources: ids, granted: hold.lease.amounts, exclusive: hold.lease.exclusive.length > 0 ? hold.lease.exclusive : undefined,
     capacity: Object.fromEntries(ids.map(id => [id, { amount: capacityIn(caps, id).cap, unit: capacityIn(caps, id).unit }])),
     expectedMinutes: info.minutes, sharedWithSubagents: info.shared || undefined,
+    waitedMinutes: waitedMs === undefined ? undefined : minutesOf(waitedMs),
     ledgerOnly: ledgerOnly.length > 0 ? ledgerOnly : undefined,
     loadWarnings: warnings.length > 0 ? warnings : undefined,
     problems: queueProblem === undefined ? undefined : [queueProblem],
     note: 'Release it with action "release" as soon as the run is done; it is also released when this session ends. Only the granted amounts are yours: other jobs may run beside them. If the run needs more, acquire again with amounts or exclusive.',
   })
+}
+
+/** What a tool call asks for, checked: the layout, the capacities, every id it names and what it wants of them. */
+export type LeaseRequest = { l: Layout; caps: Record<string, Capacity>; ids: string[]; want: Extract<Want, { kind: 'tool' }> }
+
+/** Reads the request of an acquire, a peek or a wait for `ids` (already resolved): checks `amounts`, or answers what is wrong with them. */
+export async function leaseRequestOf(c: Ctx, $: EngineInterface, input: ToolInput, ids: readonly string[]): Promise<{ ok: true; req: LeaseRequest } | { ok: false; answer: ToolAnswer }> {
+  const l = await layout(c, $)
+  const caps = await capacitiesFor(c, $, l, ids)
+  const known = new Set(validIds(c))
+  const checked = checkAmounts(input.amounts, id => known.has(id), id => capacityIn(caps, id).cap)
+  if (!checked.ok) return { ok: false, answer: answer({ acquired: false, error: checked.error, resources: validIds(c) }) }
+  const all = [...new Set([...ids, ...Object.keys(checked.amounts)])].sort()
+  return { ok: true, req: { l, caps, ids: all, want: { kind: 'tool', amounts: checked.amounts, exclusive: input.exclusive === true, shares: c.cfg.shares } } }
+}
+
+/** Tries once, within `ms`, to take the tool's lease for a request; with what a waiter for it asks of each resource. */
+export async function attemptLease(c: Ctx, $: EngineInterface, who: Who, req: LeaseRequest, info: TakeInfo, ms: number): Promise<{ res: LeaseTaken | LeaseRefusal; look: Look; asked: Record<string, Amount> }> {
+  const deadline = (await $.clock.now()) + ms - STEP_MARGIN_MS
+  const res = await within<LeaseTaken | LeaseRefusal>($, ms, () => acquireLease(c, $, { who, ids: req.ids, want: req.want, hardware: info.hardware, reason: info.reason, minutes: info.minutes, shared: info.shared, deadline }), {
+    busy: () => busyLease('busy'), error: message => busyLease(message),
+    late: late => { if (late.ok && !late.existing) void releaseLease(c, $, late.hold).catch(() => undefined) },
+  })
+  const now = await $.clock.now()
+  tick(c, now)
+  return { res, look: { l: req.l, now }, asked: (res.ok ? undefined : res.asked) ?? askedOf(planOf(req.want, req.ids, req.caps)) }
 }
 
 /**
@@ -60,27 +92,16 @@ async function grantedAnswer(c: Ctx, $: EngineInterface, look: Look, who: Who, h
  * holders. Updates the status line.
  */
 export async function acquireLeased(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ids: readonly string[], info: TakeInfo, ms: number): Promise<ToolAnswer> {
-  const l = await layout(c, $)
-  const caps = await capacitiesFor(c, $, l, ids)
-  const known = new Set(validIds(c))
-  const checked = checkAmounts(input.amounts, id => known.has(id), id => capacityIn(caps, id).cap)
-  if (!checked.ok) return answer({ acquired: false, error: checked.error, resources: validIds(c) })
-  const all = [...new Set([...ids, ...Object.keys(checked.amounts)])].sort()
-  const want = { kind: 'tool' as const, amounts: checked.amounts, exclusive: input.exclusive === true, shares: c.cfg.shares }
-  const deadline = (await $.clock.now()) + ms - STEP_MARGIN_MS
-  const res = await within($, ms, () => acquireLease(c, $, { who, ids: all, want, hardware: info.hardware, reason: info.reason, minutes: info.minutes, shared: info.shared, deadline }), {
-    busy: () => busyLease('busy'), error: message => busyLease(message),
-    late: late => { if (late.ok && !late.existing) void releaseLease(c, $, late.hold).catch(() => undefined) },
-  })
-  const now = await $.clock.now()
-  tick(c, now)
-  const look: Look = { l, now }
+  const got = await leaseRequestOf(c, $, input, ids)
+  if (!got.ok) return got.answer
+  const all = got.req.ids
+  const { res, look, asked } = await attemptLease(c, $, who, got.req, info, ms)
   if (res.ok) return grantedAnswer(c, $, look, who, res.hold, info, res.ledgerOnly)
-  const queue = { who, ids: all, hardware: info.hardware, reason: info.reason, amounts: res.asked ?? askedOf(planOf(want, all, caps)) }
+  const queue = { who, ids: all, hardware: info.hardware, reason: info.reason, amounts: asked }
   await queueWithin(c, $, look, queue, 1_000)
   if (res.kind === 'busy') {
     const why = res.why === 'waiting for a reading' ? 'waiting for a reading' : 'busy'
-    return answer({ acquired: false, queued: true, error: why, note: why === 'busy' ? 'The lease could not be decided in time (the ledger guard or other lock work held it up). Nothing was taken and this owner is queued: it will be told when the resources are reserved for it; do other ready work meanwhile.' : 'A fresh memory reading is needed before admitting this lease and could not be had in time. Nothing was taken and this owner is queued; do other ready work meanwhile.', ownerBusy: res.ownerBusy })
+    return answer({ acquired: false, queued: true, error: why, note: why === 'busy' ? `The lease could not be decided in time (the ledger guard or other lock work held it up). Nothing was taken and this owner is queued: it will be told when the resources are reserved for it. ${GO_ON_OR_WAIT}` : `A fresh memory reading is needed before admitting this lease and could not be had in time. Nothing was taken and this owner is queued. ${GO_ON_OR_WAIT}`, ownerBusy: res.ownerBusy })
   }
   const base = JSON.parse((await heldAnswer($, look, who, all, heldViewsOf(res))).result) as Record<string, unknown>
   return answer({ ...base, fitsWith: res.fitsWith, ownerBusy: res.ownerBusy })
