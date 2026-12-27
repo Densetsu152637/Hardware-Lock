@@ -360,7 +360,8 @@ See the [lease contract](lease-contract.md) for the published record schema and 
    live **non-bridge** 0.3 lock holds `locks/<r>`).
 5. `claimed[r]` = demands of servable waiters ahead of this owner, plus aged waiters. The aged-claim exemption applies
    only to `kind: tool` leases (F7): on the resources the owner already holds under one, and to the whole claim of a waiter
-   that waits for such a lease of the owner or its main loop (see *0.5.0: claims and tool leases*); background leases get none.
+   that waits for such a lease of the owner or its main loop (see *0.5.0: claims and kept leases*). A background lease waives
+   nothing on its own resources; it counts for the whole claim only when it was taken before the waiter could claim.
 6. Grant all or none: fixed `n`, `'all'` (needs used = claimed = 0) or elastic (largest fitting `j`). The grant must pass
    both clauses of section 2a with `used + claimed` as the sum of grants. A miss refuses the whole set, naming holders
    and, for elastic rules, a `-j K` that fits now.
@@ -576,21 +577,34 @@ sized to every core can run with a lower count, and a waiter nobody comes back f
 use of it is not shared by running slower). Still exempt from the claim: an owner that holds a tool lease on the resource (F7),
 so one that always keeps such a lease can go on taking more.
 
-### 0.5.0: claims and tool leases
+### 0.5.0: claims and kept leases
 
 A tool lease ends when its owner is done with its job. F7 waived an aged claim only on the resources the owner held, which left
 this cycle: `holder` keeps `disk-0: 60` and asks for one core; `big` has claimed all cores and waits for the disk. A `wait` that is
 repeated renews `askedAt`, so the claim never lapsed and neither went on. `waitsForAsker` (`queueclaims.ts`) now waives the **whole**
-claim of an aged waiter that waits for a tool lease of the asker, or of the asker's main loop. "Waits for" is judged with only the
-tool leases and the waiter's own left (every other lease ends by itself), and with the aged demands ahead of it: a waiter waits,
-on each resource it then lacks, for the owners of the tool leases there and for those waiters, and they in turn, when in line, for others.
+claim of an aged waiter that waits for a kept lease of the asker, or of the asker's main loop. Kept are tool leases and background
+leases: both last until their owner releases them, mostly once its job is done. A command's lease ends by itself. "Waits for" is
+judged with only the kept leases and the waiter's own left, and with the claims that are made against it: a waiter waits,
+on each resource it then lacks, for the owners of the kept leases there and for those claimants, and they in turn, when in line, for others.
 
-- *No cycle*: claims only hold back owners later in line, so a cycle of waits with a claim in it also passes through a tool
-  lease. Its owner is refused by a claim whose waiter waits for that owner, and exactly that claim is waived.
-- *No starvation*: the waiver holds only while the waiter cannot run anyway. A tool lease that is not in its way waives nothing,
+- *One line for all*: each waiter is judged once, beside the claims ahead of it on its own resources (`lineOf`), and that answer
+  counts for every asker and in the walk above. Before, it was judged beside the claims on the asker's resources only. A waiter held
+  back by a claim on another resource then passed for one that can run now, and no waiver was looked for.
+- *Only real claims count*: a waiter that claims nothing (outside load refuses it, say) refuses nobody, and neither does a claim
+  that is waived for the waiter it would hold back. Counted, they would make a waiter that lacks only the room of a command look as if
+  it waited for the asker, who could then pass it for as long as they stay in line.
+- *Background leases* count only when taken before the waiter could claim: until `AGING_MS` after it came in line. Its claim holds
+  off later ones in its way. If those counted, a session that streams background jobs could pass the waiter for ever (A12).
+- *No cycle*: claims only hold back owners later in line, so a cycle of waits with a claim in it also passes through a kept
+  lease. Of its claims, the one that refuses the owner last in line is judged with all the others counted. Its waiter is
+  then found to wait for that owner, and the claim is waived.
+- *No starvation*: the waiver holds only while the waiter cannot run anyway. A kept lease that is not in its way waives nothing,
   and once the lease is released its owner is held back like everybody else.
 - Whether a later waiter can run is judged with the waived claims too: they still hold that waiter back.
-- Not covered: two owners that each keep a tool lease and wait for the other's. No claim is part of that.
+- Not covered: two owners that each keep a lease and wait for the other's. No claim is part of that, but a claim of one of them goes
+  on holding others back meanwhile.
+- Not covered: a background lease taken in a waiter's way after it could claim, possible while the claim was waived, had lapsed or
+  was not made because of outside load. If its owner then needs what the waiter claims, both wait until it releases that lease.
 
 ### After 0.4.11: claims that end, NVMe shares after 20 seconds
 

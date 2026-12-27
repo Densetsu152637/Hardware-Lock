@@ -55,6 +55,18 @@ test('F7: an owner whose tool lease an aged waiter waits for is exempt from its 
   expect((await lock($, { action: 'acquire', amounts: { ram: 1_024 }, reason: 'ram' })).acquired).toBe(true)
 })
 
+test('F7: an owner that keeps a background job an aged waiter waits for still gets what else it needs', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  expect((await bash($, 'cargo build -j 2', 'Bash', BG)).deny).toBeUndefined()
+  // big came after the job: it waits until this owner releases that lease, which it does once its work with the job is done.
+  await w.clock.advance(7 * MIN)
+  weightedWaiter(w, 'big', w.clock.now() - 6 * MIN, { cpu: 16 })
+  const next = await bashLater($, w, 'cargo build -j 2')
+  expect(next.deny).toBeUndefined()
+})
+
 test('F7: an owner whose tool lease is not in an aged waiter\'s way is held back by all of its claim', LEASES, async ($, on) => {
   shell(on)
   const w = await rig($, on)

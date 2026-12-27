@@ -214,9 +214,22 @@ test('claims: an aged head claims nothing against the owner of a tool lease it w
   // A lease that is not in its way waives nothing: another resource, or a share it fits beside.
   expect(against('me', [big], [tool('me', { gpu: 100 }), tool('other', { 'disk-0': 60 })])).toBe(24)
   expect(against('me', [big], [tool('me', { 'disk-0': 40 }), tool('other', { cpu: 2 })])).toBe(24)
-  // A command's or background job's lease ends without another grant.
+  // A command's lease ends without another grant.
   expect(against('me', [big], [tool('me', { 'disk-0': 60 }, { kind: 'command' })])).toBe(24)
-  expect(against('me', [big], [tool('me', { 'disk-0': 60 }, { kind: 'background' })])).toBe(24)
+})
+
+test('claims: a background lease from before a head could claim waives its claim like a tool lease; a later one does not', () => {
+  // The owner of a background job keeps its lease until it calls release: a test it must run before it ends the job needs its core.
+  const { registeredAt } = big
+  const job = (acquiredAt: number, extra: Record<string, unknown> = {}): Lease => tool('me', { 'disk-0': 60 }, { kind: 'background', acquiredAt, ...extra })
+  expect(against('me', [big], [job(registeredAt - MIN)])).toBe(0)
+  expect(against('me.a1', [big], [job(registeredAt - MIN)])).toBe(0)
+  expect(against('other', [big], [job(registeredAt - MIN)])).toBe(24)
+  // The head holds nobody back in its first minutes in line, so a lease taken then can stand in its way as well.
+  expect(against('me', [big], [job(registeredAt + AGING_MS)])).toBe(0)
+  // A session that streams background jobs gets no pass by them (A12).
+  expect(against('me', [big], [job(registeredAt + AGING_MS + 1)])).toBe(24)
+  expect(against('me', [big], [job(registeredAt - MIN, { amounts: { 'disk-0': 20 } }), job(registeredAt + 6 * MIN, { amounts: { 'disk-0': 60 } })])).toBe(24)
 })
 
 test('claims: two tool leases that hold a head back only together both waive its claim', () => {
@@ -242,7 +255,46 @@ test('claims: a head that waits for the asker through others in line waives its 
   // big waits for a's disk, a is refused by the claim of third, and third waits for the second disk of me.
   const third = head({ cpu: 24, 'disk-1': 60 }, 130 * MIN, 'third')
   const chain = [disk, tool('me', { 'disk-1': 60 })]
-  expect(against('me', [big, third, head({ cpu: 1 }, MIN, 'a')], chain)).toBe(0)
+  const half = head({ cpu: 12, 'disk-0': 60 }, 141 * MIN), rest = head({ cpu: 12, 'disk-1': 60 }, 130 * MIN, 'third')
+  expect(against('a', [half, rest, head({ cpu: 13 }, MIN, 'a')], chain)).toBe(12)
+  expect(against('me', [half, rest, head({ cpu: 13 }, MIN, 'a')], chain)).toBe(0)
+  // Behind a claim on every core third claims nothing, so nothing refuses a its core: it does not wait for me.
+  expect(against('a', [big, third, head({ cpu: 1 }, MIN, 'a')], chain)).toBe(0)
+  expect(against('me', [big, third, head({ cpu: 1 }, MIN, 'a')], chain)).toBe(24)
+})
+
+test('claims: a waiter behind one that claims nothing, or nothing against it, does not wait for what that one waits for', () => {
+  // 3 cores of outside use refuse x its 23 whatever ends, so x claims nothing; w lacks only the cores of a command.
+  const outside = { cpu: { total: 24, used: 15, baseline: 0, margin: 1, load: true } }
+  const x = head({ cpu: 23, 'disk-0': 60 }, 141 * MIN, 'x'), w = head({ cpu: 12 }, 140 * MIN, 'w')
+  const leases = [tool('me', { 'disk-0': 60 }), tool('other', { cpu: 12 }, { kind: 'command' })]
+  const claimed = (waiters: Waiter[]) =>
+    claimsOf(input(waiters, ledgerUsed(leases, MANY, []), { caps: MANY, leases, live: outside, sampled: { cpu: 12 } })).claimed
+  expect(claimed([w])).toEqual({ cpu: 12 })
+  expect(claimed([x, w])).toEqual({ cpu: 12 })
+  // y waits for the graphics card of w, so its claim does not hold w back; it waits for the disk of me too, w does not.
+  const y = head({ cpu: 14, 'disk-0': 60, gpu: 60 }, 141 * MIN, 'y'), v = head({ cpu: 10 }, 140 * MIN, 'w')
+  const held = [tool('me', { 'disk-0': 60 }), tool('w', { gpu: 60 }), tool('other', { cpu: 16 }, { kind: 'command' })]
+  expect(against('w', [y, v], held)).toBe(0)
+  expect(against('me', [y, v], held)).toBe(10)
+})
+
+test('claims: a waiter is judged with every claim that holds it back, also one on a resource the asker does not ask for', () => {
+  // x fits beside the leases but not beside the claim of y, and y waits for the graphics card of me.
+  const y = head({ 'disk-0': 60, gpu: 60 }, 141 * MIN, 'y'), card = [tool('me', { gpu: 60 })]
+  const x = (waited: number): Waiter => head({ cpu: 24, 'disk-0': 60 }, waited, 'x')
+  expect(against('me', [y, x(140 * MIN)], card)).toBe(0)
+  expect(against('other', [y, x(140 * MIN)], card)).toBe(0)
+  expect(against('other', [x(140 * MIN)], card)).toBe(24)
+})
+
+test('claims: a long line of owners that each keep something is judged in reasonable time', () => {
+  const many = Array.from({ length: 24 }, (_, i) => `s${String(i).padStart(2, '0')}`)
+  const line = many.map((id, i) => head({ cpu: 2, 'disk-0': 2 }, 141 * MIN - i, id))
+  const leases = [...many, 'me'].map(id => tool(id, { gpu: 1 })).concat(tool('other', { cpu: 24, 'disk-0': 90 }, { kind: 'command' }))
+  const from = Date.now()
+  expect(against('me', line, leases)).toBe(16)
+  expect(Date.now() - from < 2_000).toBe(true)
 })
 
 const LONG = { ...LEASES, timeoutMs: 60_000 }
