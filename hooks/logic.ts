@@ -1,4 +1,6 @@
 import { programCalls } from './programs'
+import type { Shell } from './adjust'
+import { closingQuote, commentEnd, escapesNext, isAnsi, isInData } from './quoting'
 import type { Owner, Waiter } from './records'
 
 // Pure logic of Hardware Lock: staleness, the queue order, pattern matching, paths and the texts the model reads. No engine
@@ -83,7 +85,7 @@ const QUOTE_RUNS = [
 // Commands that take a here-document as text: they publish or record it and run nothing.
 const TEXT_TAKER = /^\s*(?:\w+=\S*\s+)*(?:gh\s+(?:issue|pr|release|api|gist)\b|git(?:\s+-[Cc]\s+\S+)*\s+(?:commit|tag|notes)\b)/
 /** The quoted value of an option that holds words (a title, a message): no part of what the line runs. */
-const WORDS_OPTION = /(\s(?:--title|--body|--message|--subject|--notes|-t|-m|-b)(?:=|\s+))(["'])(?:(?!\2)[^$`])*\2/g
+const WORDS_OPTION = /(\s(?:--title|--body|--message|--subject|--notes|-t|-m|-b)(?:=|\s+))(?:'[^']*'(?:\\'|'[^']*')*|"(?:\\.|[^"\\$`])*")/g
 /** An interpreter that reads its program from the here-document: flags, then nothing or `-` and its arguments. */
 const PROGRAM_ON_STDIN = /^\s*(?:\w+=\S*\s+)*(?:[^\s;&|()]*[\\/])?(python[\d.]*|py|node)(?:\.exe)?(?:\s+(?!-[A-Za-z]*[cmep]\b)--?[A-Za-z][\w-]*(?:=\S+)?)*(?:\s+-(?:\s+[^\s<>-][^\s<>]*)*)?\s*$/i
 /** Commands whose unquoted arguments are words to print or to search for. */
@@ -93,11 +95,11 @@ const PIPED_INTO_RUN = /\|&?\s*(?:sudo\s+)?(?:[^\s|;&]*[\\/])?(?:bash|sh|zsh|das
 /** How much of the text before a quote says whether it is run. */
 const QUOTE_CONTEXT = 2_000
 
-/** The command substitutions of a text (`$(...)` and backticks), the only parts of it a shell runs; null when one is open. */
-const substitutions = (text: string): string | null => {
+/** The command substitutions of a text (`$(...)`, and in Bash backticks), the only parts of it a shell runs; null when one is open. */
+const substitutions = (text: string, shell: Shell = 'Bash'): string | null => {
   const found: string[] = []
   for (let i = 0; i < text.length; i++) {
-    if (text[i] === '\\') { i++; continue }
+    if (text[i] === (shell === 'PowerShell' ? '`' : '\\')) { i++; continue }
     if (text[i] === '`') {
       const end = text.indexOf('`', i + 1)
       if (end < 0) return null
@@ -155,24 +157,28 @@ const heredocRuns = (before: string, after: string, body: string, isQuoted: bool
  * The command with prose removed, so that words in text do not look like a run. Removed: the body of a here-document or
  * PowerShell here-string whose line only writes it to a file or prints it, and the contents of quoted strings. Kept: a
  * body whose line names or pipes into a shell or interpreter (or an evaluator), a quoted string that is itself run
- * (QUOTE_RUNS, or a double-quoted string with a command substitution in it), and every command word. Anything not well
- * formed (an unclosed quote or heredoc) returns the text unchanged: matching the raw text is the safe side.
+ * (QUOTE_RUNS, or a double-quoted string with a command substitution in it), and every command word. Comments are
+ * removed too. Quotes follow `shell`'s rules, and the quoted and unquoted parts of one word are read alike. Anything
+ * not well formed (an unclosed quote or heredoc) returns the text unchanged: matching the raw text is the safe side.
  */
-export const stripProse = (command: string): string => {
+export const stripProse = (command: string, shell: Shell = 'Bash'): string => {
   let text = command.replace(/\r\n/g, '\n')
+  // PowerShell reads typographic quotes as quotes, so they are read as the plain ones.
+  if (shell === 'PowerShell') text = text.replace(/[\u2018-\u201B]/g, "'").replace(/[\u201C-\u201E]/g, '"')
   // Kept bodies sit behind a marker while quotes are processed, so quotes inside them are not parsed.
   const kept: string[] = []
   const hold = (body: string) => `\u0000${kept.push(body) - 1}\u0000`
   // Here-documents.
   for (let from = 0; ;) {
-    const open = /(?<!<)<<(?!<)(-?)[ \t]*(['"]?)([A-Za-z_]\w*)\2/g
+    const open = /(?<!<)<<(?!<)(-?)[ \t]*(\\?)(['"]?)([A-Za-z_]\w*)\3/g
     open.lastIndex = from
     const m = open.exec(text)
     if (!m) break
+    if (isInData(text, m.index, shell)) { from = m.index + 2; continue }
     const bodyAt = text.indexOf('\n', m.index + m[0].length)
     if (bodyAt < 0) return command
     const lines = text.slice(bodyAt + 1).split('\n')
-    const end = lines.findIndex(l => (m[1] ? l.trimStart() : l) === m[3])
+    const end = lines.findIndex(l => (m[1] ? l.trimStart() : l) === m[4])
     if (end < 0) return command
     const body = lines.slice(0, end + 1).join('\n')
     const header = text.slice(text.lastIndexOf('\n', m.index) + 1, bodyAt)
@@ -180,7 +186,7 @@ export const stripProse = (command: string): string => {
     // The lines around the here-document: before it, the rest of its line, and after its end.
     const around = `${text.slice(0, m.index).replace(OWN_PROGRAM, '')}\n${header.slice(at + m[0].length)}\n${text.slice(bodyAt + 1 + body.length)}`
     const before = text.slice(text.lastIndexOf('\n', m.index) + 1, m.index)
-    const runs = heredocRuns(before, header.slice(at + m[0].length), body, m[2] !== '', around)
+    const runs = heredocRuns(before, header.slice(at + m[0].length), body, (m[2] || m[3]) !== '', around)
     const marker = runs === '' ? '' : `${hold(runs ?? body)}\n`
     text = text.slice(0, bodyAt + 1) + marker + text.slice(bodyAt + 1 + body.length + 1)
     from = bodyAt + 1 + marker.length
@@ -191,36 +197,58 @@ export const stripProse = (command: string): string => {
     open.lastIndex = from
     const m = open.exec(text)
     if (!m) break
+    if (isInData(text, m.index, shell)) { from = m.index + 2; continue }
     const close = text.indexOf(`\n${m[1]}@`, m.index + m[0].length - 1)
     if (close < 0) return command
     const end = close + 3
     const lineEnd = text.indexOf('\n', end)
     const header = text.slice(text.lastIndexOf('\n', m.index) + 1, m.index) + text.slice(end, lineEnd < 0 ? text.length : lineEnd)
     const outside = text.slice(0, m.index) + text.slice(end)
-    const isData = (WRITES.test(header) || /^\s*\$\w+\s*=\s*$/.test(text.slice(text.lastIndexOf('\n', m.index) + 1, m.index))) && !INTERP.test(outside)
-    const marker = isData ? '' : hold(text.slice(m.index, end))
+    const before = text.slice(text.lastIndexOf('\n', m.index) + 1, m.index)
+    // As for a here-document: a commit or a pull request takes it as text, whatever its title or message names.
+    const owner = before.replace(WORDS_OPTION, '$1""').split(/&&|[;|(]|(?<![<>])&(?![\d>])/).pop() ?? ''
+    const isTaken = TEXT_TAKER.test(owner) || STDIN_DATA.test(header)
+    const isData = (isTaken || WRITES.test(header) || /^\s*\$\w+\s*=\s*$/.test(before)) && !INTERP.test(outside.replace(WORDS_OPTION, '$1""'))
+    // In @"..."@ a $(...) still runs.
+    const ran = m[1] === '"' ? substitutions(text.slice(m.index + 2, close), 'PowerShell') : ''
+    const marker = !isData ? hold(text.slice(m.index, end)) : ran === '' ? '' : hold(ran ?? text.slice(m.index, end))
     text = text.slice(0, m.index) + marker + text.slice(end)
     from = m.index + marker.length
   }
-  // Quoted strings.
+  // Quoted strings and comments.
   let out = ''
   // A quote with a word stuck to it ('it's) reads as a slip of the pen: nothing printed is then taken for data.
   let isOdd = false
+  // The text before the first quote of the word being read: it says whether the whole word is run ('a'\''b' is one word).
+  let wordContext: string | null = null
+  let inTicks = false
   for (let i = 0; i < text.length; i++) {
     const c = text[i] as string
-    if (c !== '"' && c !== "'") { out += c; continue }
-    let j = i + 1
-    // In a double-quoted string a backslash escapes the next character, except in a Windows path ("D:\\x\\"): there it separates.
-    const escapes = c === '"' && !/^(?:[A-Za-z]:[\\/]|\\\\)/.test(text.slice(i + 1, i + 4))
-    while (j < text.length && text[j] !== c) j += text[j] === '\\' && escapes ? 2 : 1
-    if (j >= text.length) return command
-    const inner = text.slice(i + 1, j)
-    const context = out.slice(-QUOTE_CONTEXT)
+    // Escaped, a quote or a # is a plain character.
+    if (escapesNext(text, i, shell)) { out += c + text[++i]; continue }
+    const comment = commentEnd(text, i, shell, inTicks)
+    if (comment > i) { i = comment - 1; wordContext = null; continue }
+    if (c !== '"' && c !== "'") {
+      // The $ of $'...' and $"..." is part of the quote.
+      if (c === '$' && shell === 'Bash' && /["']/.test(text[i + 1] ?? '') && text[i - 1] !== '$') continue
+      if (c === '`' && shell === 'Bash') inTicks = !inTicks
+      if (/[\s;&|<>()]/.test(c)) wordContext = null
+      out += c
+      continue
+    }
+    const j = closingQuote(text, i, shell)
+    if (j < 0) return command
+    const written = text.slice(i + 1, j)
+    // In $'...' an escaped line break is one: what follows it starts a command of the script.
+    const inner = isAnsi(text, i, shell) ? written.replace(/\\(.)/g, (_, e: string) => (e === 'n' ? '\n' : e === 't' ? '\t' : e)) : written
+    const context: string = wordContext ?? out.slice(-QUOTE_CONTEXT)
+    wordContext = context
+    const substitutes = c === '"' && (shell === 'PowerShell' ? /\$\(/ : /\$\(|`/).test(inner)
     if (QUOTE_RUNS[0]?.test(context)) out += inner.replace(/\s+/g, '_') // a path with spaces stays one word
     // A test runner's quoted argument, kept as one word with nothing in it that would start a command of its own.
     else if (!/\$\(|`/.test(inner) && RUNNER_CONTEXT.test(context)) out += inner.replace(/[^\w.\\/:*?[\]{},=@+$-]+/g, '_')
     else if (QUOTE_RUNS.slice(1).some(r => r.test(context))) out += inner
-    else if (c === '"' && /\$\(|`/.test(inner)) out += substitutions(inner) ?? inner
+    else if (substitutes) out += substitutions(inner, shell) ?? inner
     else if (TEST_WORD.test(inner) && TEST_CONTEXT.test(context)) out += inner.replace(/\s+/g, '_')
     else if (/\w/.test(text[j + 1] ?? '')) isOdd = true
     i = j

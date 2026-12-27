@@ -1,4 +1,5 @@
 import { AT, stripProse } from './logic'
+import type { Shell } from './adjust'
 import { amountMap } from './records'
 import type { Amount } from './records'
 import { demandOf } from './demand'
@@ -193,9 +194,9 @@ const withGpu = <R extends { label: string; resources: string[]; isUser: boolean
     ? { segment: hit.segment, r: { ...hit.r, resources: [...new Set([...hit.r.resources, ...GPU_JOB])] } }
     : hit
 
-/** What a command needs, from its text with prose removed (quoted words, heredoc bodies and the like never count). `options.builds` false skips build rules. */
-export const classify = (command: string, rules: Rules, options: { builds: boolean }): Classified => {
-  const text = stripProse(command)
+/** What a command needs, from its text with prose removed (quoted words, heredoc bodies and the like never count). `options.builds` false skips build rules; `options.shell` says whose quoting the command follows (default Bash). */
+export const classify = (command: string, rules: Rules, options: { builds: boolean; shell?: Shell }): Classified => {
+  const text = stripProse(command, options.shell)
   // A test runner's arguments go on past a continued line. Only a `\` or backtick after a space continues one: a
   // Windows folder ends in a `\` too.
   const joined = text.replace(/(?<=\s)[\\`]\n/g, ' ')
@@ -224,8 +225,8 @@ export const classify = (command: string, rules: Rules, options: { builds: boole
 }
 
 /** Whether a command leaves a job running after it returns: a trailing &, start, Start-Process, nohup, setsid. */
-export const isDetached = (command: string): boolean => {
-  const text = stripProse(command).trimEnd()
+export const isDetached = (command: string, shell?: Shell): boolean => {
+  const text = stripProse(command, shell).trimEnd()
   return /[^&]&$/.test(text) || /(?:^|[\s;&|(])(?:start|Start-Process|nohup|setsid)(?=\s|$)/i.test(text)
 }
 
