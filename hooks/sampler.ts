@@ -13,6 +13,8 @@ import { scanLeases } from './leasefs'
 import type { V2 } from './ledgerguard'
 import { READ_SAMPLE_WINDOWS, diskLoads, parseDiskstats, parseWindowsSample } from './diskload'
 import type { RawDisks } from './diskload'
+import { advanceUse, mergeUse } from './diskuse'
+import type { DiskUse } from './diskuse'
 import { externalUsage, withoutExternal } from './external'
 import { baselinesAfter, floorsAfter, isFresh, liveReading, parseSamples, probeOf } from './samples'
 import type { Derived, Probe, Samples } from './samples'
@@ -35,6 +37,13 @@ export async function readSamples($: EngineInterface, v: V2): Promise<Samples | 
   const text = await readText($, v.samples)
   return text === null ? null : parseSamples(text)
 }
+
+/**
+ * What each disk did lately, up to sample `s`: the file's record and this session's joined, moved on by the sample's own
+ * counters. An older version writes the file without the record; the counters it writes are cumulative,
+ * so its samples still carry the record on.
+ */
+export const diskUseOf = (c: Ctx, s: Samples): DiskUse => (c.s.diskUse = advanceUse(mergeUse(c.s.diskUse, s.diskUse ?? {}, c.s.disks, s.peaks), s, c.s.disks))
 
 /** What the host measured: RAM, busy cores, and the raw disk counters. */
 type Host = { mem?: Memory; busyCores?: number; disks: RawDisks; /** The disks the host query listed, when it answered and parsed. */ listed?: string[]; /** Linux: /proc/stat now. */ jiffies?: Jiffies }
@@ -153,8 +162,9 @@ export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: Read
     ...(prev ? { prevAt: prev.at } : {}), ...(Object.keys(m.raw).length > 0 ? { raw: m.raw, rawAt: m.rawAt } : prev?.raw ? { raw: prev.raw, rawAt: prev.rawAt } : {}),
     ...(m.peaks ? { peaks: m.peaks } : {}), ...(m.listed ?? prev?.listed ? { listed: m.listed ?? prev?.listed } : {}), ...(m.cpuRaw ? { cpuRaw: m.cpuRaw } : {}),
   }
-  await writeSamples($, v, fresh)
-  return fresh
+  const kept: Samples = { ...fresh, diskUse: diskUseOf(c, { ...fresh, ...(prev?.diskUse ? { diskUse: prev.diskUse } : {}) }) }
+  await writeSamples($, v, kept)
+  return kept
 }
 
 /** The live clause's inputs for a request: a fresh reading per measured resource, those waiting for one, and those judged on the ledger alone (no probe). */
@@ -164,10 +174,12 @@ export type LiveInputs = {
   at?: number
   /** The leases active when they were taken: only their grants are subtracted from a load's reading. */
   leaseIds?: string[]
+  /** What each disk did lately, up to these readings. */
+  use: DiskUse
 }
 
 /** The live clause's total and margin of a measured resource. */
-const boundOf = (c: Ctx, id: string, cap: Capacity, mem: Memory | undefined) => {
+export const boundOf = (c: Ctx, id: string, cap: Capacity, mem: Memory | undefined) => {
   const kind = probeOf(id)
   if (kind === 'ram') { const total = mem?.total ?? cap.total ?? cap.cap; return { total, margin: (total * c.cfg.th.minFreeRamPercent) / PERCENT } }
   if (kind === 'vram') return { total: mem?.total ?? cap.total ?? cap.cap, margin: c.cfg.th.minFreeVramMiB }
@@ -198,7 +210,7 @@ export async function probeUnavailable(c: Ctx, $: EngineInterface, l: Layout, id
  */
 export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly string[], caps: Readonly<Record<string, Capacity>>): Promise<LiveInputs> {
   const measured = ids.filter(id => probeOf(id) !== undefined && !(caps[id]?.mutex ?? true))
-  if (measured.length === 0) return { live: {}, waiting: [], ledgerOnly: [] }
+  if (measured.length === 0) return { live: {}, waiting: [], ledgerOnly: [], use: {} }
   const probes = new Set(measured.flatMap(id => probeOf(id) ?? []))
   const now = await $.clock.now()
   const known = await readSamples($, v)
@@ -207,7 +219,7 @@ export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly s
   const covered = (s: Samples | null) => s !== null && isFresh(s.at, now) && measured.every(id => s.derived.mem[id] !== undefined || s.derived.load[id] !== undefined || none.has(id))
   const s = covered(known) ? known : await takeSample(c, $, v, probes, caps).catch(() => null)
   for (const id of measured) if (!none.has(id) && s && (await probeUnavailable(c, $, v.base, id, s))) none.add(id)
-  const out: LiveInputs = { live: {}, waiting: [], ledgerOnly: [], ...(s ? { at: s.at, leaseIds: s.leaseIds ?? [] } : {}) }
+  const out: LiveInputs = { live: {}, waiting: [], ledgerOnly: [], use: s ? diskUseOf(c, s) : {}, ...(s ? { at: s.at, leaseIds: s.leaseIds ?? [] } : {}) }
   const at = await $.clock.now()
   for (const id of measured) {
     const cap = caps[id]
@@ -235,7 +247,7 @@ const SAMPLE_STALE_MS = 6_000
 async function sampleTick(c: Ctx, $: EngineInterface, v: V2, caps: Readonly<Record<string, Capacity>>) {
   const now = await $.clock.now()
   const s = await readSamples($, v)
-  if (s && now - s.at < SAMPLE_STALE_MS) return
+  if (s && now - s.at < SAMPLE_STALE_MS) { diskUseOf(c, s); return }
   const leases = (await listDir($, v.leases)) ?? []
   const waiters = (await listDir($, v.base.waiters)) ?? []
   if (leases.length === 0 && !waiters.some(w => w.name.endsWith('.json'))) return

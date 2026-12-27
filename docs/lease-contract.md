@@ -41,6 +41,11 @@ creation time and a random suffix. Treat the directory name as opaque.
   PID-bound holder records use the
   [separate external holder format](../README.md#external-holders).
 
+A tool lease's directory may also hold `used.json` (since 0.4.10): `{"usedAt": <ms>}`,
+when a command that needs a disk last started inside the lease. It is a hint for
+counting idle disk shares, replaced by a rename like the record. Readers may
+ignore it; it is not part of the lease record.
+
 The v2 reader accepts some records outside the canonical writer schema. It
 defaults absent fields such as `exclusive`, `kind`, `shared` and
 `expectedEndAt` and drops unusable resource entries. The schema expresses the

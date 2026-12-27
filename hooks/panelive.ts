@@ -104,7 +104,7 @@ async function paneView(c: Ctx, $: EngineInterface): Promise<LockView> {
   })
   const rows: LockView['rows'] = []
   const ids = validIds(c)
-  const leases = c.cfg.lockModel === 'leases' ? await leaseRows(c, $, l, ids) : new Map<string, LeaseRow>()
+  const leases = c.cfg.lockModel === 'leases' ? await leaseRows(c, $, l, ids, all) : new Map<string, LeaseRow>()
   const paneHolder = async (o: Owner, how: { mode: string; canRelease: boolean }, amount?: number): Promise<PaneHolder> => ({
     ...(await ownerOf(o)), hardware: o.hardware, reason: o.reason, shared: o.shared, mode: how.mode, canRelease: how.canRelease,
     heldMinutes: Math.max(minutesOf(now - o.acquiredAt), 0), endsInMinutes: minutesOf(o.expectedEndAt - now), ...(amount !== undefined ? { amount } : {}),
@@ -119,7 +119,7 @@ async function paneView(c: Ctx, $: EngineInterface): Promise<LockView> {
     ])
     rows.push({
       id, label: labelOf(c, id), isStale: staleNow(c, snap, now), holders,
-      ...(lease ? { used: lease.used, capacity: lease.capacity, unit: lease.unit, ...(lease.measured !== undefined ? { live: lease.measured } : {}) } : {}),
+      ...(lease ? { used: lease.used, counted: lease.counted, capacity: lease.capacity, unit: lease.unit, ...(lease.measured !== undefined ? { live: lease.measured } : {}) } : {}),
       waiters: await Promise.all(queueOf(all.filter(w => w.resources.includes(id)), now).map(async w => ({
         ...(await ownerOf(w)), reason: w.reason, resources: w.resources, waitingMinutes: Math.max(minutesOf(now - w.registeredAt), 0),
       }))),
