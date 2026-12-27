@@ -132,6 +132,9 @@ const OWN_PROGRAM = /[^\s;&|()$"'`]*(?<![\w.-])(?:python[\d.]*|py|node)(?:\.exe)
 const TEST_WORD = /^[\w:.,=+\/\\ -]+$/
 const TEST_CONTEXT = /(?:(?<![\w-])cargo(?:\.exe)?\s[^;&|\n]*|[\\/]deps[\\/][^;&|\n]*\s|\bHWLOCK_GPU[ \t]*=[ \t]*)$/
 
+/** The line of a test runner: its quoted arguments are file names, patterns and flag values that say what it runs. */
+const RUNNER_CONTEXT = /(?<![\w-])(?:(?:node|tsx|jest)(?:\.exe|\.cmd)?|vitest\s+run|playwright\s+test|deno\s+test|-m\s+unittest)["']?\s(?:[^;&|\n]*[\s=])?$/i
+
 /**
  * What of the body of a here-document counts, when the line's `before` and `after` the `<<` say who reads it: null for all
  * of it (it is run, or it cannot be told), else only the given text. `isQuoted`: the shell expands nothing in the body.
@@ -217,6 +220,8 @@ export const stripProse = (command: string): string => {
     else if (QUOTE_RUNS.slice(1).some(r => r.test(context))) out += inner
     else if (c === '"' && /\$\(|`/.test(inner)) out += substitutions(inner) ?? inner
     else if (TEST_WORD.test(inner) && TEST_CONTEXT.test(context)) out += inner.replace(/\s+/g, '_')
+    // Kept as one word, with nothing in it that would start a command of its own.
+    else if (RUNNER_CONTEXT.test(context)) out += inner.replace(/[^\w.\\/:*?[\]{},=@+-]+/g, '_')
     else if (/\w/.test(text[j + 1] ?? '')) isOdd = true
     i = j
   }

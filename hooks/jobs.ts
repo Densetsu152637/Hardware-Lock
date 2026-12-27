@@ -4,7 +4,7 @@
 export type JobsAsk = { kind: 'given'; j: number } | { kind: 'all' } | { kind: 'minus'; n: number } | { kind: 'default' }
 
 /** The build tools whose flags are read. */
-export type JobsTool = 'cargo' | 'make' | 'ninja' | 'cmake' | 'msbuild' | 'gradle' | 'maven' | 'pytest' | 'go'
+export type JobsTool = 'cargo' | 'make' | 'ninja' | 'cmake' | 'msbuild' | 'gradle' | 'maven' | 'pytest' | 'go' | 'node' | 'jest' | 'playwright' | 'deno'
 
 const DEFAULT: JobsAsk = { kind: 'default' }
 
@@ -81,6 +81,24 @@ const pytestJobs = (s: string): JobsAsk => firstOf(s, [
 /** go test: `-p N`. */
 const goJobs = (s: string): JobsAsk => firstOf(s, [[/(?:^|\s)-p(?:=|\s+)(\d+)(?=\s|$)/, given]])
 
+/** node --test: `--test-concurrency=N`; `--test-isolation=none` runs every file in the one process. */
+const nodeJobs = (s: string): JobsAsk => firstOf(s, [
+  [/(?:^|\s)--(?:experimental-)?test-isolation(?:=|\s+)none(?=\s|$)/, () => ({ kind: 'given', j: 1 })],
+  [/(?:^|\s)--test-concurrency(?:=|\s+)(\d+)(?=\s|$)/, given],
+])
+
+/** jest and vitest: `--maxWorkers=N`, `-w N`; in band (or with no file parallelism) one. A percentage is not read. */
+const jestJobs = (s: string): JobsAsk => firstOf(s, [
+  [/(?:^|\s)(?:-i|--runInBand|--no-file-parallelism)(?=\s|$)/, () => ({ kind: 'given', j: 1 })],
+  [/(?:^|\s)(?:--maxWorkers|-w)(?:=|\s+)(\d+)(?=\s|$)/, given],
+])
+
+/** playwright: `--workers=N`, `-j N`. */
+const playwrightJobs = (s: string): JobsAsk => firstOf(s, [[/(?:^|\s)(?:--workers|-j)(?:=|\s+)(\d+)(?=\s|$)/, given]])
+
+/** deno test: `--parallel` runs on every core. */
+const denoJobs = (s: string): JobsAsk => firstOf(s, [[/(?:^|\s)--parallel(?=\s|$)/, ALL]])
+
 /** The parallelism `segment` (one command, quoted text removed) asks of `tool`. */
 export const jobsOf = (tool: JobsTool, segment: string): JobsAsk => {
   switch (tool) {
@@ -93,6 +111,10 @@ export const jobsOf = (tool: JobsTool, segment: string): JobsAsk => {
     case 'maven': return mavenJobs(segment)
     case 'pytest': return pytestJobs(segment)
     case 'go': return goJobs(segment)
+    case 'node': return nodeJobs(segment)
+    case 'jest': return jestJobs(segment)
+    case 'playwright': return playwrightJobs(segment)
+    case 'deno': return denoJobs(segment)
   }
 }
 
