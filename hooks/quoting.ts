@@ -17,7 +17,8 @@ export const isAnsi = (text: string, open: number, shell: Shell): boolean =>
 /**
  * The index of the quote that closes the one at `open`, or -1 when none does. Bash: a backslash escapes in `"..."`
  * (except in a Windows path such as "D:\x\", where it separates) and in `$'...'`, never in `'...'`. PowerShell: a
- * doubled quote stands for one, and a backtick escapes in `"..."`.
+ * doubled quote stands for one, and a backtick escapes in `"..."`. The quotes of a `$(...)`, `${...}` or Bash backtick
+ * substitution inside `"..."` are its own; -1 too when such a one is open or its end cannot be told.
  */
 export const closingQuote = (text: string, open: number, shell: Shell): number => {
   const quote = text[open] as string
@@ -27,9 +28,53 @@ export const closingQuote = (text: string, open: number, shell: Shell): number =
     : isAnsi(text, open, shell) || (quote === '"' && !isWindowsValue) ? '\\' : ''
   for (let j = open + 1; j < text.length; j++) {
     if (text[j] === escape) j++
-    else if (text[j] !== quote) continue
+    else if (quote === '"' && nestedEnd(text, j, shell) !== j) {
+      j = nestedEnd(text, j, shell)
+      if (j < 0) break
+    } else if (text[j] !== quote) continue
     else if (shell === 'PowerShell' && text[j + 1] === quote) j++
     else return j
+  }
+  return -1
+}
+
+/** Whether a `case x in` starts at `i`: `showcase` is not one. */
+const startsCase = (text: string, i: number): boolean => {
+  const word = /(?<![\w-])case[ \t]+(?:"[^"\n]*"|\S+)\s+in(?![\w-])/y
+  word.lastIndex = i
+  return word.test(text)
+}
+
+/**
+ * Where the substitution or expansion that starts at `i` ends (the index of its last character), `i` when none starts
+ * there, or -1 when it is open or its end cannot be told.
+ */
+const nestedEnd = (text: string, i: number, shell: Shell): number => {
+  if (text[i] === '`' && shell === 'Bash') {
+    for (let j = i + 1; j < text.length; j++) {
+      if (text[j] === '\\') j++
+      else if (text[j] === '`') return j
+    }
+    return -1
+  }
+  if (text[i] !== '$' || (text[i + 1] !== '(' && text[i + 1] !== '{')) return i
+  const isCode = text[i + 1] === '('
+  let depth = 0
+  for (let j = i + 2; j < text.length; j++) {
+    const c = text[j] as string
+    if (c === (shell === 'PowerShell' ? '`' : '\\')) { j++; continue }
+    const inner = nestedEnd(text, j, shell)
+    const comment = isCode ? commentEnd(text, j, shell, false) : j
+    if (inner !== j) j = inner
+    else if (comment > j) j = comment - 1
+    // In "${x:-'}" the quote is a plain character, in "${x#'}'}" it is not.
+    else if (c === "'" && !isCode) return -1
+    else if (c === '"' || c === "'") j = closingQuote(text, j, shell)
+    // The `)` of a case arm does not end the substitution.
+    else if (isCode && startsCase(text, j)) return -1
+    else if (isCode && c === '(') depth++
+    else if (c === (isCode ? ')' : '}') && depth-- === 0) return j
+    if (j < 0) return -1
   }
   return -1
 }
@@ -43,17 +88,20 @@ export const escapesNext = (text: string, i: number, shell: Shell): boolean =>
   text[i] === (shell === 'PowerShell' ? '`' : '\\') && /["'#\\`]/.test(text[i + 1] ?? '')
 
 /**
- * Whether the position `i` sits in a `${...}`, an arithmetic `((...))` or a `[[ x =~ ...` pattern that its line has
- * not closed: a `#` there is part of the expression and starts no comment.
+ * Whether the position `i` sits in a `${...}`, an arithmetic `((...))` or a `[[ x =~ ...` pattern, or a Bash extglob
+ * group, that is not closed: a `#` there may be part of the expression, so it starts no comment. Every line before
+ * counts; in doubt the text is kept.
  */
-const isInExpression = (text: string, i: number): boolean => {
-  const line = text.slice(text.lastIndexOf('\n', i - 1) + 1, i).replace(/\\.|'[^']*'|"(?:\\.|[^"\\])*"/g, '_')
+const isInExpression = (text: string, i: number, shell: Shell): boolean => {
+  // A quoted string is skipped only within its line: an apostrophe in an earlier comment must not pair with a later one.
+  const before = text.slice(0, i).replace(/\\.|'[^'\n]*'|"(?:\\.|[^"\\\n])*"/g, '_')
+  if (shell === 'Bash' && /[@!?*+]\([^()]*$/.test(before)) return true
   const open: string[] = []
-  for (const [token] of line.matchAll(/\$\{|\(\(|\)\)|\}|(?<![^\s;&|(])\[\[(?=\s)|\]\]/g)) {
+  for (const [token] of before.matchAll(/\$\{|\(\(|\)\)|\}|(?<![^\s;&|(])\[\[(?=\s)|\]\]/g)) {
     if (token === '${' || token === '((' || token === '[[') open.push(token)
     else if (open.at(-1) === (token === '}' ? '${' : token === '))' ? '((' : '[[')) open.pop()
   }
-  return open.some(o => o !== '[[') || (open.length > 0 && line.includes('=~'))
+  return open.some(o => o !== '[[') || (open.length > 0 && before.includes('=~'))
 }
 
 /**
@@ -63,7 +111,7 @@ const isInExpression = (text: string, i: number): boolean => {
 export const commentEnd = (text: string, i: number, shell: Shell, inTicks: boolean): number => {
   const isBlock = shell === 'PowerShell' && text.startsWith('<#', i)
   if (text[i] !== '#' && !isBlock) return i
-  if (i > 0 && (!/[\s;&|(]/.test(text[i - 1] as string) || isEscaped(text, i - 1, shell) || isInExpression(text, i))) return i
+  if (i > 0 && (!/[\s;&|(]/.test(text[i - 1] as string) || isEscaped(text, i - 1, shell) || isInExpression(text, i, shell))) return i
   if (isBlock) {
     const close = text.indexOf('#>', i + 2)
     return close < 0 ? i : close + 2

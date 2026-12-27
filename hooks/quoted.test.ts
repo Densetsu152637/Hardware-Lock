@@ -91,6 +91,17 @@ const RUN: Record<Shell, Record<string, string>> = {
     'a here-document with a backslash delimiter fed to a shell': lines('sh <<\\EOF', 'cargo test', 'EOF'),
     'a here-document piped to a shell': lines("cat <<'EOF' | bash", 'cargo test', 'EOF'),
     'a here-document inside a substitution in quotes': lines('x "$(bash <<EOF', 'cargo test', 'EOF', ')"'),
+    'a # in a quoted word of a substitution in quotes': 'n="$(grep -c " #" notes.txt)"; cargo test',
+    'a ^ # pattern in a substitution in quotes': 'echo "$(grep -v "^ #" f | wc -l)" && cargo test',
+    'a sed comment pattern in a substitution in quotes': 'v="$(sed "s/ #.*//" f)" && cargo test',
+    'a format with # in a substitution in quotes': 'gh pr view "$(git log -1 --format="%s #1")" && cargo test',
+    'a quoted default with # in quotes': 'echo "${x:-"none #1"}"; cargo test',
+    'a test of a substitution in quotes': 'if [ "$(grep -c " #" f)" -gt 0 ]; then cargo test; fi',
+    'a # in quotes inside backticks in quotes': 'n="`grep -c " #" notes.txt`"; cargo test',
+    'a case arm in a substitution in quotes': 'v="$(case $x in a) echo " #";; esac)"; cargo test',
+    'a # in an extglob alternative': '[[ $a == @(b| #c) ]]; cargo test',
+    'a # in a negated extglob': 'ls !( #*) ; cargo test',
+    'a # in an expansion opened a line before': lines('x=${y:-', ' #}; cargo test'),
   },
   PowerShell: {
     'a chain with ;': "x --body 'it''s'; cargo test",
@@ -103,6 +114,9 @@ const RUN: Record<Shell, Record<string, string>> = {
     'a variable prefix': "$env:A='it''s'; cargo test",
     'after a block comment': '<# x #> cargo test',
     'a # in a braced variable name': '${a #} ; cargo test',
+    'a # in a pattern of a subexpression in quotes': '$n = "$(Select-String -Pattern " #" f)"; cargo test',
+    'a condition on a subexpression in quotes': 'if ("$($l -match "^ #")") { cargo test }',
+    'a <# inside a subexpression in quotes': 'Write-Host "$($s -replace " <#","")"; cargo test #>',
     'substitution in a here-string commit message': lines('git commit -m @"', '$(cargo test)', '"@'),
     'a chain after a here-string commit message': lines("git commit -m @'", 'x', "'@; cargo test"),
     'a here-string commit piped to a shell': lines("git show @'", 'cargo test', "'@ | iex"),
@@ -117,6 +131,10 @@ for (const [shell, forms] of Object.entries(RUN)) {
     })
   }
 }
+
+test('quoted: a # inside a substitution in quotes does not hide a trailing &', () => {
+  expect(isDetached('v="$(sed "s/ #.*//" f)" && cargo test &', 'Bash')).toBe(true)
+})
 
 test('quoted: an & before a comment still leaves a job running', () => {
   expect(isDetached("cargo test & # it's in the background", 'Bash')).toBe(true)
