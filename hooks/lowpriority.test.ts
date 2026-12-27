@@ -48,6 +48,22 @@ test('a permission rule that covers only the command itself goes on working: it 
   expect(seen.ran).toEqual([BUILD])
 })
 
+for (const [written, changed] of [['ask', 'allow'], ['allow', 'ask'], ['deny', 'allow'], ['ask', 'deny']] as const) {
+  test(`always: where the engine answers ${written} for the command and ${changed} for the longer text, no question is lost or added`, LEASES, async ($, on) => {
+    const put: string[] = []
+    on('tool.check', (_$, e) => {
+      const command = String((e.input as { command?: string }).command)
+      if (e.tool_use_id !== undefined) { put.push(command); return { decision: 'allow' } as never }
+      return { decision: command === 'cargo build' ? written : changed } as never
+    })
+    shell(on)
+    machineIs(await rig($, on), 24, 65_536, 2_048)
+    const said = (await bash($, 'cargo build')).context?.join() ?? ''
+    expect(put).toEqual(['cargo build'])
+    expect(said.includes('your permission rules')).toBe(written === 'allow')
+  })
+}
+
 test('no permission answer, or lowPriority off: the command runs as written', { options: { lockModel: 'leases', lowPriority: 'off' } }, async ($, on) => {
   decides(on, () => 'allow')
   const seen = shell(on)

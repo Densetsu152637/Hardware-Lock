@@ -9,7 +9,7 @@ import { claimLease, unclaimLease } from './leaseclaim'
 import type { LeaseAsk, LeaseClaim, LeaseClaimResult, LeaseRefusal } from './leaseclaim'
 import { heldViewsOf } from './leaseviews'
 import { askedOf } from './admit'
-import { planOf } from './plan'
+import { planOf, smallestJobs } from './plan'
 import { capacitiesFor } from './machine'
 import { readProfiles } from './profilesio'
 import { v2Of } from './ledgerguard'
@@ -26,7 +26,7 @@ import { capacityIn } from './capacity'
 import { busyRule } from './busylive'
 import { lowersJobs } from './busygate'
 import { whoOf } from './toolviews'
-import { BUDGET_MARGIN_MS, IN_HOOK_POLL_MS, IN_HOOK_SAFE_MS, IN_HOOK_WAIT_MS, REASON_MAX, callToRun, notesFor, refusal, withNotes } from './shelljob'
+import { BUDGET_MARGIN_MS, IN_HOOK_POLL_MS, IN_HOOK_SAFE_MS, IN_HOOK_WAIT_MS, REASON_MAX, WITHOUT_LIMIT, callToRun, notesFor, refusal, withNotes } from './shelljob'
 import type { CallResult, LockJob, Refusal, ToolCallArgs } from './shelljob'
 import type { Ctx } from './state'
 
@@ -81,13 +81,13 @@ async function leaseFor(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadlin
 }
 
 /**
- * How a build that would use every core by itself (cargo, ninja) is held to the cores the owner's reserve leaves; null
- * when the owner is not active or the command cannot be held to them: it then asks for all it uses. Told before the
+ * How a build that would use every core by itself (cargo, ninja) is held to the cores the owner's reserve leaves; `unbound`
+ * says why it cannot be: it then asks for all it uses. Null for every other command and without an active owner. Told before the
  * admission, by the reading the admission then uses too, so that the lease is sized for the text that runs.
  */
-async function boundToReserve(c: Ctx, $: EngineInterface, who: Who, job: LockJob, shell: Shell, budget: Budget): Promise<(Bounded & { k: number }) | null> {
+async function boundToReserve(c: Ctx, $: EngineInterface, who: Who, job: LockJob, shell: Shell, budget: Budget): Promise<(Bounded & { k: number }) | { unbound: string } | null> {
   const isCargo = isPlainCargo(job.demands)
-  if (!c.cfg.ownerActive.on || !(isCargo || lowersJobs(job.demands)) || !mayPrefix(job.command, shell)) return null
+  if (!c.cfg.ownerActive.on || !(isCargo || lowersJobs(job.demands))) return null
   const l = await layout(c, $)
   if (!coveringLease(c, who, job.ids)) {
     const read = capacitiesFor(c, $, l, job.ids).then(caps => liveFor(c, $, v2Of(l), job.ids, caps))
@@ -95,20 +95,28 @@ async function boundToReserve(c: Ctx, $: EngineInterface, who: Who, job: LockJob
   }
   const { cap: k, full } = capacityIn(await capacitiesFor(c, $, l, ['cpu']), 'cpu')
   if (full === undefined) return null
-  if (!isCargo) { const ninja = boundNinja(job.command, job.demands, k, shell); return ninja && { ...ninja, k } }
+  if (!mayPrefix(job.command, shell)) return { unbound: 'its text must stay first in the script' }
+  const unbound = 'its line cannot be changed safely, or names a count or a configuration itself'
+  if (!isCargo) { const ninja = boundNinja(job.command, job.demands, k, shell); return ninja ? { ...ninja, k } : { unbound } }
   const known = await cargoCounts($, runFolders(job.command, await sessionCwd(c, $), l.isWindows), l.isWindows, full)
-  const cargo = known && boundCargo(job.command, job.demands, k, shell, known)
-  return cargo && { ...cargo, k }
+  if ('unread' in known) return { unbound: known.unread }
+  const cargo = boundCargo(job.command, job.demands, k, shell, known)
+  return cargo ? { ...cargo, k } : { unbound }
 }
 
 /** While the owner is active: says when a command uses more cores than the tool lease it runs in holds, which nobody else's admission then sees. */
 async function overLease(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadline'>, claim: LeaseClaim): Promise<string[]> {
+  const own = claim.hold.who.agentId === ask.who.agentId
   const { kind, amounts, exclusive } = claim.hold.lease
   const has = amounts.cpu
   if (kind !== 'tool' || has === undefined || exclusive.includes('cpu')) return []
   const caps = await capacitiesFor(c, $, await layout(c, $), ['cpu'])
-  const uses = capacityIn(caps, 'cpu').full === undefined ? 0 : planOf(ask.want, ask.ids, caps).fixed?.amounts.cpu ?? 0
-  return uses > has ? [`${TAG} This command can use ${uses} cores and its lease holds ${has}: give it a count of ${has}, or acquire cpu ${uses} for it.`] : []
+  const { full } = capacityIn(caps, 'cpu')
+  const uses = full === undefined ? 0 : planOf(ask.want, ask.ids, caps).fixed?.amounts.cpu ?? 0
+  // A count is worth naming from the smallest one adjustJobs would choose.
+  const count = has >= smallestJobs(full ?? 1) ? `give it a count of ${has}, or ` : ''
+  const larger = own ? `acquire cpu ${uses}, which enlarges your lease` : `have the main loop, whose lease this is, acquire cpu ${uses}`
+  return uses > has ? [`${TAG} This command can use ${uses} cores and its lease holds ${has}: ${count}${larger}.`] : []
 }
 
 /** Runs a command with its lease, taken within the hook's budget, or refuses it; releases the lease when it ends (a background job keeps it). */
@@ -120,7 +128,9 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   // a count can only lower it: every other command is left as written.
   const busy = await busyRule(c, $)
   const adjust = (c.cfg.adjustJobs || (busy !== null && lowersJobs(job.demands))) && rewriteJobs(job.command, job.demands, 1, shell) !== null
-  const held = busy ? null : await boundToReserve(c, $, who, job, shell, budget)
+  const reserve = busy ? null : await boundToReserve(c, $, who, job, shell, budget)
+  const held = reserve && 'k' in reserve ? reserve : null
+  const unbound = reserve && 'unbound' in reserve && !adjust ? [`${TAG} This command ran ${WITHOUT_LIMIT}: ${reserve.unbound}.`] : []
   // The permission check comes before the admission, so a command that must run as written is admitted for all it uses.
   const heldCall = held?.text && !adjust ? await callToRun(c, $, e, null, held.text) : null
   // A count adjustJobs chooses stays open; the test threads are bounded either way.
@@ -145,7 +155,7 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
     const { call, notes: missed } = heldCall ?? await callToRun(c, $, e, rewritten, sized ? null : held?.text ?? null)
     const result = await budget.beneath(() => next(call))
     ran = result.deny === undefined && result.isError !== true
-    return withNotes(result, ran ? [...notes, ...missed, ...over] : [])
+    return withNotes(result, ran ? [...notes, ...missed, ...unbound, ...over] : [])
   } finally {
     const frees = unclaimLease(c, $, claim, ran ? 'ran' : 'not-run')
     if (frees.length > 0) await settleWithin($, Promise.all(frees), (await budget.left()) - BUDGET_MARGIN_MS)

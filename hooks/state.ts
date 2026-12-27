@@ -14,7 +14,7 @@ import { OWNER_ACTIVE_DEFAULTS } from './owneractive'
 import type { OwnerActiveConfig } from './owneractive'
 import { BUSY_OFF } from './ownerbusy'
 import type { BusySwitch } from './ownerbusy'
-import type { LowPriority } from './lowpriority'
+import type { LowPriority, RunText } from './lowpriority'
 
 // Hardware Lock: machine-wide leases for the resources heavy local jobs compete for: cpu, ram, gpu, vram, attached
 // devices, and each physical disk. A lease is a directory created exclusively, so exactly one owner wins; its holder
@@ -117,6 +117,8 @@ export const freshState = () => ({
   externalChecked: new Map<string, number>(),
   /** Lease mode: this session's leases, by lease id. */
   leases: new Map<string, LeaseHold>(),
+  /** What each command last ran as, for a permission check that takes too long (shelljob.ts). */
+  lastTexts: new Map<string, RunText>(),
   /** Lease mode: the token this session last saw on each bridge it relies on, by resource id. */
   bridgeTokens: new Map<string, string>(),
   /** Lease mode: the machine's cores, RAM and GPUs, when read (and when a failed read may be tried again). */

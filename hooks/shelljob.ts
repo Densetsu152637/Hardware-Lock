@@ -14,7 +14,8 @@ import { queueWithin } from './waiting'
 import { jobsAskedBy } from './busygate'
 import { capacityIn, mostOf } from './capacity'
 import { capacitiesFor } from './machine'
-import { mayPrefix, runText } from './lowpriority'
+import { runText } from './lowpriority'
+import type { RunText } from './lowpriority'
 import type { Ctx } from './state'
 
 // What the shell guard's two lock models share: the job a command is, its refusal text (and queueing), the advisory
@@ -39,25 +40,41 @@ export type CallResult = EventResult<'tool.call'>
 /** A command to run with its locks: its text, how it runs, its agent, the resource ids it needs, its labels, whether only build rules matched, and (lease mode) its rules' demands. */
 export type LockJob = { command: string; run: RunKind; agentId: unknown; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** Why each disk is counted. */ disks?: string }
 
-/** The longest the two permission checks of a changed command (made at once) may hold the hook: past it the command runs unchanged, and its result says so. */
+/** The longest the permission checks of a changed command (made at once) may hold the hook: past it the last answer for the same command counts, else the command runs unchanged and its result says so. */
 const CHECK_MS = 20
+/** Commands whose last answer is kept. */
+const ANSWERS_MAX = 100
 
-/** The call an admitted command runs as: `command` (the text a rewrite gave it, else its own), with its job count bounded to `limited` and below normal priority where that is on and the engine allows both texts (lowpriority.ts); `e` itself when nothing changes. `notes` say when it runs at normal priority or without the bound all the same. */
+/** The call an admitted command runs as: `command` (the text a rewrite gave it, else its own), with its job count bounded to `limited` and below normal priority where that is on and the engine answers the changed text as the command itself (lowpriority.ts); `e` itself when nothing changes. `notes` say when it runs at normal priority or without the bound all the same. */
 export async function callToRun(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], command: string | null, limited: string | null): Promise<{ call: ToolCallArgs[1]; notes: string[] }> {
   if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return { call: e, notes: [] }
   const { tool, ...input } = e
   const asked = command ?? e.command
-  let why = mayPrefix(asked, tool) ? 'your permission rules allow it, but not the longer text that lowers it' : 'its text must stay first in the script'
-  const text = await new Promise<string>(resolve => {
-    const asWritten = (reason: string) => { why = reason; resolve(asked) }
-    const timer = $.clock.after(CHECK_MS, () => asWritten(`the permission check of its longer text took over ${CHECK_MS} ms`))
-    runText($, tool, input, asked, limited, c.cfg.lowPriority).then(t => { timer.cancel(); resolve(t) }, () => { timer.cancel(); asWritten('the permission check of its longer text failed') })
+  const low = c.cfg.lowPriority
+  const { lastTexts } = c.s
+  const key = JSON.stringify([tool, asked, limited, low, input.run_in_background, input.dangerouslyDisableSandbox])
+  const run = await new Promise<RunText>(resolve => {
+    const without = (why: string) => { resolve({ text: asked, lowered: false, bounded: false, why }) }
+    const timer = $.clock.after(CHECK_MS, () => {
+      const last = lastTexts.get(key)
+      if (last) resolve(last)
+      else without(`the permission check of its longer text took over ${CHECK_MS} ms`)
+    })
+    runText($, tool, input, asked, limited, low).then(t => {
+      timer.cancel()
+      if (lastTexts.size >= ANSWERS_MAX) lastTexts.clear()
+      lastTexts.set(key, t)
+      resolve(t)
+    }, () => { timer.cancel(); without('the permission check of its longer text failed') })
   })
-  const missed = [...(c.cfg.lowPriority !== 'off' ? ['at normal priority'] : []), ...(limited !== null ? ['without the job limit for the active owner'] : [])]
-  const notes = text === asked && missed.length > 0 ? [`${TAG} This command ran ${missed.join(' and ')}: ${why}.`] : []
-  if (text === e.command) return { call: e, notes }
-  return { call: e.tool === 'Bash' ? { ...e, command: text } : { ...e, command: text }, notes }
+  const missed = [...(low !== 'off' && !run.lowered ? ['at normal priority'] : []), ...(limited !== null && !run.bounded ? [WITHOUT_LIMIT] : [])]
+  const notes = missed.length > 0 ? [`${TAG} This command ran ${missed.join(' and ')}: ${run.why}.`] : []
+  if (run.text === e.command) return { call: e, notes }
+  return { call: e.tool === 'Bash' ? { ...e, command: run.text } : { ...e, command: run.text }, notes }
 }
+
+/** How a result says that a build was not held to the cores the reserve leaves. */
+export const WITHOUT_LIMIT = 'without the job limit for the active owner'
 
 /** Why the locks of a command were not had: who holds what, or an error ('busy': not in time; the owner may queue). */
 export type Refusal = { held: HeldView[]; error?: string; /** Lease mode: what each resource waits for, for the queue. */ amounts?: Record<string, Amount>; /** Lease mode: a build's job count that fits now. */ fitsWith?: number; /** Lease mode: the owner's switch is on, and what it means for this job. */ ownerBusy?: string }

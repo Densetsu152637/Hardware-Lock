@@ -74,22 +74,25 @@ async function linked($: EngineInterface, path: string): Promise<boolean> {
   return false
 }
 
-/** The Cargo configurations that count in `project`, the nearest first and CARGO_HOME's last; null when one cannot be read or CARGO_HOME cannot be told. */
-async function cargoConfigs($: EngineInterface, project: string): Promise<string[] | null> {
+/** A Cargo configuration file; `text` is null when it cannot be read. */
+type CargoConfig = { file: string; text: string | null }
+
+/** The Cargo configurations that count in `project`, the nearest first and CARGO_HOME's last; null when CARGO_HOME cannot be told. */
+async function cargoConfigs($: EngineInterface, project: string): Promise<CargoConfig[] | null> {
   const user = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
   const home = (await $.env.get('CARGO_HOME')) || (user ? `${user}/.cargo` : '')
   if (!home) return null
   // Cargo reads `config` before `config.toml` where a folder has both.
   const files = [...ancestors(project).map(d => `${d.replace(/\/$/, '')}/.cargo`), home].flatMap(folder => [`${folder}/config`, `${folder}/config.toml`])
-  const texts = await Promise.all(files.map(async file => {
-    try { return String(await $.fs.read(file)) } catch { return (await $.fs.exists(file)) ? null : '' }
+  const read = await Promise.all(files.map(async file => {
+    try { return { file, text: String(await $.fs.read(file)) } } catch { return { file, text: (await $.fs.exists(file)) ? null : '' } }
   }))
-  return texts.some(t => t === null) ? null : texts.flatMap(t => t || [])
+  return read.filter(x => x.text !== '')
 }
 
 /** Whether a Cargo configuration of `project` or of CARGO_HOME may set another target folder, or cannot be read. */
 async function configured($: EngineInterface, project: string): Promise<boolean> {
-  return (await cargoConfigs($, project))?.some(text => MOVES_TARGET.test(text)) ?? true
+  return (await cargoConfigs($, project))?.some(x => x.text === null || MOVES_TARGET.test(x.text)) ?? true
 }
 
 /** The forms of `build.jobs` that are read: dotted or in an inline table before any table, and a key of the `[build]` table. */
@@ -101,7 +104,8 @@ const JOBS_IN_BUILD = /^[ \t]*\[[ \t]*build[ \t]*\][^\n]*\n(?:[^\n]*\n)*?[ \t]*j
  * (or in a file it includes): the word `jobs` anywhere else but in the one place that was understood.
  */
 const jobsIn = (text: string): string | undefined | null => {
-  const bare = text.replace(/^[ \t]*#.*$|#[^"'\n]*$/gm, '')
+  // Without comments; a # inside a quoted value is none.
+  const bare = text.replace(/("(?:\\.|[^"\\\n])*"|'[^'\n]*')|#[^\n]*/g, '$1')
   const named = bare.match(/\bjobs\b/g)?.length ?? 0
   if (named === 0) return /^[ \t]*include\b/m.test(bare) ? null : undefined
   // Split before each line that starts with `[`, the first included: a table, or a line of an array, which hides what follows.
@@ -119,21 +123,23 @@ const cargoCount = (text: string | undefined, cores: number): number | undefined
 
 /**
  * The counts already set for the Cargo builds of a command that run in `folders`: its jobs (CARGO_BUILD_JOBS, else
- * `build.jobs` of the configurations) and test threads. Null when that cannot be told, or the folders differ.
+ * `build.jobs` of the configurations) and test threads; `unread` says why that cannot be told.
  */
-export async function cargoCounts($: EngineInterface, folders: readonly string[] | undefined, isWindows: boolean, cores: number): Promise<KnownCounts | null> {
+export async function cargoCounts($: EngineInterface, folders: readonly string[] | undefined, isWindows: boolean, cores: number): Promise<KnownCounts | { unread: string }> {
   const threads = cargoCount(await $.env.get('RUST_TEST_THREADS'), cores)
   const known = (jobs: number | undefined): KnownCounts => ({ ...(jobs !== undefined ? { jobs } : {}), ...(threads !== undefined ? { threads } : {}) })
   const fromEnv = cargoCount(await $.env.get('CARGO_BUILD_JOBS'), cores)
   if (fromEnv !== undefined) return known(fromEnv)
-  if (!folders || folders.length === 0) return null
+  if (!folders || folders.length === 0) return { unread: 'the folder it runs in cannot be told' }
   const all = await Promise.all(folders.map(f => cargoConfigs($, nativePath(f, isWindows))))
-  if (all.some(texts => texts === null)) return null
-  const texts = all.map(files => files?.map(jobsIn).find(x => x !== undefined))
-  if (texts.some(x => x === null)) return null
-  const jobs = texts.map(x => cargoCount(x ?? undefined, cores))
+  if (all.some(files => files === null)) return { unread: 'the folder of Cargo\'s own configuration cannot be told' }
+  // Per folder the nearest file that names a count, or that may.
+  const named = all.map(files => files?.map(x => ({ file: x.file, jobs: x.text === null ? null : jobsIn(x.text) })).find(x => x.jobs !== undefined))
+  const unclear = named.find(x => x?.jobs === null)
+  if (unclear) return { unread: `${unclear.file} may set a job count in a form that is not read here` }
+  const jobs = named.map(x => cargoCount(x?.jobs ?? undefined, cores))
   // Folders that disagree: a limit for the whole line could raise one of them.
-  if (new Set(jobs).size > 1) return null
+  if (new Set(jobs).size > 1) return { unread: 'its folders have different job counts in Cargo\'s configuration' }
   return known(jobs[0])
 }
 

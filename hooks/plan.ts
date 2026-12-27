@@ -70,6 +70,9 @@ const rulesAt = (demands: readonly RuleDemand[], ids: readonly string[], cores: 
     return out
   }, {})
 
+/** The smallest job count worth choosing for a build on `cores` cores. */
+export const smallestJobs = (cores: number): number => Math.min(Math.max(2, Math.floor(cores / 4)), cores)
+
 /**
  * The plan of a job that needs `ids`. Rules: each rule's prior at its parallelism; with adjustJobs on and no count given,
  * elastic in [max(2, cores/4), cores]. A tool call: its amounts, the rest of its ids at the default share (or whole
@@ -95,7 +98,7 @@ export const planOf = (want: Want, asked: readonly string[], caps: Readonly<Reco
   const withIds = (a: Record<string, Amount>): Record<string, Amount> => ({ ...Object.fromEntries(all.map(id => [id, 'all' as Amount])), ...a })
   const learnt = (a: Record<string, Amount>): Request => scaled(requestOf(withIds(a), caps), cls, caps, profiles)
   if (want.adjustJobs && want.demands.some(choosable) && !cpu.mutex) {
-    const lo = Math.min(Math.max(2, Math.floor(cores / 4)), cores)
+    const lo = smallestJobs(cores)
     return { ids: all, cls, elastic: { lo, hi: cores, at: j => learnt(rulesAt(want.demands, ids, most, j)) } }
   }
   const jobsAt = want.demands.some(d => d.jobs) && !cpu.mutex ? { jobsAt: { hi: most, at: (j: number) => learnt(rulesAt(want.demands, ids, most, j, true)) } } : {}

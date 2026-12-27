@@ -205,6 +205,8 @@ These are user decisions, overridable with the `defaultShares` userConfig option
    admissions are refused rather than admitted into memory the holder took.
 2. The sampler compares attributable use against the share. On an overrun, the holder's next tool answer and the status
    note "measured X exceeds your share Y; acquire again with amounts or exclusive".
+   Such an acquire replaces the owner's tool lease by one with the larger amounts in one admission step (0.5.0). Refused,
+   the old lease stays and the owner is not queued, since a reservation beside it would count both.
 3. Tool leases are learned by their `hardware` label like any class.
 
 The residual risk is a holder that grows beyond its share *after* others were admitted. It is stated in the tool

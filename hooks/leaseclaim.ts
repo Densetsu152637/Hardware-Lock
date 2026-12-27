@@ -2,7 +2,7 @@ import type { EngineInterface } from 'claude-code'
 
 import { STALE_MS } from './logic'
 import type { Who } from './logic'
-import type { Lease, LeaseKind } from './records'
+import type { Amount, Lease, LeaseKind } from './records'
 import { agentNameOf } from './agents'
 import { settleWithin } from './io'
 import { layout } from './lockfs'
@@ -38,7 +38,7 @@ export type LeaseClaimResult = { ok: true; claim: LeaseClaim; ledgerOnly: string
 /** What a lease is asked for: its owner, the resource ids, what it wants of them, the label, reason and minutes, sharing, and the deadline for the guard. */
 export type LeaseAsk = { who: Who; ids: readonly string[]; want: Want; hardware: string; reason: string; minutes: number; shared: boolean; deadline: number }
 
-/** A lease taken: the hold, the resources judged on the ledger alone, and whether it was there already. */
+/** A lease taken: the hold, the resources judged on the ledger alone, and whether it, or a smaller one it replaced, was there already. */
 type Taken = { ok: true; hold: LeaseHold; ledgerOnly: string[]; existing: boolean }
 
 /** The resources `who` holds under a pinned tool lease of its own: aged waiters' claims on them are waived. */
@@ -139,11 +139,37 @@ export function unclaimLease(c: Ctx, $: EngineInterface, claim: LeaseClaim, outc
   return h.refs === 0 && !h.pinned && c.s.leases.get(h.lease.leaseId) === h ? [releaseLease(c, $, h)] : []
 }
 
-/** The tool's lease, on the lock chain: pinned until released. One the owner holds already for all of `ids` is answered as it is; a reservation is converted. */
+/** What a tool lease would hold with the larger amounts `want` names on top of its own; null when it names none larger. */
+function grown(held: Lease, want: Extract<Want, { kind: 'tool' }>, caps: Awaited<ReturnType<typeof capacitiesFor>>): Want | null {
+  const amounts = Object.fromEntries(Object.entries(held.amounts).map(([id, has]): [string, Amount] => {
+    const asked = want.amounts[id] ?? (want.exclusive ? 'all' : has)
+    return [id, asked === 'all' || held.exclusive.includes(id) ? 'all' : Math.max(asked, has)]
+  }))
+  const next: Want = { ...want, amounts, exclusive: false }
+  return fitInto(planOf(next, Object.keys(amounts), caps), held) ? null : next
+}
+
+/** The tool lease of `who`'s own that covers `ids`: an acquire is answered with it, or enlarges it. */
+export const ownToolLease = (c: Ctx, who: Who, ids: readonly string[]): LeaseHold | undefined => {
+  const own = coveringLease(c, who, ids)
+  return own?.who.agentId === who.agentId ? own : undefined
+}
+
+/**
+ * The tool's lease, on the lock chain: pinned until released. One the owner holds already for all of `ids` is answered as
+ * it is, or replaced in one step by a larger one when `ask` names more (refused, it stays as it was); a reservation is converted.
+ */
 export function acquireLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise<Taken | LeaseRefusal> {
   return serial(c, async () => {
-    const own = coveringLease(c, ask.who, ask.ids)
-    if (own && own.who.agentId === ask.who.agentId) return { ok: true, hold: own, ledgerOnly: [], existing: true }
+    const own = ownToolLease(c, ask.who, ask.ids)
+    if (own) {
+      const ids = Object.keys(own.lease.amounts)
+      const want = ask.want.kind === 'tool' ? grown(own.lease, ask.want, await capacitiesFor(c, $, await layout(c, $), ids)) : null
+      if (!want) return { ok: true, hold: own, ledgerOnly: [], existing: true }
+      const got = await admitHold(c, $, { ...ask, ids, want, shared: ask.shared || own.lease.shared }, 'tool', own)
+      // Too late for its caller, it is kept: it stands in for the lease the owner had.
+      return got.ok ? { ...got, existing: true } : got
+    }
     return (await convert(c, $, ask, 'tool')) ?? admitHold(c, $, ask, 'tool')
   })
 }

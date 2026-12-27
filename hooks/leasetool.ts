@@ -11,7 +11,7 @@ import { setStatus } from './panelive'
 import { checkAmounts } from './demand'
 import { capacityIn } from './capacity'
 import { capacitiesFor, fullCapacitiesFor } from './machine'
-import { acquireLease } from './leaseclaim'
+import { acquireLease, ownToolLease } from './leaseclaim'
 import type { LeaseRefusal } from './leaseclaim'
 import { leaseIds, releaseLease, shrinkLease, stopLeaseBeatIfIdle, tidyBridges } from './leasehold'
 import { v2Of } from './ledgerguard'
@@ -79,6 +79,14 @@ export async function acquireLeased(c: Ctx, $: EngineInterface, who: Who, input:
   tick(c, now)
   const look: Look = { l, now }
   if (res.ok) return grantedAnswer(c, $, look, who, res.hold, info, res.ledgerOnly)
+  const own = ownToolLease(c, who, all)
+  // Not queued: a reservation beside the lease it is to replace would count both.
+  if (own) {
+    return answer({
+      acquired: false, queued: false, granted: own.lease.amounts, error: res.kind === 'busy' ? res.why : 'the larger lease does not fit now', ownerBusy: res.ownerBusy,
+      note: 'You keep the lease you hold, unchanged. Ask again later, or release it and acquire the larger one, which queues you when it does not fit.',
+    })
+  }
   const queue = { who, ids: all, hardware: info.hardware, reason: info.reason, amounts: res.asked ?? askedOf(planOf(want, all, caps)) }
   await queueWithin(c, $, look, queue, 1_000)
   if (res.kind === 'busy') {

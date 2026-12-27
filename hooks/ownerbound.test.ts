@@ -97,6 +97,7 @@ for (const tool of ['Bash', 'PowerShell'] as const) {
 for (const [name, text, cpu] of [
   ['[build] on the first line', '[build]\njobs = 4\n', 4],
   ['[build] on the first line, CRLF', '[build]\r\njobs = 4 # few\r\n', 4],
+  ['an apostrophe in a comment after the value', '[build]\njobs = 4 # don\'t raise\n', 4],
   ['an inline table', 'build = { jobs = 4 }\n', 4],
   ['all cores by name', '[build]\njobs = "default"\n', 20],
   // Not read: left as written, and booked with every core.
@@ -140,19 +141,67 @@ test('what the limit would not reach is left as written; the variables in front 
   expect(bound('cargo test', { jobs: 4, threads: 2 })).toMatchObject({ text: null, demands: [{ jobs: { ask: { kind: 'given', j: 4 }, testThreads: 2 } }] })
 })
 
-test('lowPriority on: where the engine would ask, the question is about the command as written, and that runs', { options: { lockModel: 'leases', lowPriority: 'on' } }, async ($, on) => {
-  const put: string[] = []
-  // The lock's own questions carry no call id; the call's own check is the one a person would see.
-  on('tool.check', (_$, e) => {
-    if (e.tool_use_id === undefined) return { decision: 'ask' } as never
-    put.push(String((e.input as { command?: string }).command))
-    return { decision: 'allow' } as never
+for (const lowPriority of ['off', 'on'] as const) {
+  test(`lowPriority ${lowPriority}: where the engine would ask, the build is held to the reserve all the same and the question shows only that`, { options: { lockModel: 'leases', lowPriority } }, async ($, on) => {
+    const put: string[] = []
+    // The lock's own questions carry no call id; the call's own check is the one a person would see.
+    on('tool.check', (_$, e) => {
+      if (e.tool_use_id === undefined) return { decision: 'ask' } as never
+      put.push(String((e.input as { command?: string }).command))
+      return { decision: 'allow' } as never
+    })
+    shell(on)
+    const w = await rig($, on)
+    inputWas(w, 0)
+    expect((await granted($, w, 'cargo build')).cpu).toBe(20)
+    await lock($, { action: 'release' })
+    const said = (await bash($, 'dotnet build')).context?.join() ?? ''
+    expect(said.includes('ran at normal priority: you are asked')).toBe(lowPriority === 'on')
+    expect(put).toEqual([`${JOBS_20}cargo build`, 'dotnet build'])
   })
-  shell(on)
-  inputWas(await rig($, on), 0)
-  await bash($, 'cargo build')
-  await bash($, 'cargo build', 'PowerShell')
-  expect(put).toEqual(['cargo build', 'cargo build'])
+}
+
+test('rules that allow the job limit but not the priority statement: the build is held to the reserve', LEASES, async ($, on) => {
+  const { w, seen } = await active($, on, {}, c => (c.startsWith('cargo') || c.startsWith('[ ') ? 'allow' : 'ask'))
+  expect((await granted($, w, 'cargo build')).cpu).toBe(20)
+  expect(seen.ran).toEqual([`${JOBS_20}cargo build`])
+})
+
+for (const [name, text] of [['an alias', '[alias]\nb = "build --jobs 4"\n'], ['an included file', 'include = ["other.toml"]\n']] as const) {
+  test(`a build whose configuration is not understood says that it ran without the limit, and names the file: ${name}`, LEASES, async ($, on) => {
+    const { w } = await active($, on)
+    w.files.set(CONFIG, text)
+    const said = (await bash($, 'cargo build')).context?.join() ?? ''
+    expect(said).toContain('without the job limit for the active owner')
+    expect(said).toContain('.cargo/config.toml')
+  })
+}
+
+test('a tool lease smaller than its command: the acquire the note names enlarges it, keeps the rest, and ends the note', LEASES, async ($, on) => {
+  const { w } = await active($, on)
+  await lock($, { action: 'acquire', amounts: { cpu: 20, gpu: 30 }, resources: ['cpu', 'ram', 'disk', 'gpu'], reason: 'x' })
+  expect((await bash($, 'dotnet build')).context?.join()).toContain('acquire cpu 24, which enlarges your lease')
+  const got = await lock($, { action: 'acquire', amounts: { cpu: 24 }, reason: 'x' })
+  expect(got.acquired).toBe(true)
+  expect(got.granted).toMatchObject({ cpu: 24, gpu: 30 })
+  expect(leasesOn(w).map(x => x.lease.amounts.cpu)).toEqual([24])
+  expect((await bash($, 'dotnet build')).context?.join() ?? '').not.toContain('its lease holds')
+  // A smaller amount, or names only, is answered with the lease as it is.
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'x' })).granted).toMatchObject({ cpu: 24 })
+  await lock($, { action: 'release' })
+  expect(leasesOn(w)).toEqual([])
+})
+
+test('a lease too small to build in is not offered as a job count; one that cannot grow stays, unqueued', LEASES, async ($, on) => {
+  const { w } = await active($, on)
+  await lock($, { action: 'acquire', resources: ['cpu', 'ram', 'disk'], reason: 'x' })
+  const said = (await bash($, 'cargo build')).context?.join() ?? ''
+  expect(said).toContain('its lease holds 1: acquire cpu 20')
+  leaseAs(w, 'other', { cpu: 10 })
+  const p = lock($, { action: 'acquire', amounts: { cpu: 20 }, reason: 'x' })
+  await w.clock.advance(7_000)
+  expect(await p).toMatchObject({ acquired: false, queued: false, granted: { cpu: 1 } })
+  expect(leasesOn(w).filter(x => x.lease.sessionId === 'sess-me').map(x => x.lease.amounts.cpu)).toEqual([1])
 })
 
 test('by default, where the engine would ask, it asks about the lowered and bounded text; a denied text is never put to it', LEASES, async ($, on) => {
@@ -174,7 +223,7 @@ test('by default, where the engine would ask, it asks about the lowered and boun
   expect(put).toEqual([lowered(`${JOBS_20}cargo build`, 'Bash'), 'cargo build'])
 })
 
-test('two permission checks per command at most, and a slow engine holds it for 20 ms at most', LEASES, async ($, on) => {
+test('three permission checks per command at most, and a slow engine holds it for 20 ms at most, after which its last answer counts', LEASES, async ($, on) => {
   let asked = 0
   let slow = 0
   const waiting: (() => void)[] = []
@@ -183,14 +232,20 @@ test('two permission checks per command at most, and a slow engine holds it for 
   const w = await rig($, on)
   inputWas(w, 0)
   await bash($, 'cargo build')
-  // The engine's own check of the call that runs is the third.
-  expect(asked).toBe(3)
+  // The engine's own check of the call that runs is the fourth.
+  expect(asked).toBe(4)
   slow = 2
   const p = bash($, 'dotnet build')
   await w.clock.advance(20)
   expect((await p).context?.join()).toContain('ran at normal priority: the permission check of its longer text took over 20 ms')
   for (const done of waiting) done()
   expect(seen.ran.at(-1)).toBe('dotnet build')
+  slow = 3
+  const again = bash($, 'cargo build')
+  await w.clock.advance(20)
+  expect((await again).context?.join() ?? '').not.toContain('permission check')
+  expect(seen.ran.at(-1)).toBe(lowered(`${JOBS_20}cargo build`, 'Bash'))
+  for (const done of waiting) done()
 })
 
 test('an older session\'s reading stays in use when the question for the input fails, which is asked once a minute', LEASES, async ($, on) => {
