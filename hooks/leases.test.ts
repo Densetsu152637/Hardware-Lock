@@ -110,7 +110,8 @@ test('A4 late growth: a lease counts its full grant though it uses little; a lat
   // A uses 2 GiB of its 8 GiB 90 s later.
   await w.clock.advance(90_000)
   machineIs(w, 16, 32_768, 22_528)
-  const b = await lock($, { action: 'acquire', amounts: { ram: 6_144 }, reason: 'B', hardware: 'B' })
+  // Another owner asks: A itself would be told to release first, since a holding does not grow.
+  const b = await lock($, { action: 'acquire', amounts: { ram: 6_144 }, reason: 'B', hardware: 'B', agentId: 'a1' })
   expect(b.acquired).toBe(false)
   expect(JSON.stringify(b.holders)).toContain('measured use')
   expect(leasesOn(w)).toHaveLength(1)
