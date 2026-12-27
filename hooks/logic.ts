@@ -29,6 +29,15 @@ export const TOMB_SWEEP_MS = 60_000
 export const TICK_GAP_MS = 2 * POLL_MS
 /** A waiter queued this long claims its place on all its resources even while it cannot run yet (anti-starvation). */
 export const AGING_MS = 5 * 60_000
+/**
+ * An aged waiter stops claiming when its owner has not asked again for this long: as long as a holder is assumed to run
+ * when it does not say, so what was running when it asked last has normally ended by then. It stays in line, is told
+ * once, and claims again, from its old place, as soon as it asks.
+ */
+export const CLAIM_LAPSE_MS = DEFAULT_EXPECTED_MIN * 60_000
+
+/** Whether nobody has asked for this wait for CLAIM_LAPSE_MS. A waiter of a session before 0.4.12 does not say when it was asked for: it never lapses. */
+export const hasLapsed = (w: { askedAt?: number }, now: number): boolean => w.askedAt !== undefined && now - w.askedAt > CLAIM_LAPSE_MS
 /** How many waiters of a resource are looked at when deciding who is next in line. */
 export const QUEUE_SCAN = 8
 
@@ -358,6 +367,10 @@ export const warnUnlocked = (labels: string): string =>
 /** The prompt that wakes a waiting session: its resources are free and reserved for it for 2 minutes. */
 export const freedPrompt = (resources: string[]): string =>
   `${TAG} The hardware you waited for (${resources.join(', ')}) is free and is now reserved for you for 2 minutes; you are no longer queued. Run your command (the reservation is used automatically and released when it ends), or call the hardware_lock tool with action "acquire" for the same resources to keep it for a longer run, and release it when the run is done. A reservation you do not use is released.`
+
+/** Tells an owner, once, that its wait claims nothing any more (see CLAIM_LAPSE_MS). */
+export const lapsedPrompt = (resources: string[]): string =>
+  `${TAG} You are still in line for ${resources.join(', ')}, but nothing was asked for it for ${CLAIM_LAPSE_MS / 60_000} minutes, so no hardware is held back for you any more: smaller jobs may go first. You will still be told when it is free for you. If you need it, run the command or call hardware_lock with action "acquire" again: your place in line and its claim come back at once. If you do not, call it with action "release" to leave the line.`
 
 /** The same notice as `freedPrompt`, worded as a note for a session that is busy and reaches the run later. */
 export const freedNote = (resources: string[]): string =>

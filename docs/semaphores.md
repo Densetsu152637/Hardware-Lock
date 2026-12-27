@@ -557,6 +557,18 @@ is never a missing probe and never marks one: cpu requests (and, on an unparsabl
 fresh reading. A job that demands no cpu never waits on CPU readings; an exclusive request skips the live clause.
 Learned cpu profiles use the same busy-core readings.
 
+### After 0.4.11: claims that end, NVMe shares after 20 seconds
+
+- *Own session*: the reservation test keeps, for a waiting main loop, every lease of its session, not only its own: it cannot
+  count on waiting out its own subagent. `ownedBy` itself is unchanged: such a lease is not the main loop's. A waiting subagent is still judged with
+  its own leases and its main loop's shared ones; its siblings end without it.
+- *Lapse*: `askedAt` in a waiter's file is when its owner last asked. After `CLAIM_LAPSE_MS` (30 minutes) an aged waiter that
+  cannot run now claims nothing. One that can run keeps its claim, because its own session reserves it at the next poll (15 s).
+  `registeredAt` is untouched, so asking again restores place and claim.
+- *NVMe*: `NVME_IDLE_AFTER_MS`. 0.4.10 and 0.4.11 count such leases in full for 5 minutes, so their waiters would be passed by
+  jobs admitted sooner; a disk claimed for one of them (`idleShares` without `askedAt`) keeps that rule (`slowOn`).
+- *Mixed versions*: an older session ignores `askedAt` and keeps honouring a lapsed claim; it counts more than a newer one, never less.
+
 ### 0.4.10: idle disk shares
 
 Live data: six leases held 89 of 95 load units of an NVMe disk for up to 50 minutes, the sample said 0, and more than

@@ -1,7 +1,7 @@
 import type { EngineInterface, EventName, EventResult, Hook, PluginOptions } from 'claude-code'
 
 import { parseWaiter } from './records'
-import { POLL_MS, ownerKeyOf, waiterPath } from './logic'
+import { POLL_MS, hasLapsed, ownerKeyOf, waiterPath } from './logic'
 import type { Who } from './logic'
 import { compileRules, parseUserRules } from './resources'
 import { parseShares } from './demand'
@@ -113,7 +113,7 @@ async function restoreWaits(c: Ctx, $: EngineInterface, look: Look, who: Who) {
   const list = await readWaitersSettled($, look.l, look.now)
   const mine = (list.kind === 'read' ? list.waiters : []).filter(w => sameOwner(w, who) && !w.notifiedAt && w.resources.length > 0)
   for (const w of mine) {
-    c.s.waits.set(ownerKeyOf(w), { who, resources: w.resources, hardware: w.hardware, reason: w.reason, registeredAt: w.registeredAt, agentName: w.agentName, ...(w.amounts ? { amounts: w.amounts } : {}), ...(w.jobs !== undefined ? { jobs: w.jobs } : {}) })
+    c.s.waits.set(ownerKeyOf(w), { who, resources: w.resources, hardware: w.hardware, reason: w.reason, registeredAt: w.registeredAt, askedAt: w.askedAt ?? look.now, lapseTold: hasLapsed(w, w.heartbeatAt), agentName: w.agentName, ...(w.amounts ? { amounts: w.amounts } : {}), ...(w.jobs !== undefined ? { jobs: w.jobs } : {}) })
     startPoll(c, $)
   }
 }

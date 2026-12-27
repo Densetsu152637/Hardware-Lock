@@ -49,6 +49,8 @@ export type Waiter = {
   jobs?: number
   /** Written by 0.4.10 and later: its session counts idle disk shares (diskuse.ts). Without it the waiter is judged by full grants. */
   idleShares?: boolean
+  /** Written by 0.4.12 and later: when its owner last asked for it. Too long ago and it claims nothing (CLAIM_LAPSE_MS); without it, its session counts every idle disk share after 5 minutes only. */
+  askedAt?: number
 }
 
 /** How a lease is used: by one command, kept for a background command, taken with the tool, or reserved for a waiter. */
@@ -173,6 +175,7 @@ export const parseWaiter = (text: string): Waiter | null => {
     ...(amounts ? { amounts } : {}),
     ...(num(w.get('jobs')) ? { jobs: Number(w.get('jobs')) } : {}),
     ...(w.get('idleShares') === true ? { idleShares: true } : {}),
+    ...(num(w.get('askedAt')) ? { askedAt: Number(w.get('askedAt')) } : {}),
   }
 }
 

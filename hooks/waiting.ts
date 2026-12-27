@@ -1,7 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Amount, Owner, Waiter } from './records'
-import { DEFAULT_EXPECTED_MIN, POLL_MS, QUEUE_SCAN, STALE_MS, freedNote, freedPrompt, ownerKeyOf, queueOf } from './logic'
+import { DEFAULT_EXPECTED_MIN, POLL_MS, QUEUE_SCAN, STALE_MS, freedNote, freedPrompt, hasLapsed, lapsedPrompt, ownerKeyOf, queueOf } from './logic'
 import type { Who } from './logic'
 import { agentNameOf, agentRunning } from './agents'
 import { TOAST_MS, note, settleWithin, toast } from './io'
@@ -53,7 +53,7 @@ async function queueOwner(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk)
   const key = ownerKeyOf(who)
   const registeredAt = c.s.waits.get(key)?.registeredAt ?? (await registeredOnDisk($, look, key))
   // Read the line again after the awaits: a queueing of the same owner meanwhile keeps its place.
-  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}), ...(ask.jobs !== undefined ? { jobs: ask.jobs } : {}) }
+  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, askedAt: look.now, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}), ...(ask.jobs !== undefined ? { jobs: ask.jobs } : {}) }
   c.s.waits.set(key, wait)
   startPoll(c, $)
   setStatus(c, $)
@@ -69,21 +69,24 @@ export async function queueWithin(c: Ctx, $: EngineInterface, look: Look, ask: Q
   await settleWithin($, q.written, ms)
 }
 
+/** What an owner is told: as a note to a turn that is running, and as the prompt that wakes an idle session. */
+type Notice = { note: string; prompt: string }
+
 /** Wake the waiting session: a note to a turn that is running, a prompt to one that is idle (or that ended meanwhile). */
-async function wake(c: Ctx, $: EngineInterface, resources: string[]) {
+async function wake(c: Ctx, $: EngineInterface, text: Notice) {
   if (c.s.mainTurn) {
-    await note($, freedNote(resources))
+    await note($, text.note)
     // The turn may have ended while the note was being stored, and then nothing reads it until the next prompt.
-    if (!c.s.mainTurn) { try { await $.prompt.submit({ text: freedPrompt(resources) }) } catch { /* the note stands */ } }
+    if (!c.s.mainTurn) { try { await $.prompt.submit({ text: text.prompt }) } catch { /* the note stands */ } }
     return
   }
-  try { await $.prompt.submit({ text: freedPrompt(resources) }) } catch { await note($, freedNote(resources)) }
+  try { await $.prompt.submit({ text: text.prompt }) } catch { await note($, text.note) }
 }
 
-/** Tells the owner its set is reserved: the main loop through a note or prompt, a subagent through a message to its running loop. */
-async function deliver(c: Ctx, $: EngineInterface, wait: Wait) {
-  if (wait.who.agentId === '') { await wake(c, $, wait.resources); return }
-  try { await $.session.send({ to: { agentId: wait.who.agentId }, text: freedNote(wait.resources) }) } catch { /* the reservation alone suffices: its next command uses it */ }
+/** Tells the owner of a wait something (by default that its set is reserved): the main loop through a note or prompt, a subagent through a message to its running loop. */
+async function deliver(c: Ctx, $: EngineInterface, wait: Wait, text: Notice = { note: freedNote(wait.resources), prompt: freedPrompt(wait.resources) }) {
+  if (wait.who.agentId === '') { await wake(c, $, text); return }
+  try { await $.session.send({ to: { agentId: wait.who.agentId }, text: text.note }) } catch { /* it need not know: its next command asks again, or uses the reservation */ }
 }
 
 /** Whether the waiter is first among the live waiters of every resource it wants, so a large set is not overtaken forever. */
@@ -190,6 +193,14 @@ async function pollLeaseWait(c: Ctx, $: EngineInterface, round: Round, key: stri
   await deliver(c, $, wait)
 }
 
+/** Tells the owner, once, that its wait claims nothing any more; not while the owner's switch bars it, when asking again would not help. */
+async function tellLapse(c: Ctx, $: EngineInterface, round: Round, key: string, wait: Wait) {
+  if (c.s.waits.get(key) !== wait || wait.lapseTold || !hasLapsed(wait, round.now) || (round.busy && barredWaiter(round.busy, wait))) return
+  wait.lapseTold = true
+  const text = lapsedPrompt(wait.resources)
+  await deliver(c, $, wait, { note: text, prompt: text })
+}
+
 async function pollOnce(c: Ctx, $: EngineInterface) {
   if (c.s.polling || c.s.waits.size === 0 || c.s.ended) return
   c.s.polling = true
@@ -205,6 +216,7 @@ async function pollOnce(c: Ctx, $: EngineInterface) {
       if (c.generation !== gen) return
       if (c.cfg.lockModel === 'leases') await pollLeaseWait(c, $, round, key, wait)
       else await pollWait(c, $, round, key, wait)
+      await tellLapse(c, $, round, key, wait)
     }
     if (c.s.waits.size === 0) stopPoll(c)
     setStatus(c, $)
