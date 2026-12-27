@@ -66,7 +66,10 @@ async function leaseFor(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadlin
   while (!res.ok && res.kind === 'refused' && res.locks.length === 0 && waited < IN_HOOK_WAIT_MS && (await budget.left()) > IN_HOOK_SAFE_MS) {
     await $.clock.sleep(IN_HOOK_POLL_MS)
     waited += IN_HOOK_POLL_MS
-    res = await attempt()
+    const again = await attempt()
+    // Out of time is no answer: the refusal already judged stands, with its holders.
+    if (!again.ok && again.kind === 'busy') break
+    res = again
   }
   return res
 }

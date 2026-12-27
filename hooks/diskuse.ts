@@ -19,6 +19,12 @@ import type { Lease } from './records'
  * get to its compile.
  */
 export const IDLE_AFTER_MS = 5 * 60_000
+/**
+ * The same age on a disk measured by throughput (NVMe). Such a disk does many jobs' work side by side, and one that is
+ * overbooked for a moment only slows down. The age leaves at least one reading (every 8 s, at most 10 s old when it is
+ * used) within the lease's own life. A SATA disk keeps the 5 minutes: it has one short command queue and a tenth of the speed.
+ */
+export const NVME_IDLE_AFTER_MS = 20_000
 /** The evidence must cover this long without a gap; its busiest span counts. */
 export const USE_WINDOW_MS = 3 * 60_000
 /** A span longer than this averages a burst away: the evidence starts again. Three sampler ticks and a slow probe fit. */
@@ -118,15 +124,21 @@ export type CountInput = {
   now: number
   /** Disks whose leases all count in full: an older session's waiter, who sees nothing but full grants, has the claim (queueclaims.ts). */
   inFull?: 'all' | readonly string[]
+  /** Disks whose leases count in full for IDLE_AFTER_MS whatever the disk is: a waiter of 0.4.10 or 0.4.11, which counts them so, has the claim. */
+  slowOn?: readonly string[]
 }
 
 /** Whether a disk is known to be solid-state; an unknown one is treated as mechanical. */
 const isSolid = (d: Disk | undefined): boolean => d !== undefined && d.media !== 'HDD' && (d.media === 'SSD' || byThroughput(d))
 
+/** How old a lease must be before its share of disk `id` may count less than granted. */
+const idleAfter = (id: string, f: CountInput): number =>
+  byThroughput(f.disks.find(d => d.id === id)) && !f.slowOn?.includes(id) ? NVME_IDLE_AFTER_MS : IDLE_AFTER_MS
+
 /** Whether `l`'s share of disk `id` may count less than granted: a job's or the tool's, old enough, and not the whole disk. */
 const mayShrink = (l: Lease, id: string, f: CountInput): boolean =>
   (l.kind === 'command' || l.kind === 'background' || l.kind === 'tool') && !l.exclusive.includes(id)
-  && (l.amounts[id] ?? 0) < capacityIn(f.caps, id).cap && f.now - Math.max(l.acquiredAt, l.usedAt ?? 0) > IDLE_AFTER_MS
+  && (l.amounts[id] ?? 0) < capacityIn(f.caps, id).cap && f.now - Math.max(l.acquiredAt, l.usedAt ?? 0) > idleAfter(id, f)
 
 /** What the old leases on disk `id` count for, by lease id: together the busiest use measured and a margin, each at least the floor and at most its grant. */
 const countedOn = (id: string, leases: readonly Lease[], f: CountInput): Map<string, number> => {

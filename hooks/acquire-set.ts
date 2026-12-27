@@ -2,7 +2,7 @@ import type { EngineInterface } from 'claude-code'
 
 import { unknownOwner } from './records'
 import type { Waiter } from './records'
-import { AGING_MS, QUEUE_SCAN, ownerKeyOf, queueOf } from './logic'
+import { AGING_MS, QUEUE_SCAN, hasLapsed, ownerKeyOf, queueOf } from './logic'
 import type { HeldView, Who } from './logic'
 import { sortIds } from './resources'
 import { layout, freeOwnLock, resLayout, snapshot, sweepTombs } from './lockfs'
@@ -37,7 +37,7 @@ export type AcquireInfo = TakeInfo & { /** The caller gave up: what was taken is
  * or the one being polled for), so this session's holds are all there is to know about it.
  */
 export const claimsByAge = (c: Ctx, w: Waiter, other: Who, now: number): boolean =>
-  now - w.registeredAt > AGING_MS &&
+  now - w.registeredAt > AGING_MS && !hasLapsed(w, now) &&
   !w.resources.some(r => c.s.holds.has(holdKey(other, r))) &&
   ![...c.s.holds.values()].some(h => h.pinned && ownerKeyOf(h.who) === ownerKeyOf(other))
 

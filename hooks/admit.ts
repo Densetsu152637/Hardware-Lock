@@ -27,6 +27,7 @@ import { barredBy, barredWaiter, busyCaps, isOwners, placeTaken } from './busyga
 import type { BusyRule } from './busygate'
 import { capacityIn } from './capacity'
 import { countedLeases } from './diskuse'
+import type { CountInput } from './diskuse'
 import type { Plan, Want } from './plan'
 import type { Capacity } from './capacity'
 import type { Ctx } from './state'
@@ -178,7 +179,7 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   // An old lease's idle share of a disk counts at what is still used of it (diskuse.ts); every other amount in full.
   const measured = Object.fromEntries(Object.entries(inputs.live).map(([id, r]) => [id, r.used]))
   const countAt = (at: number) => ({ use: inputs.use, measured, caps: capsAll, disks: c.s.disks, now: at })
-  let inFull: readonly string[] = []
+  let older: Pick<CountInput, 'inFull' | 'slowOn'> = {}
   let decidedAt = now
   let room: Usage | undefined
   const decide = (active: readonly Lease[], at: number): Decided => {
@@ -190,7 +191,7 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
       waiters: ahead, me: ownerKeyOf(ask.who), ids: plan.ids, now, caps: capsAll, exempt: ask.exempt ?? [], live: inputs.live,
       active, count: countAt(at), sampledIds: inputs.leaseIds ?? [], ledger: { caps, locked: old.map(o => o.id) },
     })
-    inFull = judged.inFull
+    older = judged
     claimants = claims.by
     if (ask.look) {
       const fitsAt = (id: string, n: number) => {
@@ -207,6 +208,6 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   const info: LeaseInfo = { ...ask.info, class: ask.info.class ?? plan.cls }
   const replaces = ask.replaces ? { replaces: ask.replaces } : {}
   const step = ask.look ? await lookStep(c, $, v, { info, ...replaces }, decide) : await admitStep(c, $, v, { who: ask.who, deadline: ask.deadline, info, bridgeIds, holders, precreated, ...replaces }, decide)
-  const res = answerOf(step, plan, caps, inputs.ledgerOnly.filter(id => plan.ids.includes(id)), locks, claimants, active => countedLeases(active, { ...countAt(decidedAt), inFull }))
+  const res = answerOf(step, plan, caps, inputs.ledgerOnly.filter(id => plan.ids.includes(id)), locks, claimants, active => countedLeases(active, { ...countAt(decidedAt), ...older }))
   return room === undefined || (!res.ok && res.kind === 'busy') ? res : { ...res, room }
 }

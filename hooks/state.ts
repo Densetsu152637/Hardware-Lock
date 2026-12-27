@@ -68,7 +68,7 @@ export type Hold = {
 export type LeaseHold = { name: string; who: Who; lease: Lease; refs: number; pinned: boolean; bridges: string[] }
 
 /** One owner of this session in line for a set. This record, not the file, says what it waits for and since when. */
-export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number; /** The `wait` call that queued it: only this entry's set is handed to that call. Never written to the file. */ call?: WaitCall }
+export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; /** When its owner last asked for it. */ askedAt: number; /** Its owner was told that it claims nothing any more. */ lapseTold?: boolean; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number; /** The `wait` call that queued it: only this entry's set is handed to that call. Never written to the file. */ call?: WaitCall }
 
 /** What a call of the tool that waits is given when its set is granted: the lease (null in mutex mode: its holds are pinned). */
 export type WaitGrant = { hold: LeaseHold | null; /** The owner held it before this grant: it is not given back when the call ends. */ existing: boolean; ledgerOnly: string[]; /** Mutex mode: the holds this grant took (or turned from a reservation). */ taken: Hold[] }

@@ -268,3 +268,16 @@ test('lease mode: the session end frees the main loop\'s and the subagents\' lea
   await $.session.end({ sessionId: SID, reason: 'other' } as never)
   expect(held()).toEqual([])
 })
+
+test('a refusal already judged is not overwritten when the retries run out of time', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  leaseAs(w, 'other', { cpu: 16 })
+  w.slowProcess = 40
+  const p = bash($, 'cargo build -j 8')
+  await w.clock.advance(15_000)
+  const { deny } = await p
+  expect(deny).toContain('session other')
+  expect(deny).not.toContain('was busy')
+})
