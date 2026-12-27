@@ -73,9 +73,10 @@ export const isInData = (text: string, at: number, shell: Shell): boolean => {
       if (comment > at) return true
       i = comment - 1
     } else if (c === '"') {
+      const escape = shell === 'PowerShell' ? '`' : /^(?:[A-Za-z]:[\\/]|\\\\)/.test(text.slice(i + 1, i + 4)) ? '' : '\\'
       let depth = 0, j = i + 1
       for (; j < at; j++) {
-        if (text[j] === (shell === 'PowerShell' ? '`' : '\\')) j++
+        if (text[j] === escape) j++
         else if (text.startsWith('$(', j)) { depth++; j++ } else if (depth > 0 && text[j] === ')') depth--
         else if (depth === 0 && text[j] === '"') break
       }
