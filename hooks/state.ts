@@ -92,6 +92,10 @@ export type WaitCall = {
   /** What it was given. Its own first attempt sets it; the poll grants it with `grant`, which also wakes it. */
   granted: WaitGrant | null
   grant: (g: WaitGrant) => void
+  /** It has begun to settle what the poll reserved for its owner: that becomes its own or goes back. */
+  isSettling: boolean
+  /** The poll reserved something for its owner and told nobody, because this call was open. */
+  hasUntold: boolean
   /** Settles when it is granted or its caller is gone. */
   woken: Promise<void>
   /** What is left of the hook's own time, in ms. */

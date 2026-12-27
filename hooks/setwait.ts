@@ -76,8 +76,11 @@ export async function waitSet(c: Ctx, $: EngineInterface, who: Who, ids: string[
   const kept = keptBy(c, who)
   if (kept.length > 0) return keepsAnswer(c, who, kept, ids)
   await standInLine(c, $, from, { who, ids, hardware: info.hardware, reason: info.reason }, info, call)
-  // In line first, so the poll makes no further reservation for the entry this call replaced; what it made is settled now.
-  await settleReserved(c, $, who, ids, { ...info, abandoned: () => !isOpen(call), onTaken: taken => call.grant({ hold: null, existing: false, ledgerOnly: [], taken }) })
+  // In line first, so the poll makes no further reservation for the entry this call replaced; what it made is settled
+  // behind whatever holds the lock chain up. Nobody waits for that: the grant wakes the call, whose time runs from here.
+  call.isSettling = true
+  void settleReserved(c, $, who, ids, { ...info, abandoned: () => !isOpen(call), onTaken: taken => call.grant({ hold: null, existing: false, ledgerOnly: [], taken }) })
+    .catch(() => undefined) // a reservation left over is taken by the next poll, or expires
   const out = await waitInLine(c, $, from, who, waitMsOf(input.maxWaitMinutes), call)
   const look = await lookNow()
   const waitedMs = look.now - from.now

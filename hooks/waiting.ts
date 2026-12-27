@@ -9,7 +9,7 @@ import { layout, resLayout, snapshot, sweepTombs } from './lockfs'
 import { coveringHold, holderOf, legacyHolder, tick } from './judge'
 import { dequeue, dropWaiter, readWaiters, readWaitersSettled, touchWaiter, waiterRecord } from './waiterfs'
 import { setStatus } from './panelive'
-import { dropHold, releaseHold } from './holds'
+import { dropHold, releaseHold, reservedHolds } from './holds'
 import { dropLease, releaseLease } from './leasehold'
 import { acquireLease, reservationOf, reserveLease } from './leaseclaim'
 import type { LeaseAsk } from './leaseclaim'
@@ -104,6 +104,7 @@ export async function dropCall(c: Ctx, $: EngineInterface, call: WaitCall): Prom
   call.leave()
   if (granted?.hold && !granted.existing) await dropLease(c, $, granted.hold)
   for (const h of granted?.taken ?? []) await dropHold(c, $, h)
+  await dropUntold(c, $, call)
   const wait = c.s.waits.get(key)
   if (wait && (wait.call === call || wait === call.before)) await dequeue(c, $, await layout(c, $), key, wait)
   stopPollIfIdle(c)
@@ -126,10 +127,30 @@ export const keptBy = (c: Ctx, who: Who): string[] => {
 }
 
 /**
- * Whether an open `wait` call of the owner answers for what the poll has just reserved: once in line it takes that or
- * gives it back, so nobody is told. Not one that will be refused because its owner keeps something.
+ * Leaves what the poll has just reserved to the open `wait` call of its owner, if there is one, and tells nobody: the call
+ * takes it or gives it back once in line, and names it in its answer when it ends before that (see `untoldBy`).
  */
-const isCallsOwn = (c: Ctx, who: Who): boolean => c.s.waitCalls.get(ownerKeyOf(who))?.isOver === false && keptBy(c, who).length === 0
+const leaveToCall = (c: Ctx, who: Who): boolean => {
+  const call = c.s.waitCalls.get(ownerKeyOf(who))
+  if (!call || call.isOver) return false
+  call.hasUntold = true
+  return true
+}
+
+/** What the poll reserved for `who` and nobody used yet, by resource id. */
+const reservedIds = (c: Ctx, who: Who): string[] =>
+  c.cfg.lockModel === 'leases' ? Object.keys(reservationOf(c, who)?.lease.amounts ?? {}) : reservedHolds(c, who).map(h => h.id)
+
+/** What is reserved for the owner of a `call` that ended without settling it, and that nobody was told of. */
+export const untoldBy = (c: Ctx, call: WaitCall): string[] => (call.hasUntold && !call.isSettling ? reservedIds(c, call.who) : [])
+
+/** Gives back what the poll left to a call whose caller is gone. */
+async function dropUntold(c: Ctx, $: EngineInterface, call: WaitCall): Promise<void> {
+  if (untoldBy(c, call).length === 0) return
+  const lease = reservationOf(c, call.who)
+  if (lease) await dropLease(c, $, lease)
+  for (const h of reservedHolds(c, call.who)) await dropHold(c, $, h)
+}
 
 /** Wake the waiting session: a note to a turn that is running, a prompt to one that is idle (or that ended meanwhile). */
 async function wake(c: Ctx, $: EngineInterface, resources: string[]) {
@@ -205,7 +226,7 @@ async function pollWait(c: Ctx, $: EngineInterface, round: Round, key: string, w
   }
   const got = await reserveFor(c, $, wait, now)
   if (!got.ok) { await touchWaiter(c, $, l, key, wait, now); return }
-  if (isCallsOwn(c, wait.who)) { await dequeue(c, $, l, key, wait); return }
+  if (leaveToCall(c, wait.who)) { await dequeue(c, $, l, key, wait); return }
   if (c.s.waits.get(key) !== wait || (wait.who.agentId && !(await agentRunning($, wait.who.agentId)))) {
     // It was dequeued, or it ended, while its set was being taken: give back what was reserved for it.
     for (const id of wait.resources) {
@@ -261,7 +282,7 @@ async function pollLeaseWait(c: Ctx, $: EngineInterface, round: Round, key: stri
   const got = call ? await acquireLease(c, $, ask) : await reserveLease(c, $, ask)
   if (!got.ok) { await touchWaiter(c, $, l, key, wait, now); return }
   await dequeue(c, $, l, key, wait)
-  if (call || isCallsOwn(c, wait.who)) return // the call has it, or takes it in its next step, and answers with it
+  if (call || leaveToCall(c, wait.who)) return // the call has it, or answers for it
   if (reservationOf(c, wait.who) !== got.hold) return // used or given back meanwhile
   if (wait.who.agentId && !(await agentRunning($, wait.who.agentId))) { await dropLease(c, $, got.hold); return }
   toast($, `The hardware is free (${wait.resources.join(', ')}) and reserved for you (Hardware Lock).`, TOAST_MS)

@@ -1,6 +1,6 @@
 import type { EngineInterface, EventResult, Hook } from 'claude-code'
 
-import { DEFAULT_EXPECTED_MIN, MAX_EXPECTED_MIN, ownerKeyOf } from './logic'
+import { DEFAULT_EXPECTED_MIN, MAX_EXPECTED_MIN, freedNote, ownerKeyOf } from './logic'
 import type { Who } from './logic'
 import { legacyResources, resolveResources } from './resources'
 import { hookBudget, messageOf, strings } from './io'
@@ -11,7 +11,7 @@ import { setStatus } from './panelive'
 import { releaseHold, reservedHolds } from './holds'
 import type { ReleaseOutcome } from './holds'
 import type { TakeInfo } from './take'
-import { dropCall, leaveQueueOnRelease, queueWithin } from './waiting'
+import { dropCall, leaveQueueOnRelease, queueWithin, untoldBy } from './waiting'
 import type { QueueAsk } from './waiting'
 import { GO_ON_OR_WAIT, answer, heldAnswer, statusAnswer, toolInputOf, whoOf } from './toolviews'
 import type { ToolAnswer, ToolInput } from './toolviews'
@@ -132,6 +132,14 @@ async function waitFor(c: Ctx, $: EngineInterface, who: Who, named: ToolInput, m
   return c.cfg.lockModel === 'leases' ? waitLeased(c, $, who, input, got.ids, got.info(who), ms, call, jobs) : waitSet(c, $, who, got.ids, got.info(who), input, ms, call)
 }
 
+/** An answer with `fields` added; as it is when it cannot be read. */
+const withFields = (out: ToolAnswer, fields: Record<string, unknown>): ToolAnswer => {
+  try {
+    const parsed: unknown = JSON.parse(out.result)
+    return parsed !== null && typeof parsed === 'object' ? answer({ ...Object.fromEntries(Object.entries(parsed)), ...fields }) : out
+  } catch { return out }
+}
+
 /**
  * The tool's `wait`: an acquire that stays open in line until its set is held, its time is up or its caller is gone. The
  * caller is looked at once more when the answer is ready: whatever was granted to one that is gone goes back.
@@ -141,7 +149,12 @@ async function wait(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ms: 
   const call = openCall(c, who, next)
   try {
     const out = await waitFor(c, $, who, input, ms, call)
-    if (!call.isGone()) return out
+    if (!call.isGone()) {
+      // Closed and read in one step: what the poll reserves from here on it tells itself.
+      closeCall(c, call)
+      const untold = untoldBy(c, call)
+      return untold.length > 0 ? withFields(out, { reservation: freedNote(untold) }) : out
+    }
     await dropCall(c, $, call)
     return answer({ acquired: false, queued: false, error: CANCELLED })
   } catch (err) {
@@ -262,10 +275,7 @@ const withOverruns = (c: Ctx, who: Who, out: ToolAnswer): ToolAnswer => {
   if (mine.length === 0) return out
   const notes = mine.map(h => c.s.overruns.get(h.lease.leaseId) ?? '')
   for (const h of mine) c.s.overruns.delete(h.lease.leaseId)
-  try {
-    const parsed: unknown = JSON.parse(out.result)
-    return parsed !== null && typeof parsed === 'object' ? answer({ ...Object.fromEntries(Object.entries(parsed)), overrun: notes }) : out
-  } catch { return out }
+  return withFields(out, { overrun: notes })
 }
 
 /**

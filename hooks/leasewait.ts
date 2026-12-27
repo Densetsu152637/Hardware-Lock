@@ -73,11 +73,14 @@ export async function waitLeased(c: Ctx, $: EngineInterface, who: Who, input: To
   const queue = { who, ids: req.ids, hardware: info.hardware, reason: info.reason, amounts: first.asked, ...(jobs !== undefined ? { jobs } : {}) }
   const from = first.look.now
   await standInLine(c, $, first.look, queue, info, call)
-  // In line first, so the poll makes no further reservation for the entry this call replaced; one it made is settled now.
-  await settleReservation(c, $, {
-    ...(await askOf($, who, req, info, ms)), abandoned: () => !isOpen(call),
+  // In line first, so the poll makes no further reservation for the entry this call replaced; one it made is settled
+  // behind whatever holds the lock chain up. Nobody waits for that: the grant wakes the call, whose time runs from here.
+  const ask = await askOf($, who, req, info, ms)
+  call.isSettling = true
+  void settleReservation(c, $, {
+    ...ask, abandoned: () => !isOpen(call),
     onTaken: got => call.grant({ hold: got.hold, existing: got.existing, ledgerOnly: got.ledgerOnly, taken: [] }),
-  })
+  }).catch(() => undefined) // a reservation left over is converted by the next poll, or expires
   const out = await waitInLine(c, $, first.look, who, waitMsOf(input.maxWaitMinutes), call)
   const now = await $.clock.now()
   const look = { l: req.l, now }

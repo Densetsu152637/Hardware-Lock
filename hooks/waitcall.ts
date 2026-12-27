@@ -73,7 +73,7 @@ export function openCall(c: Ctx, who: Who, next: WaitNext): WaitCall {
   let wake = () => { /* replaced below */ }
   const woken = new Promise<void>(resolve => { wake = resolve })
   const call: WaitCall = {
-    who, minutes: DEFAULT_EXPECTED_MIN, shared: false, before: c.s.waits.get(key), woken, isOver: false, granted: null,
+    who, minutes: DEFAULT_EXPECTED_MIN, shared: false, before: c.s.waits.get(key), woken, isOver: false, granted: null, isSettling: false, hasUntold: false,
     isGone: () => isGone || next.signal?.aborted === true, leave: () => { isGone = true; wake() }, grant: g => { call.granted = g; wake() },
     ownMs: () => next.budget?.remainingMs ?? 0,
   }
@@ -95,6 +95,17 @@ export async function standInLine(c: Ctx, $: EngineInterface, look: Look, ask: O
   call.minutes = info.minutes
   call.shared = info.shared
   await queueWithin(c, $, look, { ...ask, call }, QUEUE_WRITE_WAIT_MS)
+}
+
+/**
+ * What the owner of a waiting call keeps besides, read on the lock chain, so that a grant to this very call in its last
+ * step is not taken for it. The chain may be held up for long: it is waited for at most one slice, slept apart.
+ * @returns what is kept; when the chain did not get to it, whether the hook's own time is nearly spent
+ */
+async function keptOnChain(c: Ctx, $: EngineInterface, isWindows: boolean, ms: number, call: WaitCall): Promise<{ kept: string[] } | { isSpent: boolean }> {
+  if (keptBy(c, call.who).length === 0) return { kept: [] }
+  const read = serial(c, async () => ({ kept: keptBy(c, call.who) }))
+  return Promise.race([read, sleepApart($, Math.min(Math.max(ms, 0), SLICE_MS), isWindows, call).then(isSlept => ({ isSpent: !isSlept }))])
 }
 
 /**
@@ -121,11 +132,11 @@ export async function waitInLine(c: Ctx, $: EngineInterface, look: Look, who: Wh
   const deadline = (await $.clock.now()) + ms
   for (;;) {
     const left = deadline - (await $.clock.now())
-    // On the lock chain, so a grant to this very call in its last step is not taken for something kept besides.
-    const kept = keptBy(c, who).length > 0 ? await serial(c, async () => keptBy(c, who)) : []
-    const out = settled(kept)
+    const seen = await keptOnChain(c, $, look.l.isWindows, left, call)
+    const out = settled('kept' in seen ? seen.kept : [])
     if (out) return out
-    const isOut = left <= 0 || !(await sleepApart($, Math.min(left, SLICE_MS), look.l.isWindows, call))
+    // A chain that is held up has used this round's slice already.
+    const isOut = left <= 0 || ('kept' in seen ? !(await sleepApart($, Math.min(left, SLICE_MS), look.l.isWindows, call)) : seen.isSpent)
     if (isOut && !call.granted && !call.isGone()) { call.isOver = true; return { kind: 'timeout' } }
   }
 }
