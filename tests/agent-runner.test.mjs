@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -86,9 +86,13 @@ test('the runner stops a foreground job after a forced lease removal', t => {
     const fs = require('node:fs')
     const dir = process.env.HARDWARE_LOCK_ROOT + '/v2/leases/'
     fs.rmSync(dir + fs.readdirSync(dir)[0], { recursive: true })
-    setTimeout(() => process.exit(42), 45000)
+    setTimeout(() => {
+      fs.writeFileSync(process.env.HARDWARE_LOCK_ROOT + '/finished', 'unexpected')
+      process.exit(42)
+    }, 45000)
   `)
   assert.equal(result.status, 1, result.stderr)
   assert.match(result.stderr, /lost its lease/)
+  assert.equal(existsSync(join(root, 'finished')), false)
   assert.deepEqual(readdirSync(join(root, 'v2', 'leases')), [])
 })
