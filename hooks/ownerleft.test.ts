@@ -46,7 +46,7 @@ for (const [command, limit] of [['cargo build', LIMIT_20], ['ninja', 'ninja -j20
   test(`${command}: queued while the owner is active, it runs in its reservation after they have left`, LEASES, async ($, on) => {
     const { w, seen, others } = await queued($, on, command, [20, 2])
     await ownerLeaves(w, others)
-    expect((await bash($, command, 'Bash', { run_in_background: true })).deny).toBeUndefined()
+    expect((await bashLater($, w, command, 'Bash', { run_in_background: true })).deny).toBeUndefined()
     expect(seen.ran.at(-1)).toContain(limit)
     expect(mine(w)).toMatchObject([{ kind: 'background', amounts: { cpu: 20 } }])
   })
