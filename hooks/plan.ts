@@ -42,6 +42,18 @@ export const requestOf = (amounts: Readonly<Record<string, Amount>>, caps: Reado
   }
 }
 
+/** The kinds of resource that are a load: too much of one slows jobs down, where too much memory makes them fail. */
+const LOADS: ReadonlySet<Kind | undefined> = new Set<Kind | undefined>(['cpu', 'gpu', 'disk'])
+
+/**
+ * A tool call's amounts with every load named at its full capacity asked for whole ('all'): 24 of 24 cores is the cpu to
+ * itself. As a plain amount it could never be granted, nor claim anything while it waits: something outside the leases
+ * always uses a little of a load, and the live clause adds that to the request. Memory stays an amount, because what
+ * others really use of it cannot be shared. A command's own demand is not changed: its job count can be lowered.
+ */
+export const wholeLoads = (amounts: Readonly<Record<string, Amount>>, caps: Readonly<Record<string, Capacity>>): Record<string, Amount> =>
+  Object.fromEntries(Object.entries(amounts).map(([id, a]) => [id, a !== 'all' && LOADS.has(kindOfId(id)) && a >= capacityIn(caps, id).cap ? 'all' : a]))
+
 /**
  * A request scaled by the learned profiles of `cls`: each amount (not an exclusive one) times max(f × 1.2, floor) once
  * learned, capped at capacity, with the unscaled priors kept for learning.
@@ -100,11 +112,11 @@ export const planOf = (want: Want, asked: readonly string[], caps: Readonly<Reco
   return { ids: all, cls, fixed: learnt(fixedAmounts), ...jobsAt }
 }
 
-/** Whether a request fits inside what a lease holds: every resource it asks is held, at least as much (whole where it asks whole). */
+/** Whether a request fits inside what a lease holds: every resource it asks is held, at least as much. Whole where it asks whole: held as such, or by an amount that is all there is (a reservation counts in full, so nobody shares it). */
 const inside = (r: Request, held: { amounts: Readonly<Record<string, number>>; exclusive: readonly string[] }): boolean =>
   Object.entries(r.amounts).every(([id, n]) => {
     const has = held.amounts[id]
-    return has !== undefined && (r.exclusive.includes(id) ? held.exclusive.includes(id) : n <= has)
+    return has !== undefined && ((r.exclusive.includes(id) && held.exclusive.includes(id)) || n <= has)
   })
 
 /**
