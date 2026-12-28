@@ -5,6 +5,7 @@ import { GPU_QUERY, parseGpuQuery } from './resources'
 import { READ_MACHINE_WINDOWS, capacitiesOf, coresOf, parseWindowsMachine, ramOfMemsize, ramTotalOfMeminfo } from './capacity'
 import type { Capacity, MachineInfo } from './capacity'
 import { readText, runOut } from './io'
+import { ownerActive, withReserve } from './owneractive'
 import type { Ctx } from './state'
 
 // What the machine has in lease mode: its cores, RAM and GPUs, read once per session (again after a failed read, at
@@ -42,12 +43,18 @@ export async function machineInfo(c: Ctx, $: EngineInterface, l: Layout): Promis
   return info
 }
 
-/** The capacity of every resource for this session: the machine, its disks (and `extraIds`' disks), the margins, ceilings and the capacity option. Never throws. */
-export async function capacitiesFor(c: Ctx, $: EngineInterface, l: Layout, extraIds: readonly string[] = []): Promise<Record<string, Capacity>> {
+/** The capacity of every resource whoever is at the machine: what a request may name at most. The machine, its disks (and `extraIds`' disks), the margins, ceilings and the capacity option. Never throws. */
+export async function fullCapacitiesFor(c: Ctx, $: EngineInterface, l: Layout, extraIds: readonly string[] = []): Promise<Record<string, Capacity>> {
   const info = await machineInfo(c, $, l)
   const disks = [...new Set([...c.s.disks.map(d => d.id), ...extraIds.filter(id => id === 'disk' || id.startsWith('disk-'))])]
   return capacitiesOf(info, disks, {
     minFreeRamPercent: c.cfg.th.minFreeRamPercent, minFreeVramMiB: c.cfg.th.minFreeVramMiB,
     diskMaxUtil: c.cfg.diskMaxUtil, gpuMaxUtil: c.cfg.gpuMaxUtil, cpuMaxUtil: c.cfg.cpuMaxUtil, overrides: c.cfg.capacity,
   })
+}
+
+/** The capacity of every resource as admissions judge it now: the full one, less the reserve while the owner is active. Never throws. */
+export async function capacitiesFor(c: Ctx, $: EngineInterface, l: Layout, extraIds: readonly string[] = []): Promise<Record<string, Capacity>> {
+  const caps = await fullCapacitiesFor(c, $, l, extraIds)
+  return ownerActive(c, await $.clock.now()) ? withReserve(caps, await machineInfo(c, $, l), c.cfg.ownerActive) : caps
 }

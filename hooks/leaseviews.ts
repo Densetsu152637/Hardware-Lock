@@ -3,6 +3,8 @@ import type { Lease, Owner, Waiter } from './records'
 import type { Shortfall } from './ledger'
 import type { Capacity } from './capacity'
 import type { LockHeld } from './admitcore'
+import type { OwnShare } from './queueclaims'
+import { addUsage } from './ledger'
 
 // How lease mode's refusals and holders read for people and the model: a lease as a 0.3-style holder, and the holders,
 // shortfalls and old locks of a refusal as the views the deny text and the tool's answers already show. Pure.
@@ -12,6 +14,29 @@ export const ownerOfLease = (l: Lease): Owner => ({
   sessionId: l.sessionId, agentId: l.agentId, agentName: l.agentName, hardware: l.hardware, reason: l.reason,
   acquiredAt: l.acquiredAt, expectedEndAt: l.expectedEndAt, heartbeatAt: l.heartbeatAt, token: l.token, shared: l.shared,
 })
+
+/** Amounts in words: `cpu 10, ram 8192`. */
+const amountsText = (amounts: Lease['amounts']): string => Object.entries(amounts).sort(([a], [b]) => (a < b ? -1 : 1)).map(([id, n]) => `${id} ${n}`).join(', ')
+
+/**
+ * What to add wherever the owner of `kept` (leases that end only when it releases them) is told to release: its background
+ * jobs, whose leases a release frees too. The lock does not see such a job end. Empty without one.
+ */
+export const backgroundText = (kept: readonly Lease[]): string => {
+  const jobs = kept.filter(l => l.kind === 'background')
+  if (jobs.length === 0) return ''
+  return ` A release also frees the leases of your background jobs, so release only after these have ended: ${jobs.map(l => `"${l.reason}" (${amountsText(l.amounts)})`).join('; ')}.`
+}
+
+/** What a refused command or acquire that asked for `ids` is told of its owner's own leases `kept` that are in the way: to release them, not to wait for them. */
+export const ownText = (share: OwnShare, kept: readonly Lease[], ids: readonly string[]): string => {
+  const sum = kept.map(l => l.amounts).reduce(addUsage, {})
+  const held = amountsText(Object.fromEntries(Object.entries(sum).filter(([id]) => ids.includes(id))))
+  const how = share === 'blocks'
+    ? ` What you hold yourself (${held}) is in its way, so this is not queued: it would wait for your own release. Release what you hold (action "release") once no command of yours runs in it, then ask for it again.`
+    : ` What you hold yourself (${held}) counts against it too: release it (action "release", resources ${JSON.stringify(Object.keys(sum).filter(id => ids.includes(id)).sort())}) if nothing of yours needs it any more; your place in line stays.`
+  return how + backgroundText(kept)
+}
 
 /** The leases holding `id`, the largest first. */
 export const holdersOn = (active: readonly Lease[], id: string): Lease[] =>

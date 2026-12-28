@@ -262,6 +262,7 @@ test('load check: a loaded machine adds a note and the job still runs', MUTEX, a
 })
 
 test('load check: a healthy machine adds no note, and only the resources a job needs are read', MUTEX, async ($, on) => {
+  on('tool.check', () => ({ decision: 'allow' }) as never)
   const { w } = await setup($, on)
   const done = await bash($, 'cargo bench')
   expect(done.context).toBeUndefined()
@@ -273,6 +274,7 @@ test('load check: a healthy machine adds no note, and only the resources a job n
 })
 
 test('load check: GPU memory is read with nvidia-smi when present, and a job needing the GPU is warned', MUTEX, async ($, on) => {
+  on('tool.check', () => ({ decision: 'allow' }) as never)
   const { w } = await setup($, on)
   w.answers.nvidia = '512 MiB, 40 %\n'
   const done = await bash($, 'python train.py')

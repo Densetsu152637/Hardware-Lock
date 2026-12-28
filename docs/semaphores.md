@@ -204,7 +204,17 @@ These are user decisions, overridable with the `defaultShares` userConfig option
 1. The live clause counts the holder's full share for life, and measures any use beyond it as `outside`, so later
    admissions are refused rather than admitted into memory the holder took.
 2. The sampler compares attributable use against the share. On an overrun, the holder's next tool answer and the status
-   note "measured X exceeds your share Y; acquire again with amounts or exclusive".
+   note "measured X exceeds your share Y; release the lease and acquire a larger one".
+   A held lease never grows (0.5.1): an acquire that names more than the owner's own lease holds, or a resource it holds
+   together with one it does not, is refused and says to release first. An acquire of only resources not held yet is a new
+   lease. The held lease stays, and the owner is not queued, since a reservation beside it would count both. After the release the
+   new acquire waits in line like any other, so an acquire is no way past an aged waiter with a small lease. A command still is
+   one, a known limit: aged claims on a resource are waived for a command whose owner holds any of it under a tool lease (F7).
+   A release frees nothing under a foreground command that runs in the lease: the whole lease goes when the command ends, a
+   named part stays until it is released again. Background jobs are the exception: the lock does not see them end, so a
+   release frees their leases, and the lease they run in, at once. Every answer that says to release names the owner's
+   background jobs that have a lease of their own.
+   Both the command's start and the release read this on the lock chain, so neither overtakes the other.
 3. Tool leases are learned by their `hardware` label like any class.
 
 The residual risk is a holder that grows beyond its share *after* others were admitted. It is stated in the tool
@@ -423,6 +433,11 @@ take the guard to update profiles and remove bridges (N4):
 
 **Same owner**: each command takes its own lease, so one session's two background builds count twice. The exception is
 a command covered by a pinned `tool` lease of the owner (or a shared main-loop lease) that names every resource it needs.
+A command that can never fit beside its owner's own tool leases, not even at the full capacity with every other lease gone, is refused at once and not
+queued (`ownShareOf`): it would wait for its own owner. It is told to release and to run again. Where the owner's leases only
+add to what others hold, to the reserve of an active owner or to the measured load, it is queued and told of them as well:
+the advice names the resources to release. Such a release (`resources` with one the owner keeps a lease on) leaves its queue
+entry in place; a release without names, or of resources it holds no lease on, takes it out of the line.
 
 **Reservation conversion (F8)**:
 
@@ -431,8 +446,15 @@ a command covered by a pinned `tool` lease of the owner (or a shared main-loop l
 - A command or acquire of that owner converts the reservation **on the session's `serial` chain**, only when its demand
   is ≤ the reserved amounts on every resource. It rewrites the record to its kind and demand, which frees the remainder.
 - A second concurrent command finds no reservation and is admitted normally.
+  The demand is sized as in the admission, learned profiles included, and the record keeps the priors to learn from.
 - A larger demand is admitted under the guard, with the reservation's amounts counted as free to it and removed in the
-  same critical section.
+  same critical section. The owner is judged at the time it had registered at before the reservation: who queued after that
+  is behind it.
+- Refused all the same, the owner goes back in line with that time, and then the reservation is given back, so that an entry
+  and a reservation for the same never stand side by side. It stays only when the request leaves out one of its resources
+  (it was made for something else).
+- A build that was held to a job count when it was queued keeps that count at its next try, also once the owner of the PC
+  has left: its entry and its reservation are sized for it. A `wait` or an acquire for the same cores keeps the count.
 
 **Queue**: waiter files gain `amounts`. A waiter without them (0.3) counts as exclusive. Small jobs backfill until a
 waiter ages; then its demand is claimed (A12).
@@ -611,6 +633,35 @@ on each resource it then lacks, for the owners of the kept leases there and for 
   is part of that, but the claim of such a waiter goes on holding others back meanwhile.
 - Not covered: a background lease taken in a waiter's way after it could claim, possible while the claim was waived, had lapsed or
   was not made because of outside load. If its owner then needs what the waiter claims, both wait until it releases that lease.
+
+### 0.5.1: the owner at the PC
+
+`v2/samples.json` has a new field `inputAt`: when mouse or keyboard were last used (epoch ms), 0 where the system does not
+say. Every version ignores fields it does not know; a version before 0.5.1 drops it when it writes the file. A session
+then uses the value it read last, and measures again at most once a minute when it asks for cores or RAM.
+
+While `now − inputAt` is under `ownerActiveMinutes`, `capacitiesFor` gives the cpu a capacity of cores − reserve, and
+keeps the full one beside it (`full`). Only a count the lock itself sets is cut to the first: a build whose
+command is rewritten before its admission, and `adjustJobs`. Every other request, claim and waiter, a tool call's too, keeps
+the count it names or its command runs with, up to `full`, so a lease never understates its job. The ledger clause admits up to
+`max(capacity, min(request, full))`: a request over the capacity needs a machine with no other grant, and is servable. The
+live clause keeps the machine's full core count: the owner's own programs use the reserve first, and for a request over
+the capacity their use up to the reserve counts as none. RAM keeps its capacity; its margin
+in the live clause becomes `max(margin, min(reserve, total − outside − request))`, so the reserve holds beside other
+grants and gives way to a request that could not run beside it with nothing else granted (an elastic build gets that only
+at its smallest count). An admission whose new reading says that the owner came or went starts again with the other
+capacities. Leases are never changed.
+
+- *With 0.5.0's claims*: the line, its claims and their waivers are judged as before, with the lowered capacity in place of the
+  full one. A waiter that fits beside its owner's own leases only without the reserve claims nothing while the owner is active;
+  it keeps its place and claims again once the owner has left.
+- *A load asked for whole* (`"all"`, or its full capacity): judged against the full capacity in the request, so 20 of 24 cores
+  stay an amount while 20 are left. The lease records every core, exclusively.
+- *A place in line is lost to nothing that passes*: `ownShareOf` answers `blocks` (refused, not queued) only when the request
+  cannot fit beside its owner's own tool leases on the ledger at the full capacity, without the reserve and without the
+  owner's switch. Readings do not count, and an own share of a solid-state disk counts as the floor an idle one falls to. In
+  every other case the entry stays with its `registeredAt`. An entry is removed with `blocks` only when it asks for at least
+  as much as the blocked command.
 
 ### After 0.4.11: claims that end, NVMe shares after 20 seconds
 

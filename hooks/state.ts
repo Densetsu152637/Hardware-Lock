@@ -10,8 +10,11 @@ import type { LeaseTracks } from './profilesio'
 import { DEFAULT_SHARES } from './demand'
 import type { Shares } from './demand'
 import type { DiskUse } from './diskuse'
+import { OWNER_ACTIVE_DEFAULTS } from './owneractive'
+import type { OwnerActiveConfig } from './owneractive'
 import { BUSY_OFF } from './ownerbusy'
 import type { BusySwitch } from './ownerbusy'
+import type { LowPriority, RunText } from './lowpriority'
 
 // Hardware Lock: machine-wide leases for the resources heavy local jobs compete for: cpu, ram, gpu, vram, attached
 // devices, and each physical disk. A lease is a directory created exclusively, so exactly one owner wins; its holder
@@ -65,10 +68,10 @@ export type Hold = {
  * One lease this session holds in lease mode: its directory under `v2/leases`, its record as last written, the commands
  * using it, whether it is kept past them (tool, background job, reservation), and the 0.3 locks it bridges.
  */
-export type LeaseHold = { name: string; who: Who; lease: Lease; refs: number; pinned: boolean; bridges: string[] }
+export type LeaseHold = { name: string; who: Who; lease: Lease; refs: number; pinned: boolean; bridges: string[]; /** A reservation made by the poll: when its owner registered in line, so that it keeps its place if the reservation turns out too small. */ place?: number; /** A reservation: the job count its build was held to when it was queued. */ limit?: number }
 
 /** One owner of this session in line for a set. This record, not the file, says what it waits for and since when. */
-export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; /** When its owner last asked for it. */ askedAt: number; /** Its owner was told that it claims nothing any more. */ lapseTold?: boolean; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number; /** The `wait` call that queued it: only this entry's set is handed to that call. Never written to the file. */ call?: WaitCall }
+export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; /** When its owner last asked for it. */ askedAt: number; /** Its owner was told that it claims nothing any more. */ lapseTold?: boolean; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number; /** Lease mode: the job count the lock held its build to, by which it is sized. Never written to the file. */ limit?: number; /** The `wait` call that queued it: only this entry's set is handed to that call. Never written to the file. */ call?: WaitCall }
 
 /** What a call of the tool that waits is given when its set is granted: the lease (null in mutex mode: its holds are pinned). */
 export type WaitGrant = { hold: LeaseHold | null; /** The owner held it before this grant: it is not given back when the call ends. */ existing: boolean; ledgerOnly: string[]; /** Mutex mode: the holds this grant took (or turned from a reservation). */ taken: Hold[] }
@@ -148,6 +151,8 @@ export const freshState = () => ({
   externalChecked: new Map<string, number>(),
   /** Lease mode: this session's leases, by lease id. */
   leases: new Map<string, LeaseHold>(),
+  /** What each command last ran as and when that was answered, for a permission check that takes too long (shelljob.ts). */
+  lastTexts: new Map<string, { at: number; text: RunText }>(),
   /** Lease mode: the token this session last saw on each bridge it relies on, by resource id. */
   bridgeTokens: new Map<string, string>(),
   /** Lease mode: the machine's cores, RAM and GPUs, when read (and when a failed read may be tried again). */
@@ -168,6 +173,11 @@ export const freshState = () => ({
   overlaps: new Map<string, string>(),
   /** Lease mode: what each disk did lately, as this session last read it: kept over a samples file written without it. */
   diskUse: {} as DiskUse,
+  /** Lease mode: when mouse or keyboard were last used, by the newest sample that says (0: unknown), and when this session last asked. */
+  inputAt: 0,
+  /** When that sample was taken (0: none yet). */
+  inputReadAt: 0,
+  inputAskedAt: 0,
   /** Lease mode: the machine-wide sampler timer. */
   sampler: null as Timer | null,
 })
@@ -203,6 +213,10 @@ export type Config = {
   learn: boolean
   /** Cargo builds are refused on a disk with less free space than this (GiB); 0: no check. */
   minFreeDiskGiB: number
+  /** Lease mode: what admissions leave free while the owner is at the machine. */
+  ownerActive: OwnerActiveConfig
+  /** Admitted commands run below normal priority. */
+  lowPriority: LowPriority
 }
 
 /** How resources are held: `mutex` (0.3 locks, a 0.3 client) or `leases` (weighted leases, 0.4). */
@@ -254,6 +268,8 @@ export const newCtx = (): Ctx => ({
     cpuMarginCores: LEASE_DEFAULTS.cpuMarginCores,
     learn: LEASE_DEFAULTS.learn,
     minFreeDiskGiB: DEFAULT_MIN_FREE_DISK_GIB,
+    ownerActive: { ...OWNER_ACTIVE_DEFAULTS },
+    lowPriority: 'always',
   },
   layoutCache: null,
   agentNames: new Map<string, string>(),

@@ -48,6 +48,7 @@ export async function peekLeased(c: Ctx, $: EngineInterface, who: Who, input: To
   const now = await $.clock.now()
   const ahead = await waitersAhead($, { l: req.l, now }, req.ids, who)
   if (look.ok && 'held' in look) return answer({ peek: true, fitsNow: true, resources: req.ids, alreadyYours: look.held.lease.amounts, reserved: look.held.lease.kind === 'reservation' || undefined, note: SNAPSHOT })
+  if (!look.ok && look.kind === 'held-smaller') return answer({ peek: true, fitsNow: false, resources: req.ids, yours: look.held, error: 'you already hold a smaller lease, and a held lease cannot grow: release it first', note: SNAPSHOT })
   const unit = Object.fromEntries(req.ids.map(id => [id, capacityIn(req.caps, id).unit]))
   if (look.ok) return answer({ peek: true, fitsNow: true, resources: req.ids, wouldGrant: look.lease.amounts, largestNow: look.room, unit, waitersAhead: ahead, note: SNAPSHOT })
   if (look.kind === 'busy') return answer({ peek: true, fitsNow: 'unknown', error: look.why, waitersAhead: ahead, ownerBusy: look.ownerBusy, note: SNAPSHOT })

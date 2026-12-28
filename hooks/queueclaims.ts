@@ -1,12 +1,13 @@
 import { AGING_MS, QUEUE_SCAN, hasLapsed, ownerKeyOf, queueOf } from './logic'
 import type { Lease, Waiter } from './records'
-import { capacityIn } from './capacity'
+import { capacityIn, mostOf } from './capacity'
 import type { Capacity } from './capacity'
 import { kindOfId } from './demand'
-import { countedLeases } from './diskuse'
+import { countedLeases, leastCounted } from './diskuse'
 import type { CountInput } from './diskuse'
+import type { Disk } from './disks'
 import { fits, ledgerUsed, outsideOf } from './ledger'
-import type { Fit, LiveReading, Request, Usage } from './ledger'
+import type { Fit, LiveReading, Request, Shortfall, Usage } from './ledger'
 
 // Lease mode's weighted queue: what the waiters ahead of an owner claim. A waiter ahead claims its demand when it could
 // run now (servable, judged with the live readings too) or once it has waited AGING_MS (anti-starvation) and a
@@ -28,12 +29,12 @@ import type { Fit, LiveReading, Request, Usage } from './ledger'
 // Residual risk: a lease running above its grant (a build ignoring -j) shows as outside load, so while such leases keep
 // cycling an aged head may fail the check and not be reserved for; the same overuse also limits the backfilled jobs.
 
-/** A waiter's demand as a ledger request: its amounts ('all' exclusive), or each resource whole for a 0.3 waiter. */
+/** A waiter's demand as a ledger request: its amounts ('all' exclusive), at most the capacity, or each resource whole for a 0.3 waiter. */
 export const waiterRequest = (w: Waiter, caps: Readonly<Record<string, Capacity>>): Request => {
   const amounts = w.amounts ?? Object.fromEntries(w.resources.map(id => [id, 'all' as const]))
   const ids = [...new Set([...w.resources, ...Object.keys(amounts)])]
   const exclusive = ids.filter(id => (amounts[id] ?? 'all') === 'all' || capacityIn(caps, id).mutex)
-  return { exclusive, amounts: Object.fromEntries(ids.map(id => { const a = amounts[id] ?? 'all'; return [id, a === 'all' || exclusive.includes(id) ? capacityIn(caps, id).cap : a] })) }
+  return { exclusive, amounts: Object.fromEntries(ids.map(id => { const a = amounts[id] ?? 'all'; return [id, a === 'all' || exclusive.includes(id) ? capacityIn(caps, id).cap : Math.min(a, mostOf(capacityIn(caps, id)))] })) }
 }
 
 /** A request's amounts added to a usage. */
@@ -221,6 +222,26 @@ export const claimsOf = (q: ClaimsInput): Claims => {
     for (const id of Object.keys(kept.amounts)) if (!out.by[id]) out.by[id] = w
   }
   return out
+}
+
+/** What the owner's own leases mean for a request that was refused: it can never run beside those it took with the tool (`blocks`), or they only take part of what it lacks now (`counts`). */
+export type OwnShare = 'blocks' | 'counts'
+
+/** What can never change while the owner keeps its leases: `full` are the capacities with neither an active owner's reserve nor the owner's switch. */
+export type OwnShareInput = { counting: readonly Lease[]; full: Readonly<Record<string, Capacity>>; disks: readonly Disk[] }
+
+/**
+ * How the leases `own` (that only the asker's release ends) stand in the way of its refused request, or undefined when they
+ * hold nothing it is short of. A request that its tool leases block must not queue: it would wait for its own owner. That is
+ * judged on the ledger alone, at the full capacity, and with an idle disk share at the least it may come to count: everything
+ * else (other leases, the owner at the PC or its switch, the measured load) passes, and whoever waits for that keeps its
+ * place. One that only a background job's lease holds out does queue: that job ends. Pure.
+ */
+export const ownShareOf = (req: Request, short: readonly Shortfall[], own: readonly string[], { counting, full, disks }: OwnShareInput): OwnShare | undefined => {
+  const mine = counting.filter(l => own.includes(l.leaseId))
+  if (!short.some(s => mine.some(l => s.id in l.amounts))) return undefined
+  const tools = mine.filter(l => l.kind === 'tool').map(l => ({ ...l, amounts: Object.fromEntries(Object.keys(l.amounts).map(id => [id, leastCounted(l, id, full, disks)])) }))
+  return fits({ req, used: ledgerUsed(tools, full, []), claimed: {}, caps: full, live: {} }).ok ? 'counts' : 'blocks'
 }
 
 /** What a decision on counted leases needs: the claims' input without what is worked out here, the active leases, how to count them, and the locks of the ledger. */

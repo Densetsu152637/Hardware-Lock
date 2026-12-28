@@ -15,12 +15,14 @@ import { detectDisks } from './probes'
 import { refreshPane, setStatus, startPane, stopPane } from './panelive'
 import { ensureHeartbeat, releaseHold } from './holds'
 import { releaseAgent, startPoll, stopPoll } from './waiting'
-import { endLeases, ensureLeaseBeat, shrinkLease } from './leasehold'
+import { endLeases, ensureLeaseBeat, giveUp } from './leasehold'
+import { NOT_FREED } from './leasetool'
 import { stopSampler } from './sampler'
 import { scanLeases } from './leasefs'
 import { v2Of } from './ledgerguard'
 import { bridgeIdsFor } from './bridge'
 import { TOOL_DESCRIPTION, TOOL_DESCRIPTION_LEASES, TOOL_SCHEMA } from './toolviews'
+import { OWNER_ACTIVE_DEFAULTS } from './owneractive'
 import { COMMAND, DEFAULT_MIN_FREE_DISK_GIB, DEFAULT_THRESHOLDS, LEASE_DEFAULTS, freshState, holdKey } from './state'
 import type { Ctx, Look } from './state'
 
@@ -51,7 +53,7 @@ const percentOption = (v: unknown, fallback: number): number => {
 /**
  * Reads the mod's options into the Ctx: enforce, lockBuilds, resourcePatterns (invalid entries kept to report), lockRoot,
  * the load thresholds (enforced margins in lease mode), and the lease-mode options: lockModel, capacity, defaultShares,
- * adjustJobs, diskMaxUtil, gpuMaxUtil, cpuMaxUtil, cpuMarginCores and learn.
+ * adjustJobs, diskMaxUtil, gpuMaxUtil, cpuMaxUtil, cpuMarginCores and learn; the owner's reserve and the low priority.
  */
 export const applyOptions = (c: Ctx, options: PluginOptions) => {
   const enforce = String(options.enforce ?? 'deny')
@@ -72,6 +74,13 @@ export const applyOptions = (c: Ctx, options: PluginOptions) => {
   c.cfg.cpuMaxUtil = percentOption(options.cpuMaxUtil, LEASE_DEFAULTS.cpuMaxUtil)
   c.cfg.cpuMarginCores = numberOption(options.cpuMarginCores, LEASE_DEFAULTS.cpuMarginCores)
   c.cfg.minFreeDiskGiB = numberOption(options.minFreeDiskGiB, DEFAULT_MIN_FREE_DISK_GIB)
+  const reserve = String(options.ownerReserveCores ?? '').trim() === '' ? -1 : numberOption(options.ownerReserveCores, -1)
+  c.cfg.ownerActive = {
+    on: String(options.ownerActive ?? 'on') !== 'off', minutes: numberOption(options.ownerActiveMinutes, OWNER_ACTIVE_DEFAULTS.minutes),
+    ...(reserve >= 0 ? { cores: Math.floor(reserve) } : {}),
+  }
+  const low = String(options.lowPriority ?? 'always')
+  c.cfg.lowPriority = low === 'off' || low === 'on' ? low : 'always'
   c.cfg.lockRoot = String(options.lockRoot ?? '').trim()
   c.cfg.th = {
     minFreeRamPercent: numberOption(options.minFreeRamPercent, DEFAULT_THRESHOLDS.minFreeRamPercent),
@@ -216,8 +225,8 @@ export async function onPress(c: Ctx, $: EngineInterface, e: Args<'ui.press'>[1]
   const who = { sessionId: await $.session.id(), agentId }
   const lease = [...c.s.leases.values()].find(x => x.pinned && x.refs === 0 && x.who.agentId === agentId && id in x.lease.amounts)
   if (lease) {
-    const ok = await shrinkLease(c, $, lease, [id])
-    toast($, ok ? `Released ${id} (Hardware Lock).` : `Could not release ${id} (Hardware Lock).`, TOAST_BRIEF_MS)
+    const outcome = await giveUp(c, $, lease, [id])
+    toast($, outcome === 'released' ? `Released ${id} (Hardware Lock).` : `${id}: ${NOT_FREED[outcome]} (Hardware Lock).`, TOAST_BRIEF_MS)
     setStatus(c, $)
     return { element: e.element }
   }

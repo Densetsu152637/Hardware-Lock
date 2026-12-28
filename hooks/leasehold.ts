@@ -33,12 +33,21 @@ export const holdersOf = (c: Ctx, id: string): string => {
   return on.map(h => `session ${h.who.sessionId}${h.who.agentId ? ` (agent ${h.who.agentId})` : ''}: ${h.lease.hardware}`).join('; ')
 }
 
+/** The pinned tool leases of `who`'s own (a main loop's are not its subagents'). */
+export const toolLeasesOf = (c: Ctx, who: Who): LeaseHold[] =>
+  [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind === 'tool' && ownerKeyOf(h.who) === ownerKeyOf(who))
+
+/** The leases of `who`'s own that end only when it releases them: its tool leases, and those its background jobs keep. */
+export const keptLeasesOf = (c: Ctx, who: Who): LeaseHold[] =>
+  [...c.s.leases.values()].filter(h => h.pinned && h.lease.kind !== 'reservation' && ownerKeyOf(h.who) === ownerKeyOf(who))
+
+/** Whether a lease holds every one of `ids`. Pure. */
+export const holdsAll = (h: LeaseHold, ids: readonly string[]): boolean => ids.every(id => id in h.lease.amounts)
+
 /** The lease that covers `who` for every one of `ids`: its own pinned tool lease, or its main loop's shared one. */
 export const coveringLease = (c: Ctx, who: Who, ids: readonly string[]): LeaseHold | undefined => {
-  const covers = (h: LeaseHold) => h.pinned && h.lease.kind === 'tool' && ids.every(id => id in h.lease.amounts)
-  const leases = [...c.s.leases.values()]
-  return leases.find(h => ownerKeyOf(h.who) === ownerKeyOf(who) && covers(h))
-    ?? (who.agentId ? leases.find(h => h.who.sessionId === who.sessionId && h.who.agentId === '' && h.lease.shared && covers(h)) : undefined)
+  const own = toolLeasesOf(c, who).find(h => holdsAll(h, ids))
+  return own ?? (who.agentId ? toolLeasesOf(c, { ...who, agentId: '' }).find(h => h.lease.shared && holdsAll(h, ids)) : undefined)
 }
 
 /** Stops the lease heartbeat when this session holds no lease. */
@@ -108,25 +117,40 @@ export function dropLease(c: Ctx, $: EngineInterface, h: LeaseHold): Promise<voi
   return serial(c, () => dropLeaseNow(c, $, h))
 }
 
+/** Gives a reservation back, on the lock chain, unless its owner has used it meanwhile. */
+export function dropReservation(c: Ctx, $: EngineInterface, h: LeaseHold): Promise<void> {
+  return serial(c, async () => { if (h.lease.kind === 'reservation' && h.refs === 0) await dropLeaseNow(c, $, h) })
+}
+
 /** Frees a lease on the lock chain. True when it is gone. Rejects when the lock folder cannot be had. */
 export function releaseLease(c: Ctx, $: EngineInterface, h: LeaseHold): Promise<boolean> {
   return serial(c, () => releaseLeaseNow(c, $, h))
 }
 
+/** What came of giving up a lease or a part of it: `deferred` goes when the running command ends, `in-use` stays until it is released again after that, `failed` could not be written. */
+export type GivenUp = 'released' | 'deferred' | 'in-use' | 'failed'
+
 /**
- * Gives up `ids` of a lease (a release that names part of it): the record is rewritten without them, which only frees
- * capacity; a lease left with nothing is released. True when done. Rejects when the lock folder cannot be had.
+ * Gives up `ids` of a lease on purpose, on the lock chain: the record is rewritten without them, which only frees
+ * capacity; a lease left with nothing is released. While a command runs in it nothing is freed: a whole lease is unpinned
+ * and goes with its last command, a part stays. Rejects when the lock folder cannot be had.
  */
-export function shrinkLease(c: Ctx, $: EngineInterface, h: LeaseHold, ids: readonly string[]): Promise<boolean> {
+export function giveUp(c: Ctx, $: EngineInterface, h: LeaseHold, ids: readonly string[]): Promise<GivenUp> {
   return serial(c, async () => {
     const left = Object.fromEntries(Object.entries(h.lease.amounts).filter(([id]) => !ids.includes(id)))
-    if (Object.keys(left).length === 0) return releaseLeaseNow(c, $, h)
+    const whole = Object.keys(left).length === 0
+    // Read on the chain: a command that starts takes its place in the lease there.
+    if (h.refs > 0) {
+      if (whole) h.pinned = false
+      return whole ? 'deferred' : 'in-use'
+    }
+    if (whole) return (await releaseLeaseNow(c, $, h)) ? 'released' : 'failed'
     const v = v2Of(await layout(c, $))
     const next = { ...h.lease, amounts: left, exclusive: h.lease.exclusive.filter(id => !ids.includes(id)), heartbeatAt: await $.clock.now() }
-    if (await writeLeaseRecord($, v, h.name, next) !== 'kept') return false
+    if (await writeLeaseRecord($, v, h.name, next) !== 'kept') return 'failed'
     h.lease = next
     await tidyBridges(c, $, v, ids)
-    return true
+    return 'released'
   })
 }
 

@@ -1,4 +1,4 @@
-import { capacityIn } from './capacity'
+import { capacityIn, mostOf } from './capacity'
 import type { Capacity } from './capacity'
 import type { Lease } from './records'
 
@@ -16,6 +16,8 @@ export type LiveReading = {
   total: number; used: number; baseline: number; margin: number
   /** CPU: measured outside use up to this much is noise and counts as none (load averages and instantaneous CPU % are noisy). */
   noise?: number
+  /** RAM: what an active owner's reserve asks to stay free instead of the margin; it gives way to a request that could not run beside it even alone. */
+  reserve?: number
   /**
    * A load (cpu, disk, GPU compute) rather than memory: outside use is what the fresh reading shows beyond the active
    * grants, with no sticky baseline (overcommit there only slows jobs, so a lease's past overuse must not hold waiters out).
@@ -30,7 +32,7 @@ export type Shortfall = { id: string; reason: 'ledger' | 'live' | 'exclusive' | 
 export type Fit = { ok: true } | { ok: false; short: Shortfall[] }
 
 /** The sum of a usage map over its ids, added to another. */
-const addUsage = (a: Readonly<Usage>, b: Readonly<Usage>): Usage =>
+export const addUsage = (a: Readonly<Usage>, b: Readonly<Usage>): Usage =>
   Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].map(id => [id, (a[id] ?? 0) + (b[id] ?? 0)]))
 
 /** What one lease holds of each resource: its amounts, an exclusive resource at its full capacity. */
@@ -73,6 +75,8 @@ export type FitInput = {
    * from its reading (a grant committed after it is not in it, and counts in full on top). Absent: none.
    */
   sampled?: Readonly<Usage>
+  /** The reserve does not give way: a smaller request would do. */
+  firmReserve?: boolean
 }
 
 /** One resource's shortfall under the ledger clause, or null when it fits. */
@@ -81,7 +85,8 @@ const ledgerShort = (id: string, f: FitInput): Shortfall | null => {
   const taken = (f.used[id] ?? 0) + (f.claimed[id] ?? 0)
   if (f.req.exclusive.includes(id)) return taken === 0 ? null : { id, reason: 'exclusive', need: cap, free: Math.max(cap - taken, 0) }
   const need = f.req.amounts[id] ?? 0
-  return taken + need <= cap ? null : { id, reason: 'ledger', need, free: Math.max(cap - taken, 0) }
+  // Cores: the owner's reserve gives way only as far as this request needs with nothing else granted.
+  return taken + need <= Math.max(cap, Math.min(need, mostOf(capacityIn(f.caps, id)))) ? null : { id, reason: 'ledger', need, free: Math.max(cap - taken, 0) }
 }
 
 /**
@@ -95,8 +100,13 @@ const liveShort = (id: string, f: FitInput): Shortfall | null => {
   const active = f.used[id] ?? 0
   const sum = active + (f.claimed[id] ?? 0)
   const need = f.req.amounts[id] ?? 0
-  const outside = Math.max(outsideOf(r, r.load ? Math.min(f.sampled?.[id] ?? 0, active) : active) - (r.noise ?? 0), 0)
-  const room = r.total - r.margin - outside - sum
+  // A job that needs the reserved cores too shares them with the owner's own programs: their use up to the reserve does not hold it out.
+  const cap = capacityIn(f.caps, id)
+  const ignored = Math.max(r.noise ?? 0, need > cap.cap ? mostOf(cap) - cap.cap : 0)
+  const outside = Math.max(outsideOf(r, r.load ? Math.min(f.sampled?.[id] ?? 0, active) : active) - ignored, 0)
+  // The reserve gives way only as far as this request needs with nothing else granted: beside others it waits for them.
+  const margin = Math.max(r.margin, f.firmReserve ? r.reserve ?? 0 : Math.min(r.reserve ?? 0, r.total - outside - need))
+  const room = r.total - margin - outside - sum
   return need <= room ? null : { id, reason: 'live', need, free: Math.max(Math.floor(room), 0) }
 }
 

@@ -14,7 +14,8 @@ import { releaseGuard, takeGuard, v2Of } from './ledgerguard'
 import { readProfiles, writeProfiles } from './profilesio'
 import { MIN_RUNS, resetProfiles } from './profiles'
 import type { Entry } from './profiles'
-import { resetBaseline } from './sampler'
+import { refreshInput, resetBaseline } from './sampler'
+import { capacitiesFor } from './machine'
 import { detectDisks, sessionCwd, validIds } from './probes'
 import { openPane, setStatus } from './panelive'
 import { stopHeartbeatIfIdle } from './holds'
@@ -22,6 +23,7 @@ import { releaseFor } from './tool'
 import { busyVerb } from './busycommand'
 import { statusOf } from './toolviews'
 import { TYPED_ORIGINS, holdKey } from './state'
+import { ownerActiveText } from './owneractive'
 import type { Ctx } from './state'
 
 // The /hwlock command the person types: status, pane, release, break, profiles and busy.
@@ -93,6 +95,7 @@ async function paneVerb(c: Ctx, $: EngineInterface): Promise<string> {
 async function statusVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<string> {
   const { l, who } = v
   await detectDisks(c, $, l, 'fresh')
+  await refreshInput(c, $, v2Of(l), await capacitiesFor(c, $, l))
   const st = await statusOf(c, $, who)
   const resourceLines = st.rows.flatMap(r => {
     const mineHere = r.holder ? c.s.holds.has(holdKey({ sessionId: r.holder.sessionId, agentId: r.holder.agentId }, r.id)) && r.holder.sessionId === who.sessionId : false
@@ -111,6 +114,7 @@ async function statusVerb(c: Ctx, $: EngineInterface, v: VerbInput): Promise<str
     ...(st.legacy ? [`0.1.x lock held by ${holderText(st.legacy, st.now)}: it stands for every resource`] : []),
     `disks     ${c.s.disks.map(d => `${d.id} = ${d.label}`).join('; ')}${c.s.disksFailed ? ' (detection failed)' : ''}`,
     `free      ${st.volumes.map(v => volumeText(v, c.cfg.minFreeDiskGiB)).join('; ') || 'unknown'}`,
+    `owner     ${ownerActiveText(c, st.now)}`,
     `load      ${readingsLine(st.readings)} (advisory; notes appear below ${c.cfg.th.minFreeRamPercent}% free RAM, ${c.cfg.th.minFreeVramMiB} MiB free VRAM, above ${c.cfg.th.maxCpuPercent}% CPU)`,
     ...[...c.s.overruns.values()].map(o => `overrun   ${o}`),
     ...[...c.s.overlaps].map(([id, h]) => `overlap   ${id}: a 0.3 session took its bridge while this session's lease runs (${h}); the jobs overlap`),

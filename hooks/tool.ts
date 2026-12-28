@@ -8,13 +8,15 @@ import { layout } from './lockfs'
 import { tick } from './judge'
 import { sessionCwd, validIds } from './probes'
 import { setStatus } from './panelive'
+import { keptLeasesOf } from './leasehold'
+import { backgroundText } from './leaseviews'
 import { releaseHold, reservedHolds } from './holds'
 import type { ReleaseOutcome } from './holds'
 import type { TakeInfo } from './take'
 import { dropCall, leaveQueueOnRelease, queueWithin, untoldBy } from './waiting'
 import type { QueueAsk } from './waiting'
 import { GO_ON_OR_WAIT, answer, heldAnswer, statusAnswer, toolInputOf, whoOf } from './toolviews'
-import type { ToolAnswer, ToolInput } from './toolviews'
+import type { ReleaseReport, ToolAnswer, ToolInput } from './toolviews'
 import { acquireLeased, releaseLeasesFor } from './leasetool'
 import { peekLeased, waitLeased } from './leasewait'
 import { acquiredAnswer, peekSet, takeSet, waitSet } from './setwait'
@@ -165,9 +167,6 @@ async function wait(c: Ctx, $: EngineInterface, who: Who, input: ToolInput, ms: 
   }
 }
 
-/** What a release did: the ids freed, why others were not, whether the owner left the queue, or an error for an unknown name. */
-export type ReleaseReport = { released: string[]; problems: string[]; leftQueue: boolean; error?: string }
-
 /** The holds a release is to free and the named ids it cannot, or an error for an unknown name. */
 type Picked = { targets: Hold[]; problems: string[]; ids: string[] } | { error: string }
 
@@ -227,7 +226,8 @@ async function release(c: Ctx, $: EngineInterface, who: Who, input: ToolInput): 
   const r = await releaseFor(c, $, who, strings(input.resources))
   if (r.error) return answer({ released: [], error: r.error, resources: validIds(c) })
   const nothing = r.released.length === 0 && r.problems.length === 0
-  const note = nothing ? (r.leftQueue ? 'Left the queue; this owner held nothing it took explicitly.' : 'This owner holds nothing it took explicitly.') : undefined
+  const note = nothing ? (r.leftQueue ? 'Left the queue; this owner held nothing it took explicitly.' : 'This owner holds nothing it took explicitly.')
+    : r.stillQueued ? `Still in line for ${r.stillQueued.join(', ')}, with your place kept. To leave the line as well, release without naming resources (that frees everything you hold).` : undefined
   return answer({ released: r.released, leftQueue: r.leftQueue || undefined, problems: r.problems.length > 0 ? r.problems : undefined, note })
 }
 
@@ -273,7 +273,8 @@ type ToolCallArgs = Parameters<Hook<'tool.call'>>
 const withOverruns = (c: Ctx, who: Who, out: ToolAnswer): ToolAnswer => {
   const mine = [...c.s.leases.values()].filter(h => ownerKeyOf(h.who) === ownerKeyOf(who) && c.s.overruns.has(h.lease.leaseId))
   if (mine.length === 0) return out
-  const notes = mine.map(h => c.s.overruns.get(h.lease.leaseId) ?? '')
+  const others = backgroundText(keptLeasesOf(c, who).map(h => h.lease))
+  const notes = mine.map(h => `${c.s.overruns.get(h.lease.leaseId) ?? ''}${others && `.${others}`}`)
   for (const h of mine) c.s.overruns.delete(h.lease.leaseId)
   return withFields(out, { overrun: notes })
 }

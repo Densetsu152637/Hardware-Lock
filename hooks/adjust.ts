@@ -56,6 +56,11 @@ export const rewriteJobs = (command: string, demands: readonly RuleDemand[], k: 
 /** A command line that says how many test threads it wants, by flag or by variable. */
 const NAMES_TEST_THREADS = /--test-threads\b|\bRUST_TEST_THREADS\b/
 
+/** Sets RUST_TEST_THREADS to `k` when the environment has none. */
+const threadsPrefix = (k: number, shell: Shell): string => shell === 'PowerShell'
+  ? `if (-not $env:RUST_TEST_THREADS) { $env:RUST_TEST_THREADS='${k}' }; `
+  : `export RUST_TEST_THREADS="\${RUST_TEST_THREADS:-${k}}"; `
+
 /**
  * A `cargo test` command with the test threads bounded at `k`, for the owner's switch: `RUST_TEST_THREADS` is set in
  * front when the environment has none (cargo's own job count bounds the build, not the tests it then runs). Null when it
@@ -65,7 +70,51 @@ const NAMES_TEST_THREADS = /--test-threads\b|\bRUST_TEST_THREADS\b/
 export const limitTestThreads = (command: string, demands: readonly RuleDemand[], k: number, shell: Shell): string | null => {
   const isTest = demands.length === 1 && demands[0]?.cls === 'cargo' && demands[0].jobs?.testThreads === 'cores'
   if (!isTest || NAMES_TEST_THREADS.test(command) || !balanced(command) || [...command.matchAll(BUILDS)].length !== 1 || !Number.isInteger(k) || k < 1) return null
-  return shell === 'PowerShell'
-    ? `if (-not $env:RUST_TEST_THREADS) { $env:RUST_TEST_THREADS='${k}' }; ${command}`
-    : `export RUST_TEST_THREADS="\${RUST_TEST_THREADS:-${k}}"; ${command}`
+  return `${threadsPrefix(k, shell)}${command}`
+}
+
+/** Job and test thread counts that Cargo already has from the environment or its configuration. */
+export type KnownCounts = { jobs?: number; threads?: number }
+
+/** A command held to the cores the owner's reserve leaves: its text (null: it stays there by itself), and what it demands so and as written. */
+export type Bounded = { text: string | null; demands: RuleDemand[]; asWritten: RuleDemand[] }
+
+/** Caps CARGO_BUILD_JOBS at `k`: one from 1 to `k` that the shell already has stays. */
+const jobsPrefix = (k: number, shell: Shell): string => shell === 'PowerShell'
+  ? `if (-not ($env:CARGO_BUILD_JOBS -match '^[1-9]\\d{0,3}$' -and [int]$env:CARGO_BUILD_JOBS -le ${k})) { $env:CARGO_BUILD_JOBS='${k}' }; `
+  : `[ "\${CARGO_BUILD_JOBS:-0}" -ge 1 ] 2>/dev/null && [ "$CARGO_BUILD_JOBS" -le ${k} ] || export CARGO_BUILD_JOBS=${k}; `
+
+/** A count anywhere in a line, or a configuration given on it: the limit would not reach that build. */
+const NAMES_COUNT = /(?:^|\s)(?:-j|--jobs|--config)|\bCARGO_BUILD_JOBS\b/
+const RUNS_TESTS = /\bcargo\s+(?:\+\S+\s+)?(?:t|test)(?![\w-])/
+
+/** Whether every heavy part of a command is a Cargo build or test without a job count. */
+export const isPlainCargo = (demands: readonly RuleDemand[]): boolean =>
+  demands.length > 0 && demands.every(d => d.cls === 'cargo' && d.jobs?.ask.kind === 'default')
+
+/** Cargo demands with `jobs` and `threads` in place of the defaults, where given. */
+const withCounts = (demands: readonly RuleDemand[], jobs: number | undefined, threads: number | undefined): RuleDemand[] =>
+  demands.map(d => (d.jobs ? { ...d, jobs: { ...d.jobs, ...(jobs !== undefined ? { ask: { kind: 'given', j: jobs } } : {}), ...(threads !== undefined ? { testThreads: threads } : {}) } } : d))
+
+/**
+ * A line of Cargo builds and tests without a count, held to `k` jobs and test threads by variables in front, which every
+ * cargo of the line inherits. Only ever lowers: a count `known` at or below `k` stays. Null when it may not be changed.
+ */
+export const boundCargo = (command: string, demands: readonly RuleDemand[], k: number, shell: Shell, known: KnownCounts): Bounded | null => {
+  if (!isPlainCargo(demands) || !balanced(command) || NAMES_COUNT.test(command)) return null
+  const isTest = RUNS_TESTS.test(command)
+  if (isTest && NAMES_TEST_THREADS.test(command)) return null
+  const lowersJobs = known.jobs === undefined || known.jobs > k
+  const text = `${isTest && known.threads === undefined ? threadsPrefix(k, shell) : ''}${lowersJobs ? jobsPrefix(k, shell) : ''}${command}`
+  return {
+    text: text === command ? null : text,
+    demands: withCounts(demands, lowersJobs ? k : known.jobs, isTest ? known.threads ?? k : undefined),
+    asWritten: withCounts(demands, known.jobs, isTest ? known.threads : undefined),
+  }
+}
+
+/** A ninja build without a count, held to `k` jobs; null when it may not be changed. */
+export const boundNinja = (command: string, demands: readonly RuleDemand[], k: number, shell: Shell): Bounded | null => {
+  const text = choosableDemand(demands)?.cls === 'ninja' ? rewriteJobs(command, demands, k, shell) : null
+  return text === null ? null : { text, demands: withCounts(demands, k, undefined), asWritten: [...demands] }
 }

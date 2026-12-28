@@ -16,6 +16,7 @@ import type { LeaseRow } from './leasestatus'
 import { ownerOfLease } from './leaseviews'
 import { isBridge } from './bridge'
 import { holdKey, minutesOf } from './state'
+import { ownerActiveText } from './owneractive'
 import type { Ctx, Look } from './state'
 
 // What the hardware_lock tool reads and answers: its input, its schema and description, and the views of holders,
@@ -43,6 +44,9 @@ export const toolInputOf = (e: object): ToolInput => {
 
 /** The tool's answer to the model: `value` as JSON. */
 export const answer = (value: Record<string, unknown>) => ({ result: JSON.stringify(value) })
+
+/** What a release did: the ids freed, why others were not, whether the owner left the queue, what it still waits for in line after it made room, or an error for an unknown name. */
+export type ReleaseReport = { released: string[]; problems: string[]; leftQueue: boolean; stillQueued?: string[]; error?: string }
 
 /** What every action of the tool answers. */
 export type ToolAnswer = ReturnType<typeof answer>
@@ -89,9 +93,11 @@ export async function waitersAhead($: EngineInterface, look: Look, ids: readonly
 /** The answer to a wait refused because its owner keeps something meanwhile (hold-and-wait): nobody could break the circle. */
 export const keepsAnswer = (c: Ctx, who: Who, kept: readonly string[], ids: readonly string[]): ToolAnswer => {
   const full = [...new Set([...kept, ...ids])].sort().join(', ')
+  const queued = c.s.waits.has(ownerKeyOf(who))
+  const how = queued ? ` (action "release", resources ${JSON.stringify(kept)}: naming them keeps your place in line)` : ''
   return answer({
-    acquired: false, queued: c.s.waits.has(ownerKeyOf(who)), error: 'wait refused: this owner already holds hardware', holding: kept,
-    note: `Waiting while holding could block for good: another owner may wait for what you hold. Release it first, then wait for the full set in one call (${full}); or use "acquire" and go on working. A set shared by the main loop is the main loop's to release.`,
+    acquired: false, queued, error: 'wait refused: this owner already holds hardware', holding: kept,
+    note: `Waiting while holding could block for good: another owner may wait for what you hold. Release it first${how}, then wait for the full set in one call (${full}); or use "acquire" and go on working. A set shared by the main loop is the main loop's to release.`,
   })
 }
 
@@ -177,7 +183,7 @@ export const TOOL_DESCRIPTION_LEASES =
   'Machine-wide weighted leases for the hardware heavy local jobs compete for, shared by every Claude Code session on this computer. Resources: cpu (cores), ram (MiB), gpu and vram (GPU 0 compute in load units of 100, and memory in MiB; gpu-<i>/vram-<i> for others), device, and one per physical disk (disk-<id>, load units of 100; aliases "disk:D:", "disk:/mnt/x", "disk", "disks", "all"). Jobs share a resource while their amounts fit its capacity and the measured use. ' +
   'Benchmarks, GPU jobs, stress tests, emulators, flashing, disk-heavy copies, builds and full test suites take a lease sized for them automatically around Bash and PowerShell: a foreground command releases it when it ends, a background command keeps it until you release it, and a command that does not fit waits a few seconds, then is refused with the holders named (and, for a build, a -j that fits) and its owner queued; retry later. ' +
   'Call this tool with action "acquire" for a run that spans several commands, or to queue: with resource names only it takes the default share (cpu 1 core, ram and vram 25 %, gpu compute 50 %, disk 25 %, a device whole), with "amounts" exact figures, with "exclusive": true every named resource whole (as 0.3 did). All or none; when it does not fit the session is queued and told when it is reserved (do other ready work, do not poll). ' +
-  'Only the granted amounts are yours: other jobs may be admitted beside them, so a job that grows beyond its share after that can run short; acquire with amounts or exclusive when it needs more (an answer notes measured use beyond your share). ' +
+  'Only the granted amounts are yours: other jobs may be admitted beside them, so a job that grows beyond its share after that can run short; acquire with amounts or exclusive when it needs more (an answer notes measured use beyond your share). A held lease cannot grow: release it, then acquire the larger one. ' +
   'Action "peek" (same inputs) says whether that would be granted now, who holds it and how much would fit, and takes nothing. Action "wait" (same inputs; none needed when already queued) is for when no other work is left: the call stays open until the set is held, at most 9 minutes, then answers with the place in line, which is kept for the next "wait"; it is refused while you hold something. ' +
   'Action "release" (optional resources) frees what you took; leases are also released when the session ends and reclaimed if the holder stops responding. Action "status" shows each resource\'s capacity, what is granted (used), what of it counts for admission (counted: the idle part of an older SSD share does not) and measured, its holders with their amounts, and its waiters. ' +
   'Each agent owns its own leases; acquire with shareWithSubagents: true for a main-loop run that subagents carry out.'
@@ -207,7 +213,7 @@ export async function statusAnswer(c: Ctx, $: EngineInterface, who: Who): Promis
     resources: st.rows.map(r => rowView(c, r, who, st.now)),
     legacyLock: st.legacy ? holderView('all', st.legacy, st.now) : undefined,
     disks: c.s.disks.map(d => ({ id: d.id, label: d.label })), disksDetected: !c.s.disksFailed,
-    load: readingsLine(st.readings),
+    owner: ownerActiveText(c, st.now), load: readingsLine(st.readings),
     freeSpace: st.volumes.map(v => volumeView(v, c.cfg.minFreeDiskGiB)),
   })
 }

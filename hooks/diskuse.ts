@@ -135,10 +135,19 @@ const isSolid = (d: Disk | undefined): boolean => d !== undefined && d.media !==
 const idleAfter = (id: string, f: CountInput): number =>
   byThroughput(f.disks.find(d => d.id === id)) && !f.slowOn?.includes(id) ? NVME_IDLE_AFTER_MS : IDLE_AFTER_MS
 
-/** Whether `l`'s share of disk `id` may count less than granted: a job's or the tool's, old enough, and not the whole disk. */
+/** Whether `l`'s share of disk `id` can ever count less than granted: a job's or the tool's, and not the whole disk. */
+const isShare = (l: Lease, id: string, caps: Readonly<Record<string, Capacity>>): boolean =>
+  (l.kind === 'command' || l.kind === 'background' || l.kind === 'tool') && !l.exclusive.includes(id) && (l.amounts[id] ?? 0) < capacityIn(caps, id).cap
+
+/** The least `l` may come to count for on resource `id`, once it is old and idle: the floor for a share of a solid-state disk, else its grant. */
+export const leastCounted = (l: Lease, id: string, caps: Readonly<Record<string, Capacity>>, disks: readonly Disk[]): number => {
+  const amount = l.amounts[id] ?? 0
+  return kindOfId(id) === 'disk' && isSolid(disks.find(d => d.id === id)) && isShare(l, id, caps) ? Math.min(amount, IDLE_FLOOR) : amount
+}
+
+/** Whether `l`'s share of disk `id` may count less than granted now: one that can, and is old enough. */
 const mayShrink = (l: Lease, id: string, f: CountInput): boolean =>
-  (l.kind === 'command' || l.kind === 'background' || l.kind === 'tool') && !l.exclusive.includes(id)
-  && (l.amounts[id] ?? 0) < capacityIn(f.caps, id).cap && f.now - Math.max(l.acquiredAt, l.usedAt ?? 0) > idleAfter(id, f)
+  isShare(l, id, f.caps) && f.now - Math.max(l.acquiredAt, l.usedAt ?? 0) > idleAfter(id, f)
 
 /** What the old leases on disk `id` count for, by lease id: together the busiest use measured and a margin, each at least the floor and at most its grant. */
 const countedOn = (id: string, leases: readonly Lease[], f: CountInput): Map<string, number> => {
