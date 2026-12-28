@@ -37,7 +37,7 @@ test('separate clients share the device, expose a bridge and release after a non
     if (lease.v !== 2 || !lease.exclusive.includes('device') || bridge.sessionId !== 'hardware-lock-v2') process.exit(2)
     console.log(process.argv[1])
     process.exitCode = 17
-  `, 'literal & spaces']
+  `, 'literal & spaces')
   assert.equal(result.status, 17, result.stderr)
   assert.equal(result.stdout.trim(), 'literal & spaces')
   assert.deepEqual(readdirSync(join(root, 'v2', 'leases')), [])
