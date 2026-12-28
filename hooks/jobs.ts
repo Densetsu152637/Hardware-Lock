@@ -44,12 +44,15 @@ const percent = (m: RegExpExecArray): JobsAsk | undefined => {
 /** What follows a flag given alone, or with a count the shell works out (`$(nproc)`, `$JOBS`): mostly every core, and never known to be fewer. */
 const OPEN = String.raw`(?:=?[$%\x60]|\s|$)`
 
+/** cargo's short flags that may stand before a `j` in one word: `-rj16`. */
+const CARGO_J = '-[hqrvV]*j'
+
 /** cargo: `-j N`, `-jN`, `--jobs N`, `--jobs=N`, `-j -N` (all cores but N), `CARGO_BUILD_JOBS=N` (also as a PowerShell `$env:`). */
 const cargoJobs = (s: string): JobsAsk => firstOf(s, [
-  [/(?:^|\s)(?:-j|--jobs)(?:=|\s+)?-(\d+)(?=\s|$)/, m => { const n = positive(m[1]); return n === undefined ? undefined : { kind: 'minus', n } }],
-  [/(?:^|\s)(?:-j(?:=|\s*)|--jobs(?:=|\s+))(\d+)(?=\s|$)/, given],
+  [new RegExp(String.raw`(?:^|\s)(?:${CARGO_J}|--jobs)(?:=|\s+)?-(\d+)(?=\s|$)`), m => { const n = positive(m[1]); return n === undefined ? undefined : { kind: 'minus', n } }],
+  [new RegExp(String.raw`(?:^|\s)(?:${CARGO_J}(?:=|\s*)|--jobs(?:=|\s+))(\d+)(?=\s|$)`), given],
   // A count that cannot be read here still wins over the variable, and so does --config.
-  [/(?:^|\s)(?:-j|--jobs)/, ALL],
+  [new RegExp(String.raw`(?:^|\s)(?:${CARGO_J}|--jobs)`), ALL],
   [/\bCARGO_BUILD_JOBS\s*=\s*['"]?(\d+)(?!.*\s--config)/, given],
 ])
 

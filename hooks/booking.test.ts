@@ -65,6 +65,12 @@ for (const [command, cpu] of [
   ['CARGO_BUILD_JOBS=2 env -u CARGO_BUILD_JOBS cargo build', 24],
   ['export CARGO_BUILD_JOBS=2; unset CARGO_BUILD_JOBS; cargo build', 24],
   ['(true; export CARGO_BUILD_JOBS=2); cargo build', 24],
+  ['export CARGO_BUILD_JOBS=2; unset "CARGO_BUILD_JOBS"; cargo build', 24],
+  ["export CARGO_BUILD_JOBS=2; unset 'CARGO_BUILD_JOBS'; cargo build", 24],
+  ['true ||\nexport CARGO_BUILD_JOBS=2; cargo build', 24],
+  ['export CARGO_BUILD_JOBS="2"\ncargo build', 2],
+  ['cargo build -rj16', 16],
+  ['CARGO_BUILD_JOBS=2 cargo build -rj16', 16],
   ['if false; then\nexport CARGO_BUILD_JOBS=2\nfi\ncargo build', 24],
   ['cd app && export CARGO_BUILD_JOBS=2; cargo build', 24],
   ['export CARGO_BUILD_JOBS=2 | cat; cargo build', 24],
@@ -81,6 +87,7 @@ for (const [command, cpu] of [
 test('cores: PowerShell gives a count by $env:, quoted or not', () => {
   expect(booked('$env:CARGO_BUILD_JOBS=6; cargo build', { shell: 'PowerShell' }).cpu).toBe(6)
   expect(booked('$env:CARGO_BUILD_JOBS=2; $env:CARGO_BUILD_JOBS=$null; cargo build', { shell: 'PowerShell' }).cpu).toBe(24)
+  expect(booked('$env:CARGO_BUILD_JOBS=2; Remove-Item "Env:CARGO_BUILD_JOBS"; cargo build', { shell: 'PowerShell' }).cpu).toBe(24)
   expect(booked('$env:CARGO_BUILD_JOBS=2; Remove-Item Env:CARGO_BUILD_JOBS; cargo build', { shell: 'PowerShell' }).cpu).toBe(24)
   expect(booked("$env:CARGO_BUILD_JOBS = '6'; $env:RUST_TEST_THREADS = \"4\"; cargo test", { shell: 'PowerShell' }).cpu).toBe(6)
 })
@@ -100,8 +107,9 @@ test('cores: a configured count is not booked for a line that says anything of i
   const cpu = (command: string) => withKnown(command, classify(command, compileRules([]), { builds: true }).demands, { jobs: 2, threads: 2 }).map(d => amountsAt(d, d.jobs ? defaultJobs(d.jobs, 24) : 1, 24).cpu)
   expect(cpu('cargo build')).toEqual([2])
   expect(cpu('cargo test')).toEqual([2])
+  expect(cpu('cargo build -rj16')).toEqual([16])
   for (const c of ['cargo build -j$(nproc)', 'cargo build -j $(nproc)', 'cargo build --jobs=$N', 'cargo build -j default', 'cargo build -j $env:NUMBER_OF_PROCESSORS',
-    'CARGO_BUILD_JOBS=$(nproc) cargo build', 'CARGO_BUILD_JOBS= cargo build', 'cargo build --config build.jobs=24', 'cargo test -- --test-threads=$N']) expect(cpu(c), c).toEqual([24])
+    'CARGO_BUILD_JOBS=$(nproc) cargo build', 'CARGO_BUILD_JOBS= cargo build', 'env -i cargo build', 'cargo build --config build.jobs=24', 'cargo test -- --test-threads=$N']) expect(cpu(c), c).toEqual([24])
 })
 
 test('disks: an ordinary job books 5 of a solid-state disk, a bulk copy 20, a benchmark all; a mechanical disk is booked as before', () => {

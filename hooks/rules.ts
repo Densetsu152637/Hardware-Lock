@@ -191,13 +191,13 @@ type Match = { segment: string; counts: string }
  * The real commands in `text` that rule `r` matches, each up to the next separator; a listing, dry-run or help form does
  * not count. The words of a substitution are another command's: the -n of `make -j$(sysctl -n hw.ncpu)` is no dry run.
  */
-const realMatches = (text: string, r: Compiled): Match[] => {
+const realMatches = (text: string, command: string, r: Compiled): Match[] => {
   const found = new Map<string, Match>()
   for (const m of text.matchAll(r.re)) {
     const segment = segmentAt(text, m.index, m[0])
     const own = segment.replace(/\$\([^()]*\)/g, '$()')
     if (NOOP.test(own) || (r.unless && r.unless.test(own)) || r.free?.(segment, text)) continue
-    const counts = countsBefore(text, m.index + m[0].length)
+    const counts = countsBefore(text, m.index + m[0].length, command)
     found.set(`${counts}\n${segment}`, { segment, counts })
   }
   return [...found.values()]
@@ -219,8 +219,8 @@ export const classify = (command: string, rules: Rules, options: { builds: boole
   // Windows folder ends in a `\` too.
   const joined = text.replace(/(?<=\s)[\\`]\n/g, ' ')
   const hits = [
-    ...rules.compiled.flatMap(r => (r.kind !== 'build' || options.builds ? realMatches(r.free ? joined : text, r).map(m => ({ r, ...m })) : [])),
-    ...(options.builds ? testBinaryRuns(text, command).map(segment => ({ r: TEST_BINARY, segment, counts: countsBefore(text, Math.max(text.indexOf(segment.split(' ')[0] ?? ''), 0)) })) : []),
+    ...rules.compiled.flatMap(r => (r.kind !== 'build' || options.builds ? realMatches(r.free ? joined : text, command, r).map(m => ({ r, ...m })) : [])),
+    ...(options.builds ? testBinaryRuns(text, command).map(segment => ({ r: TEST_BINARY, segment, counts: countsBefore(text, Math.max(text.indexOf(segment.split(' ')[0] ?? ''), 0), command) })) : []),
   ]
   const isCard = usesGpu(text, command)
   const counted = hits.map(hit => withGpu(hit, isCard))

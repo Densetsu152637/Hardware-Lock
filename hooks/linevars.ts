@@ -17,22 +17,28 @@ const startOf = (text: string, at: number): number => {
 /** Whether a setting exported in the simple command that starts at `start` is sure to be made and to last until the end of `before`. */
 const isLasting = (before: string, start: number): boolean => {
   const rest = before.slice(start)
-  if (NESTED.test(before) || !/^[^;&|\n]*(?:;|\n|&&)/.test(rest)) return false
+  // A line that ends in `&&`, `||` or `|` goes on in the next one.
+  if (NESTED.test(before) || /[&|][ \t]*\n$/.test(before.slice(0, start)) || !/^[^;&|\n]*(?:;|\n|&&)/.test(rest)) return false
   // Behind `&&` it is made only when what comes before succeeds, and then only what hangs on it by `&&` too is sure of it.
   return /(?:^|;|\n)$/.test(before.slice(0, start)) || (before.slice(0, start).endsWith('&&') && !/[;|\n]|(?<!&)&(?!&)/.test(rest))
 }
 
+/** How often a text names a variable. */
+const mentionsOf = (text: string, name: string): number => text.match(new RegExp(String.raw`(?<!\w)${name}(?!\w)`, 'gi'))?.length ?? 0
+
+/** Whether the simple command of a text starts with an `env` that takes variables away (`-i`, `-u`). */
+export const CLEARS_ENV = /(?<![\w-])env\s+-/
+
 /**
- * The counts in force for the command at `at` of `text` (prose removed), as `NAME=value` words. A variable set in front of
+ * The counts in force for the command at `at` of `text` (`command` with its prose removed), as `NAME=value` words. A variable set in front of
  * another command, or without `export`, does not reach this one; one named twice, computed, or set where it may not be
- * made is not read. MAKEFLAGS that cannot be read stand for every core, since make by itself runs one job.
+ * made is not read, nor an exported one that `command` also names in quotes (`unset "NAME"`). MAKEFLAGS that cannot be read stand for every core, since make by itself runs one job.
  */
-export const countsBefore = (text: string, at: number): string => {
+export const countsBefore = (text: string, at: number, command = text): string => {
   // A substitution's own commands start none of the line's.
   const before = text.slice(0, at).replace(/\$\([^()]*\)/g, m => '$'.padEnd(m.length, '_'))
   const own = startOf(before, before.length)
-  // `env -i` and `env -u` take variables away.
-  if (/(?<![\w-])env\s+-/.test(before.slice(own))) return ''
+  if (CLEARS_ENV.test(before.slice(own))) return ''
   const found = new Map<string, string>()
   for (const m of before.matchAll(SETS)) {
     const [, powershell, raw = '', value, isWhole] = m
@@ -40,8 +46,8 @@ export const countsBefore = (text: string, at: number): string => {
     const start = startOf(before, m.index)
     const isOwn = start === own && powershell === undefined
     if (!isOwn && !(start < own && (powershell !== undefined || /^\s*export\s/.test(before.slice(start, m.index))))) continue
-    const mentions = (isOwn ? before.slice(own) : before).match(new RegExp(String.raw`(?<!\w)${name}(?!\w)`, 'gi'))?.length
-    const isSure = value !== undefined && isWhole !== undefined && mentions === 1 && (isOwn || isLasting(before, start))
+    const isAlone = isOwn ? mentionsOf(before.slice(own), name) === 1 : mentionsOf(before, name) === 1 && mentionsOf(command, name) === mentionsOf(text, name) && isLasting(before, start)
+    const isSure = value !== undefined && isWhole !== undefined && isAlone
     if (isSure) found.set(name, value)
     else if (name === 'MAKEFLAGS') found.set(name, '-j')
     else found.delete(name)

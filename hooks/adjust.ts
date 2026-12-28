@@ -1,4 +1,5 @@
 import { isCargoClass } from './demand'
+import { CLEARS_ENV } from './linevars'
 import type { RuleDemand } from './demand'
 
 // adjustJobs (off by default, the user's decision): a cargo, make, ninja or cmake build with no job count is rewritten
@@ -86,7 +87,7 @@ const jobsPrefix = (k: number, shell: Shell): string => shell === 'PowerShell'
   : `[ "\${CARGO_BUILD_JOBS:-0}" -ge 1 ] 2>/dev/null && [ "$CARGO_BUILD_JOBS" -le ${k} ] || export CARGO_BUILD_JOBS=${k}; `
 
 /** A count anywhere in a line, or a configuration given on it: the limit would not reach that build. */
-const NAMES_COUNT = /(?:^|\s)(?:-j|--jobs|--config)|\bCARGO_BUILD_JOBS\b/
+const NAMES_COUNT = /(?:^|\s)(?:-[hqrvV]*j|--jobs|--config)|\bCARGO_BUILD_JOBS\b/
 const RUNS_TESTS = /\bcargo\s+(?:\+\S+\s+)?(?:t|test)(?![\w-])/
 
 /** Whether every heavy part of a command is a Cargo build or test without a job count. */
@@ -114,8 +115,9 @@ export const boundCargo = (command: string, demands: readonly RuleDemand[], k: n
   }
 }
 
-/** The demands of a command left as written, its Cargo ones with the counts `known` outside the line, unless the line itself says anything of that count. */
+/** The demands of a command left as written, its Cargo ones with the counts `known` outside the line, unless the line itself says anything of that count or clears the environment. */
 export const withKnown = (command: string, demands: readonly RuleDemand[], known: KnownCounts): RuleDemand[] => {
+  if (CLEARS_ENV.test(command)) return [...demands]
   const jobs = NAMES_COUNT.test(command) ? undefined : known.jobs
   const threads = NAMES_TEST_THREADS.test(command) ? undefined : known.threads
   return demands.flatMap(d => (isCargoClass(d.cls) ? withCounts([d], jobs, threads) : [d]))
