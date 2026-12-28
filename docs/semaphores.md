@@ -448,6 +448,11 @@ entry in place; a release without names, or of resources it holds no lease on, t
 - A second concurrent command finds no reservation and is admitted normally.
 - A larger demand is admitted under the guard, with the reservation's amounts counted as free to it and removed in the
   same critical section.
+- Refused all the same, the owner goes back in line with the time it had registered at before the reservation, and then the
+  reservation is given back. It stays only when it holds all that is asked for, or when the request leaves out one of its
+  resources (it was made for something else).
+- A build that was held to a job count when it was queued keeps that count at its next try, also once the owner of the PC
+  has left: its entry and its reservation are sized for it.
 
 **Queue**: waiter files gain `amounts`. A waiter without them (0.3) counts as exclusive. Small jobs backfill until a
 waiter ages; then its demand is claimed (A12).

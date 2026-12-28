@@ -68,10 +68,10 @@ export type Hold = {
  * One lease this session holds in lease mode: its directory under `v2/leases`, its record as last written, the commands
  * using it, whether it is kept past them (tool, background job, reservation), and the 0.3 locks it bridges.
  */
-export type LeaseHold = { name: string; who: Who; lease: Lease; refs: number; pinned: boolean; bridges: string[] }
+export type LeaseHold = { name: string; who: Who; lease: Lease; refs: number; pinned: boolean; bridges: string[]; /** A reservation made by the poll: when its owner registered in line, so that it keeps its place if the reservation turns out too small. */ place?: number; /** A reservation: the job count its build was held to when it was queued. */ limit?: number }
 
 /** One owner of this session in line for a set. This record, not the file, says what it waits for and since when. */
-export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; /** When its owner last asked for it. */ askedAt: number; /** Its owner was told that it claims nothing any more. */ lapseTold?: boolean; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number; /** The `wait` call that queued it: only this entry's set is handed to that call. Never written to the file. */ call?: WaitCall }
+export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; /** When its owner last asked for it. */ askedAt: number; /** Its owner was told that it claims nothing any more. */ lapseTold?: boolean; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number; /** Lease mode: the job count the lock held its build to, by which it is sized. Never written to the file. */ limit?: number; /** The `wait` call that queued it: only this entry's set is handed to that call. Never written to the file. */ call?: WaitCall }
 
 /** What a call of the tool that waits is given when its set is granted: the lease (null in mutex mode: its holds are pinned). */
 export type WaitGrant = { hold: LeaseHold | null; /** The owner held it before this grant: it is not given back when the call ends. */ existing: boolean; ledgerOnly: string[]; /** Mutex mode: the holds this grant took (or turned from a reservation). */ taken: Hold[] }

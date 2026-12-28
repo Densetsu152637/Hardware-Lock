@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import type { Amount, Owner, Waiter } from './records'
+import type { Amount, Lease, Owner, Waiter } from './records'
 import { DEFAULT_EXPECTED_MIN, POLL_MS, QUEUE_SCAN, STALE_MS, freedNote, freedPrompt, hasLapsed, lapsedPrompt, ownerKeyOf, queueOf } from './logic'
 import type { Who } from './logic'
 import { agentNameOf, agentRunning } from './agents'
@@ -10,7 +10,7 @@ import { coveringHold, holderOf, legacyHolder, tick } from './judge'
 import { dequeue, dropWaiter, readWaiters, readWaitersSettled, touchWaiter, waiterRecord } from './waiterfs'
 import { setStatus } from './panelive'
 import { dropHold, releaseHold, reservedHolds } from './holds'
-import { dropLease, releaseLease } from './leasehold'
+import { dropLease, dropReservation, releaseLease } from './leasehold'
 import { acquireLease, reservationOf, reserveLease } from './leaseclaim'
 import type { LeaseAsk } from './leaseclaim'
 import { capacitiesFor } from './machine'
@@ -25,7 +25,7 @@ import type { BusySwitch } from './ownerbusy'
 import { acquirePinned, acquireSetNow, busy, claimsByAge, servable } from './acquire-set'
 import type { SetResult } from './acquire-set'
 import { holdKey, serial, waiterSerial } from './state'
-import type { Ctx, Look, Wait, WaitCall } from './state'
+import type { Ctx, LeaseHold, Look, Wait, WaitCall } from './state'
 
 // Waiting in line: queueing an owner, polling for its set, reserving it when it is first and free, and waking the owner.
 
@@ -33,7 +33,7 @@ import type { Ctx, Look, Wait, WaitCall } from './state'
 const RESERVE_GUARD_MS = 4_000
 
 /** What an owner queues for: the set, and the label and reason the others read. */
-export type QueueAsk = { who: Who; ids: string[]; hardware: string; reason: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number; /** The open `wait` call this queueing is for. */ call?: WaitCall }
+export type QueueAsk = { who: Who; ids: string[]; hardware: string; reason: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number; /** Lease mode: the job count its build is held to, by which `amounts` is sized. */ limit?: number; /** The open `wait` call this queueing is for. */ call?: WaitCall }
 
 /** One poll's look at the locks: their layout and time, the waiting list read, the live 0.1.x holder if any, and (lease mode) the owner's switch while it is on. */
 type Round = Look & { all: readonly Waiter[]; legacy: Owner | null; busy: BusySwitch | null }
@@ -56,22 +56,39 @@ const registeredBefore = (ask: QueueAsk): number | undefined => {
   return isSame ? before.registeredAt : undefined
 }
 
+/** The owner's unused reservation when `ask` wants every resource it holds: it was made for the place in line that `ask` now takes over. */
+const reservedBefore = (c: Ctx, ask: QueueAsk): LeaseHold | undefined => {
+  const reserved = reservationOf(c, ask.who)
+  return reserved && Object.keys(reserved.lease.amounts).every(id => ask.ids.includes(id) || id in (ask.amounts ?? {})) ? reserved : undefined
+}
+
+/** Whether `ask` wants more of some resource than `lease` holds. */
+const outgrows = (ask: QueueAsk, lease: Lease): boolean => [...new Set([...ask.ids, ...Object.keys(ask.amounts ?? {})])].some(id => {
+  const n = ask.amounts?.[id] ?? 'all'
+  return n === 'all' ? !lease.exclusive.includes(id) : n > (lease.amounts[id] ?? 0)
+})
+
 /**
  * Puts an owner in line for a set (keeping its place if it is queued already) and starts polling for it. The owner is in
  * this session's line at once; its entry is written behind that (`written`), one write at a time, and a write that is
  * slow or fails is made again by the next poll. While a `wait` call of the owner is open its entry is that call's: a
- * command refused beside it does not replace it.
+ * command refused beside it does not replace it. A reservation the poll had made for the owner and that is too small for
+ * the set goes back once the owner is in line again, with the place the reservation was made for: kept, it would idle and
+ * stand in its owner's own way. A `wait` settles its reservation itself.
  */
 async function queueOwner(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk): Promise<{ written: Promise<void> }> {
   const { who } = ask
   const key = ownerKeyOf(who)
   const isTaken = () => { const open = openCallOf(c.s.waits.get(key)); return open !== undefined && open !== ask.call }
   if (isTaken()) return { written: Promise.resolve() }
-  const registeredAt = c.s.waits.get(key)?.registeredAt ?? registeredBefore(ask) ?? (await registeredOnDisk($, look, key))
+  const place = reservedBefore(c, ask)?.place
+  const registeredAt = c.s.waits.get(key)?.registeredAt ?? place ?? registeredBefore(ask) ?? (await registeredOnDisk($, look, key))
   // Read the line again after the awaits: a queueing of the same owner meanwhile keeps its place.
-  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, askedAt: look.now, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}), ...(ask.jobs !== undefined ? { jobs: ask.jobs } : {}), ...(ask.call ? { call: ask.call } : {}) }
+  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, askedAt: look.now, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}), ...(ask.jobs !== undefined ? { jobs: ask.jobs } : {}), ...(ask.limit !== undefined ? { limit: ask.limit } : {}), ...(ask.call ? { call: ask.call } : {}) }
   if (isTaken()) return { written: Promise.resolve() }
   c.s.waits.set(key, wait)
+  const reserved = ask.call ? undefined : reservedBefore(c, ask)
+  if (reserved && outgrows(ask, reserved.lease)) void dropReservation(c, $, reserved).catch(() => undefined) // left over, it expires
   startPoll(c, $)
   setStatus(c, $)
   return { written: touchWaiter(c, $, look.l, key, wait, look.now).catch(() => undefined) }
@@ -280,7 +297,10 @@ async function pollLeaseWait(c: Ctx, $: EngineInterface, round: Round, key: stri
     want: { kind: 'tool', amounts: wait.amounts ?? {}, exclusive: wait.amounts === undefined, shares: c.cfg.shares },
     // Decided in the step that takes it: once the call is over, or the entry replaced, the lease goes back there.
     abandoned: () => c.s.waits.get(key) !== wait || (call !== undefined && !isOpen(call)),
-    onTaken: got => call?.grant({ hold: got.hold, existing: got.existing, ledgerOnly: got.ledgerOnly, taken: [] }),
+    onTaken: got => {
+      if (call) call.grant({ hold: got.hold, existing: got.existing, ledgerOnly: got.ledgerOnly, taken: [] })
+      else Object.assign(got.hold, { place: wait.registeredAt, limit: wait.limit })
+    },
   }
   const got = call ? await acquireLease(c, $, ask) : await reserveLease(c, $, ask)
   if (!got.ok) { await touchWaiter(c, $, l, key, wait, now); return }

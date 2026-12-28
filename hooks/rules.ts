@@ -34,9 +34,10 @@ const NOOP = /(?:^|\s)(?:--help|--version)(?:\s|$)/i
 const GPU_JOB = ['gpu', 'vram', 'ram']
 /**
  * A Python file that trains, as the script a command runs: `train` in the file's own name. A test of such a script
- * (`test_train.py`, `train_coverage_test.py`) does not train, and `train` inside another word (`constraints.py`) says nothing.
+ * (`test_train.py`, `train_coverage_test.py`) does not train, but `train_test.py` trains and then tests; and `train` as a part
+ * of constrain, restrain or strain (`constraints.py`) says nothing.
  */
-const TRAIN_FILE = String.raw`(?:\S*[\\/])?(?!["']?tests?[_.-])(?![^\s\\/]*[_.-]tests?\.py\b)[^\s\\/]*(?<!s)train[\w-]*\.py\b`
+const TRAIN_FILE = String.raw`(?:\S*[\\/])?(?!["']?tests?[_.-])(?!(?!["']?train[_-]test\.py)[^\s\\/]*[_.-]tests?\.py\b)[^\s\\/]*(?<!(?:con|(?:\b|_)(?:un)?(?:re|over)?)s)train[\w-]*\.py\b`
 
 /**
  * The built-in table: a pattern, the resources a command that matches it needs, and a label. `disk` means the physical

@@ -117,6 +117,11 @@ export function dropLease(c: Ctx, $: EngineInterface, h: LeaseHold): Promise<voi
   return serial(c, () => dropLeaseNow(c, $, h))
 }
 
+/** Gives a reservation back, on the lock chain, unless its owner has used it meanwhile. */
+export function dropReservation(c: Ctx, $: EngineInterface, h: LeaseHold): Promise<void> {
+  return serial(c, async () => { if (h.lease.kind === 'reservation' && h.refs === 0) await dropLeaseNow(c, $, h) })
+}
+
 /** Frees a lease on the lock chain. True when it is gone. Rejects when the lock folder cannot be had. */
 export function releaseLease(c: Ctx, $: EngineInterface, h: LeaseHold): Promise<boolean> {
   return serial(c, () => releaseLeaseNow(c, $, h))

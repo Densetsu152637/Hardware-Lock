@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import { STALE_MS } from './logic'
+import { STALE_MS, ownerKeyOf } from './logic'
 import type { Who } from './logic'
 import type { Lease, LeaseKind } from './records'
 import { agentNameOf } from './agents'
@@ -49,6 +49,12 @@ const toolIdsOf = (c: Ctx, who: Who): string[] => toolLeasesOf(c, who).flatMap(l
 export const reservationOf = (c: Ctx, who: Who): LeaseHold | undefined =>
   [...c.s.leases.values()].find(h => h.lease.kind === 'reservation' && h.refs === 0 && h.who.sessionId === who.sessionId && h.who.agentId === who.agentId)
 
+/** The job count a build of `who` was held to when it was queued: its reservation, or else its place in line, is sized for that. */
+export const queuedLimit = (c: Ctx, who: Who): number | undefined => {
+  const reserved = reservationOf(c, who)
+  return reserved ? reserved.limit : c.s.waits.get(ownerKeyOf(who))?.limit
+}
+
 /** Keeps a lease admitted for `who` in the session. */
 function keep(c: Ctx, $: EngineInterface, who: Who, res: Extract<AdmitResult, { ok: true }>, pinned: boolean): LeaseHold {
   const hold: LeaseHold = { name: res.name, who, lease: res.lease, refs: pinned ? 0 : 1, pinned, bridges: res.bridges.map(b => b.id) }
@@ -70,7 +76,8 @@ async function admitHold(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseK
       kind, shared: ask.shared, minutes: ask.minutes, reserveMs: kind === 'reservation' ? STALE_MS : 0,
     },
   })
-  if (!res.ok) return res
+  // What it would replace was counted free to it: that is no holder in its way.
+  if (!res.ok) return replaces && res.kind === 'refused' ? { ...res, active: res.active.filter(x => x.leaseId !== replaces.lease.leaseId) } : res
   if (replaces) c.s.leases.delete(replaces.lease.leaseId)
   const hold = keep(c, $, ask.who, res, kind !== 'command' && kind !== 'background')
   if (c.generation !== gen) {

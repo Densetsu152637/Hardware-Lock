@@ -38,7 +38,7 @@ export type ToolCallArgs = Parameters<Hook<'tool.call'>>
 export type CallResult = EventResult<'tool.call'>
 
 /** A command to run with its locks: its text, how it runs, its agent, the resource ids it needs, its labels, whether only build rules matched, and (lease mode) its rules' demands. */
-export type LockJob = { command: string; run: RunKind; agentId: unknown; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** Why each disk is counted. */ disks?: string }
+export type LockJob = { command: string; run: RunKind; agentId: unknown; ids: string[]; labels: string; buildOnly: boolean; demands: RuleDemand[]; /** Why each disk is counted. */ disks?: string; /** Lease mode: the job count its build is held to, by which it is sized. */ limit?: number }
 
 /** The longest the permission checks of a changed command (made at once) may hold the hook: past it an answer for the same command that is at most ANSWER_MS old counts, else the command runs unchanged and its result says so. */
 const CHECK_MS = 20
@@ -47,8 +47,8 @@ const ANSWER_MS = 5 * 60_000
 /** Commands whose last answer is kept. */
 const ANSWERS_MAX = 100
 
-/** The call an admitted command runs as: `command` (the text a rewrite gave it, else its own), with its job count bounded to `limited` and below normal priority where that is on and the engine answers the changed text as the command itself (lowpriority.ts); `e` itself when nothing changes. `notes` say when it runs at normal priority or without the bound all the same. */
-export async function callToRun(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], command: string | null, limited: string | null): Promise<{ call: ToolCallArgs[1]; notes: string[] }> {
+/** The call an admitted command runs as: `command` (the text a rewrite gave it, else its own), with its job count bounded to `limited` and below normal priority where that is on and the engine answers the changed text as the command itself (lowpriority.ts); `e` itself when nothing changes. `notes` say when it runs at normal priority or without the bound (`withoutLimit`) all the same. */
+export async function callToRun(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], command: string | null, limited: string | null, withoutLimit = WITHOUT_LIMIT): Promise<{ call: ToolCallArgs[1]; notes: string[] }> {
   if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return { call: e, notes: [] }
   const { tool, ...input } = e
   const asked = command ?? e.command
@@ -70,7 +70,7 @@ export async function callToRun(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
       resolve(t)
     }, () => { timer.cancel(); without('the permission check of its longer text failed') })
   })
-  const missed = [...(low !== 'off' && !run.lowered ? ['at normal priority'] : []), ...(limited !== null && !run.bounded ? [WITHOUT_LIMIT] : [])]
+  const missed = [...(low !== 'off' && !run.lowered ? ['at normal priority'] : []), ...(limited !== null && !run.bounded ? [withoutLimit] : [])]
   const notes = missed.length > 0 ? [`${TAG} This command ran ${missed.join(' and ')}: ${run.why}.`] : []
   if (run.text === e.command) return { call: e, notes }
   return { call: e.tool === 'Bash' ? { ...e, command: run.text } : { ...e, command: run.text }, notes }
@@ -78,6 +78,8 @@ export async function callToRun(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
 
 /** How a result says that a build was not held to the cores the reserve leaves. */
 export const WITHOUT_LIMIT = 'without the job limit for the active owner'
+/** The same while the owner is away: the limit is that of the lease it runs in, or was queued for. */
+export const WITHOUT_LEASE_LIMIT = 'without the job limit its lease was sized for'
 
 /** Why the locks of a command were not had: who holds what, or an error ('busy': not in time; the owner may queue). */
 export type Refusal = { held: HeldView[]; error?: string; /** Lease mode: what each resource waits for, for the queue. */ amounts?: Record<string, Amount>; /** Lease mode: a build's job count that fits now. */ fitsWith?: number; /** Lease mode: the owner's switch is on, and what it means for this job. */ ownerBusy?: string; /** Lease mode: the owner's own leases are in the way (`blocks`: it would wait for itself), and what it is told. */ own?: { blocks: boolean; text: string } }
@@ -103,7 +105,7 @@ export async function refusal(c: Ctx, $: EngineInterface, who: Who, job: LockJob
       const look = { l: await layout(c, $), now: await $.clock.now() }
       // The job count the command's own flags ask for goes with the waiter: the owner's switch bars one above its limit.
       const jobs = leases ? jobsAskedBy(job.demands, mostOf(capacityIn(await capacitiesFor(c, $, look.l, ['cpu']), 'cpu'))) : 0
-      await queueWithin(c, $, look, { who, ids: missing.length > 0 ? missing : [...ids], hardware: labels, reason: job.command.slice(0, REASON_MAX), ...(res.amounts ? { amounts: res.amounts } : {}), ...(jobs > 0 ? { jobs } : {}) }, 0)
+      await queueWithin(c, $, look, { who, ids: missing.length > 0 ? missing : [...ids], hardware: labels, reason: job.command.slice(0, REASON_MAX), ...(res.amounts ? { amounts: res.amounts } : {}), ...(jobs > 0 ? { jobs } : {}), ...(job.limit !== undefined ? { limit: job.limit } : {}) }, 0)
     } catch { /* the refusal stands */ }
   }
   const owner = res.ownerBusy ? ` ${res.ownerBusy}` : ''
