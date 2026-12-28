@@ -114,10 +114,12 @@ export const boundCargo = (command: string, demands: readonly RuleDemand[], k: n
   }
 }
 
-/** The demands of a command left as written, each Cargo one that names no count of its own with those `known` outside the line. */
-export const withKnown = (demands: readonly RuleDemand[], known: KnownCounts): RuleDemand[] => demands.flatMap(d => (isCargoClass(d.cls) && d.jobs
-  ? withCounts([d], d.jobs.ask.kind === 'default' ? known.jobs : undefined, d.jobs.testThreads === 'cores' ? known.threads : undefined)
-  : [d]))
+/** The demands of a command left as written, its Cargo ones with the counts `known` outside the line, unless the line itself says anything of that count. */
+export const withKnown = (command: string, demands: readonly RuleDemand[], known: KnownCounts): RuleDemand[] => {
+  const jobs = NAMES_COUNT.test(command) ? undefined : known.jobs
+  const threads = NAMES_TEST_THREADS.test(command) ? undefined : known.threads
+  return demands.flatMap(d => (isCargoClass(d.cls) ? withCounts([d], jobs, threads) : [d]))
+}
 
 /** A ninja build without a count, held to `k` jobs; null when it may not be changed. */
 export const boundNinja = (command: string, demands: readonly RuleDemand[], k: number, shell: Shell): Bounded | null => {

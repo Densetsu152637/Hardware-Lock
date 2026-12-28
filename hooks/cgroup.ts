@@ -45,8 +45,10 @@ export async function withinContainer($: EngineInterface, host: Memory): Promise
   return { total, used: Math.min(Math.max(own, total - (host.total - host.used), 0), total) }
 }
 
-/** The cores a container's CPU quota allows, at most `cores`; `cores` where there is no quota. Never throws. */
+/** The cores a container's CPU quota (cgroup v2, else v1) allows, at most `cores`; `cores` where there is no quota. Never throws. */
 export async function coresWithin($: EngineInterface, cores: number): Promise<number> {
-  const [quota, period] = ((await readText($, `${V2}/cpu.max`)) ?? '').trim().split(/\s+/).map(Number)
+  const v2 = await readText($, `${V2}/cpu.max`)
+  const texts = v2 !== null ? v2.trim().split(/\s+/) : [await readText($, `${V2}/cpu/cpu.cfs_quota_us`), await readText($, `${V2}/cpu/cpu.cfs_period_us`)]
+  const [quota, period] = texts.map(Number)
   return quota && period && quota > 0 && period > 0 ? Math.min(Math.max(Math.floor(quota / period), 1), cores) : cores
 }

@@ -185,8 +185,8 @@ been learned.
 **Parallelism `j`** comes from the matched build tool's own flag in the command (`-j N`, `--jobs N`, `-jN`,
 `CARGO_BUILD_JOBS=N`, `/m:N`, `--max-workers=N`, `pytest -n N`). Unbounded forms (`make -j`, `ninja -j 0`, `/m` with no
 number, `-n auto`) and counts the shell works out (`-j$(nproc)`) mean all cores; a percentage is that share of them. A count set by variable (`linevars.ts`:
-`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAKEFLAGS`, `GOMAXPROCS`, `DENO_JOBS`) counts when it stands in front of the command or was
-exported before it, and each command of a line is sized; cargo's `-j -N` means `cores − N`. Otherwise, with `adjustJobs` on, `j` is the largest
+`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAKEFLAGS`, `GOMAXPROCS`, `DENO_JOBS`) counts when it certainly is in force: in front of the command, or
+exported before it once and outside any block or subshell; a flag wins, also one that cannot be read (every core); and each command of a line is sized; cargo's `-j -N` means `cores − N`. Otherwise, with `adjustJobs` on, `j` is the largest
 value in `[max(2, cores/4), cores]` that fits. Otherwise it is the tool's default (cargo, ninja, dotnet, msbuild, gradle:
 all cores; make: 1). `cargo test` also runs test threads equal to cores, so its cpu demand is
 `max(j, --test-threads or cores)`.
@@ -281,7 +281,8 @@ active: its use would otherwise be booked to the leases left.
 - **Solo interval**: exactly one live lease had demand on the resource for the whole interval, and no live 0.3 lock is on
   it. The lease records `measured − baseline` as a full sample. For memory, the baseline is the reading taken at its
   admission. For a load it is at least the idle floor (0.5.3): what others used with no lease active, falling at once to a lower idle reading and capped at
-  the measured use, so load that was there before the job is not taught as the job's.
+  the measured use. That gives the least the job can have used; without the floor, the most, since the others may have stopped. A run moves only a
+  factor outside these two, to the nearer one, so load that was there before the job neither raises an estimate nor hides the job's own.
 - **Shared interval**: if `measured − baseline > 1.1 × Σ estimates`, each participant records a **raise-only** sample
   `estimate × (measured − baseline) / Σ estimates`. Otherwise it records nothing. Shared intervals can raise estimates
   but never lower them.

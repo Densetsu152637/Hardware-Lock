@@ -48,14 +48,21 @@ const OPEN = String.raw`(?:=?[$%\x60]|\s|$)`
 const cargoJobs = (s: string): JobsAsk => firstOf(s, [
   [/(?:^|\s)(?:-j|--jobs)(?:=|\s+)?-(\d+)(?=\s|$)/, m => { const n = positive(m[1]); return n === undefined ? undefined : { kind: 'minus', n } }],
   [/(?:^|\s)(?:-j(?:=|\s*)|--jobs(?:=|\s+))(\d+)(?=\s|$)/, given],
-  [/\bCARGO_BUILD_JOBS\s*=\s*['"]?(\d+)/, given],
+  // A count that cannot be read here still wins over the variable, and so does --config.
+  [/(?:^|\s)(?:-j|--jobs)/, ALL],
+  [/\bCARGO_BUILD_JOBS\s*=\s*['"]?(\d+)(?!.*\s--config)/, given],
 ])
+
+/** make's short options that take no argument, which may stand before a `j`: the `j` of `-Cobj2` is part of a folder. */
+const SHORT = '[bBdehikLmnpqrRsStvw]'
 
 /** make: `-j N`, `-jN`, `-kjN`, `--jobs=N`, else the same in MAKEFLAGS; a bare `-j` or `--jobs`, or a count the shell works out, means no limit. */
 const makeJobs = (s: string): JobsAsk => firstOf(s, [
-  [/(?:^|\s)(?:-[a-ik-zA-Z]*j\s*|--jobs(?:=|\s+))(\d+)(?=\s|$)/, given],
-  [new RegExp(String.raw`(?:^|\s)(?:-[a-ik-zA-Z]*j|--jobs)${OPEN}`), ALL],
-  [/\bMAKEFLAGS=(?:-?[a-ik-zA-Z]*j|--jobs=)(\d+)/, given],
+  [new RegExp(String.raw`(?:^|\s)(?:-${SHORT}*j\s*|--jobs(?:=|\s+))(\d+)(?=\s|$)`), given],
+  [new RegExp(String.raw`(?:^|\s)(?:-${SHORT}*j|--jobs)${OPEN}`), ALL],
+  // The spaces of a quoted value are read as `_`.
+  [new RegExp(String.raw`\bMAKEFLAGS=(?:\S*_)?(?:-?${SHORT}*j_?|--jobs[=_])(\d+)(?=_|\s|$)`), given],
+  [new RegExp(String.raw`\bMAKEFLAGS=(?:\S*_)?(?:-?${SHORT}*j|--jobs)(?=_|\s|$)`), ALL],
 ])
 
 /** ninja: `-j N`; `-j 0` means no limit. */
@@ -93,7 +100,7 @@ const pytestJobs = (s: string): JobsAsk => firstOf(s, [
 ])
 
 /** go test: `-p N`, else GOMAXPROCS. */
-const goJobs = (s: string): JobsAsk => firstOf(s, [[/(?:^|\s)-p(?:=|\s+)(\d+)(?=\s|$)/, given], [/\bGOMAXPROCS=(\d+)/, given]])
+const goJobs = (s: string): JobsAsk => firstOf(s, [[/(?:^|\s)-p(?:=|\s+)(\d+)(?=\s|$)/, given], [/(?:^|\s)-p(?=[=\s])/, ALL], [/\bGOMAXPROCS=(\d+)/, given]])
 
 /**
  * node --test: `--test-concurrency=N`; `--test-isolation=none` runs every file in the one process. Node ignores a flag
@@ -141,7 +148,7 @@ export const jobsOf = (tool: JobsTool, segment: string): JobsAsk => {
 
 /** cargo test's `--test-threads N` (after `--`), else RUST_TEST_THREADS, or undefined when neither is given: it then runs as many test threads as cores. */
 export const testThreadsOf = (segment: string): number | undefined =>
-  positive(/--test-threads(?:=|\s+)(\d+)/.exec(segment)?.[1]) ?? positive(/\bRUST_TEST_THREADS=(\d+)/.exec(segment)?.[1])
+  positive((segment.includes('--test-threads') ? /--test-threads(?:=|\s+)(\d+)/ : /\bRUST_TEST_THREADS=(\d+)/).exec(segment)?.[1])
 
 /**
  * The parallelism an ask comes to on a machine with `cores` cores: a given number as it is, every core, every core but N

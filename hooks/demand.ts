@@ -81,6 +81,13 @@ export const CARGO_TEST_CLASS = 'cargo test run'
 /** Whether a class is Cargo's: a build, or a test run. */
 export const isCargoClass = (cls: string): boolean => cls === 'cargo' || cls === CARGO_TEST_CLASS
 
+/** Whether the jobs of a class (`+` joins those of one line) book another share of a solid-state disk: the built-in ones, not a user rule's own demand. */
+export const booksSolid = (cls: string): boolean => cls.split('+').some(c => {
+  const key = isCargoClass(c) ? 'cargo' : c
+  const term = Object.hasOwn(PRIORS, key) ? PRIORS[key]?.terms.disk : undefined
+  return term?.kind === 'fixed' && term.solid !== undefined
+})
+
 /** The class of each built-in rule label. */
 const CLASS_OF_LABEL: Readonly<Record<string, string>> = {
   'cargo bench': 'benchmark', benchmark: 'benchmark', hyperfine: 'benchmark', 'cargo criterion': 'benchmark', 'vitest bench': 'benchmark',

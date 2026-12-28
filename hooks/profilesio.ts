@@ -7,7 +7,7 @@ import { holderOf } from './judge'
 import type { V2 } from './ledgerguard'
 import { scanLeases } from './leasefs'
 import { BRIDGE_SESSION } from './bridge'
-import { kindOfId } from './demand'
+import { booksSolid, kindOfId } from './demand'
 import type { Kind } from './demand'
 import { usedIn } from './samples'
 import { readSamples } from './sampler'
@@ -96,14 +96,18 @@ export async function attributeLeases(c: Ctx, $: EngineInterface, v: V2): Promis
       // An external holder's memory is in every baseline taken after it began: it is no share of this lease's use. Its load
       // is in none, so there it is one of those that share the interval.
       const on = scan.active.filter(e => id in e.lease.amounts && !(isMemory && e.lease.kind === 'external'))
-      // A load's own baseline only shows use beyond the grants: what others used before the lease is in the idle floor.
-      const baseline = isMemory ? h.lease.baselines?.[id] ?? s.baseline[id] ?? 0 : Math.max(s.baseline[id] ?? 0, s.floor?.[id] ?? 0)
+      // A load's own baseline only shows use beyond the grants, and the idle floor what others used before the lease, which
+      // may have ended since: the least the lease can have used, and the most.
+      const beyond = s.baseline[id] ?? 0
+      const baseline = isMemory ? h.lease.baselines?.[id] ?? beyond : Math.max(beyond, s.floor?.[id] ?? 0)
       const solo = on.length === 1 && on[0]?.lease.leaseId === h.lease.leaseId && on.every(e => e.lease.acquiredAt <= prevAt) && !(await oldLockOn(c, $, v, id, s.at))
-      const got = attribute({ measured, baseline, estimate, sumEstimates: on.reduce((sum, e) => sum + (e.lease.amounts[id] ?? 0), 0), solo })
+      const interval = { measured, estimate, sumEstimates: on.reduce((sum, e) => sum + (e.lease.amounts[id] ?? 0), 0), solo }
+      const got = attribute({ ...interval, baseline })
       if (!got) continue
+      const most = isMemory ? undefined : attribute({ ...interval, baseline: beyond })?.value ?? got.value
       if (solo && h.lease.kind === 'tool' && got.value > estimate) c.s.overruns.set(h.lease.leaseId, `measured ${Math.round(got.value)} exceeds your share ${estimate} of ${id}; release the lease and acquire a larger one`)
       const tr = t.tracks[id] ?? { values: [], raiseOnly: [] }
-      t.tracks[id] = { values: [...tr.values, got.value], raiseOnly: [...tr.raiseOnly, got.raiseOnly] }
+      t.tracks[id] = { values: [...tr.values, got.value], raiseOnly: [...tr.raiseOnly, got.raiseOnly], ...(most !== undefined ? { upper: [...(tr.upper ?? []), most] } : {}) }
       const share = s.derived.readShare?.[id]
       if (solo && share !== undefined) t.readShares[id] = [...(t.readShares[id] ?? []), share]
     }
@@ -121,7 +125,7 @@ export const runsOf = (c: Ctx, h: LeaseHold): Run[] => {
   return Object.entries(t.tracks).flatMap(([id, tr]) => {
     const shares = t.readShares[id] ?? []
     const share = shares.length > 0 ? shares.reduce((a, b) => a + b, 0) / shares.length : undefined
-    const got = runOf(cls, id, tr, h.lease.priors?.[id] ?? h.lease.amounts[id], share, isSolid(c.s.disks.find(d => d.id === id)))
+    const got = runOf(cls, id, tr, h.lease.priors?.[id] ?? h.lease.amounts[id], share, booksSolid(cls) && isSolid(c.s.disks.find(d => d.id === id)))
     return got ? [got] : []
   })
 }

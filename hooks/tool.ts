@@ -42,7 +42,7 @@ async function wanted(c: Ctx, $: EngineInterface, input: ToolInput): Promise<{ i
   const l = await layout(c, $)
   const cwd = await sessionCwd(c, $)
   const named = strings(input.resources)
-  const isExact = input.amounts !== null && typeof input.amounts === 'object' && Object.keys(input.amounts).length > 0
+  const isExact = c.cfg.lockModel === 'leases' && input.amounts !== null && typeof input.amounts === 'object' && Object.keys(input.amounts).length > 0
   const tokens = named.length > 0 || isExact ? named : typeof input.hardware === 'string' && input.hardware.trim() ? legacyResources(input.hardware) : []
   return resolveResources(tokens, c.s.disks, cwd, l.isWindows)
 }

@@ -1,4 +1,4 @@
-import { amountsAt, defaultJobs, kindOfId, maxAmount, shareOf } from './demand'
+import { amountsAt, booksSolid, defaultJobs, kindOfId, maxAmount, shareOf } from './demand'
 import type { Kind, RuleDemand, Shares } from './demand'
 import { capacityIn, gpuId, mostOf, vramId } from './capacity'
 import type { Capacity } from './capacity'
@@ -61,7 +61,7 @@ export const wholeLoads = (amounts: Readonly<Record<string, Amount>>, caps: Read
 const scaled = (r: Request, cls: string, caps: Readonly<Record<string, Capacity>>, profiles: Profiles | undefined): Request => {
   if (!profiles) return { ...r, priors: r.amounts }
   const amounts = Object.fromEntries(Object.entries(r.amounts).map(([id, n]) =>
-    [id, r.exclusive.includes(id) ? n : Math.min(Math.max(Math.ceil(n * factorOf(profiles, cls, id, capacityIn(caps, id).solid)), 1), mostOf(capacityIn(caps, id)))]))
+    [id, r.exclusive.includes(id) ? n : Math.min(Math.max(Math.ceil(n * factorOf(profiles, cls, id, capacityIn(caps, id).solid && booksSolid(cls))), 1), mostOf(capacityIn(caps, id)))]))
   return { ...r, amounts, priors: r.amounts }
 }
 

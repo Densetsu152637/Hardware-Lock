@@ -95,7 +95,7 @@ export const p90 = (xs: readonly number[]): number => {
 }
 
 /** A lease's samples on one resource: values, and whether each was raise-only (from a shared interval). */
-export type Track = { values: number[]; raiseOnly: boolean[] }
+export type Track = { values: number[]; raiseOnly: boolean[]; /** A load: the same samples with only the use beyond the grants taken out. */ upper?: number[] }
 
 /**
  * One interval's attribution to a lease on one resource: solo (the only lease on it the whole interval, no 0.3 lock), a
@@ -110,7 +110,7 @@ export const attribute = (a: { measured: number; baseline: number; estimate: num
 }
 
 /** What a run teaches one profile entry: the run's factor over its prior, and whether only raise-only samples gave it. */
-export type Run = { key: string; factor: number; raiseOnly: boolean; readShare?: number }
+export type Run = { key: string; factor: number; raiseOnly: boolean; readShare?: number; /** A load: the most the run can have used, where `factor` is the least; what others used is known only to lie between. */ upper?: number }
 
 /**
  * The run of a lease on one resource at release: the peak (RAM) or p90 of its samples over its prior; null with fewer
@@ -118,15 +118,19 @@ export type Run = { key: string; factor: number; raiseOnly: boolean; readShare?:
  */
 export const runOf = (cls: string, id: string, t: Track, prior: number | undefined, readShare?: number, solid = false): Run | null => {
   if (t.values.length < MIN_SAMPLES || !prior || prior <= 0) return null
-  const value = learnsPeak(id) ? Math.max(...t.values) : p90(t.values)
-  return { key: profileKey(cls, id, solid), factor: value / prior, raiseOnly: t.raiseOnly.every(Boolean), ...(readShare !== undefined ? { readShare } : {}) }
+  const valueOf = (xs: readonly number[]) => (learnsPeak(id) ? Math.max(...xs) : p90(xs))
+  return { key: profileKey(cls, id, solid), factor: valueOf(t.values) / prior, raiseOnly: t.raiseOnly.every(Boolean), ...(t.upper ? { upper: valueOf(t.upper) / prior } : {}), ...(readShare !== undefined ? { readShare } : {}) }
 }
 
-/** The store after one run: the entry's factor moved by EWMA (a raise-only run never lowers it), bounded to MAX_ENTRIES. */
+/**
+ * The store after one run: the entry's factor moved by EWMA (a raise-only run never lowers it), bounded to MAX_ENTRIES. A
+ * run known only within bounds moves a factor (or the prior's 1) that lies outside them, to the nearer one.
+ */
 export const learned = (p: Profiles, run: Run, now: number): Profiles => {
   const was = p.entries[run.key]
   if (was && run.raiseOnly && run.factor <= was.f) return p
-  const f = was ? was.f + PROFILE_ALPHA * (run.factor - was.f) : run.factor
+  const to = run.raiseOnly || run.upper === undefined ? run.factor : Math.max(Math.min(was?.f ?? 1, run.upper), run.factor)
+  const f = was ? was.f + PROFILE_ALPHA * (to - was.f) : to
   const r = run.readShare === undefined ? was?.r : was?.r === undefined ? run.readShare : was.r + PROFILE_ALPHA * (run.readShare - was.r)
   const entry: Entry = { f, n: (was?.n ?? 0) + 1, at: now, ...(r !== undefined ? { r } : {}) }
   const all = Object.entries({ ...p.entries, [run.key]: entry }).sort((a, b) => b[1].at - a[1].at).slice(0, MAX_ENTRIES)

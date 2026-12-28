@@ -141,7 +141,7 @@ async function asConfigured(c: Ctx, $: EngineInterface, job: LockJob): Promise<R
   const cpu = capacityIn(await capacitiesFor(c, $, l, job.ids), 'cpu')
   if (cpu.mutex) return job.demands
   const known = await cargoCounts($, runFolders(job.command, await sessionCwd(c, $), l.isWindows), l.isWindows, mostOf(cpu))
-  return 'unread' in known ? job.demands : withKnown(job.demands, known)
+  return 'unread' in known ? job.demands : withKnown(job.command, job.demands, known)
 }
 
 /** Says when a command uses more cores than the tool lease it runs in holds, which nobody else's admission then sees. */
