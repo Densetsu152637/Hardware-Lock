@@ -44,15 +44,38 @@ test('A12: one session streaming background builds gets no exemption: an aged wa
   expect(leasesOn(w)).toHaveLength(1)
 })
 
-test('F7: an owner holding a tool lease on a resource is exempt from an aged claim there, and only there', LEASES, async ($, on) => {
+test('F7: an owner whose tool lease an aged waiter waits for is exempt from its whole claim', LEASES, async ($, on) => {
   shell(on)
   const w = await rig($, on)
   machineIs(w, 16, 32_768, 2_048)
   expect((await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'tool' })).acquired).toBe(true)
   weightedWaiter(w, 'big', w.clock.now() - 6 * MIN, { cpu: 16, ram: 'all' })
   expect((await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'more', agentId: '' })).acquired).toBe(true)
-  const ram = await lock($, { action: 'acquire', amounts: { ram: 1_024 }, reason: 'ram' })
-  expect(ram.acquired).toBe(false)
+  // big cannot run before this owner lets its cores go. Refused the ram its job needs it never would: each waited for the other.
+  expect((await lock($, { action: 'acquire', amounts: { ram: 1_024 }, reason: 'ram' })).acquired).toBe(true)
+})
+
+test('F7: an owner that keeps a background job an aged waiter waits for still gets what else it needs', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  expect((await bash($, 'cargo build -j 2', 'Bash', BG)).deny).toBeUndefined()
+  // big came after the job: it waits until this owner releases that lease, which it does once its work with the job is done.
+  await w.clock.advance(7 * MIN)
+  weightedWaiter(w, 'big', w.clock.now() - 6 * MIN, { cpu: 16 })
+  const next = await bashLater($, w, 'cargo build -j 2')
+  expect(next.deny).toBeUndefined()
+})
+
+test('F7: an owner whose tool lease is not in an aged waiter\'s way is held back by all of its claim', LEASES, async ($, on) => {
+  shell(on)
+  const w = await rig($, on)
+  machineIs(w, 16, 32_768, 2_048)
+  expect((await lock($, { action: 'acquire', resources: ['device'], reason: 'tool' })).acquired).toBe(true)
+  leaseAs(w, 'holder', { cpu: 2 })
+  weightedWaiter(w, 'big', w.clock.now() - 6 * MIN, { cpu: 16, ram: 'all' })
+  expect((await lock($, { action: 'acquire', amounts: { cpu: 2 }, reason: 'more' })).acquired).toBe(false)
+  expect((await lock($, { action: 'acquire', amounts: { ram: 1_024 }, reason: 'ram' })).acquired).toBe(false)
 })
 
 test('a held lease does not grow, so a small one is no way past an aged waiter', LEASES, async ($, on) => {

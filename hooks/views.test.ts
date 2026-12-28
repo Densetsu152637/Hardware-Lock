@@ -26,9 +26,9 @@ test('contract 3: status carries the largest holder and every holder with its am
 test('contract 7: the tool input schema changes only additively', () => {
   const props = Object.keys(TOOL_SCHEMA.properties)
   expect(props.slice(0, 6)).toEqual(['action', 'resources', 'hardware', 'reason', 'expectedMinutes', 'shareWithSubagents'])
-  expect(props.slice(6)).toEqual(['amounts', 'exclusive'])
+  expect(props.slice(6)).toEqual(['amounts', 'exclusive', 'maxWaitMinutes'])
   expect(TOOL_SCHEMA.required).toEqual(['action'])
-  expect(TOOL_SCHEMA.properties.action.enum).toEqual(['acquire', 'release', 'status'])
+  expect(TOOL_SCHEMA.properties.action.enum).toEqual(['acquire', 'peek', 'wait', 'release', 'status'])
 })
 
 test('/hwlock status shows granted of capacity, holders with amounts, and resources judged on the ledger alone', LEASES, async ($, on) => {

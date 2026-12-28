@@ -123,6 +123,22 @@ async function inTenure(c: Ctx, $: EngineInterface, v: V2, t: Tenure, ask: StepA
 }
 
 /**
+ * A peek's step: the leases as they stand (nothing reclaimed, no guard, no bridge) put to the same `decide`. A grant is
+ * answered with the lease that would be committed, which has no name: nothing is written. Never throws.
+ */
+export async function lookStep(c: Ctx, $: EngineInterface, v: V2, ask: Pick<StepAsk, 'info' | 'replaces'>, decide: Decide): Promise<StepResult> {
+  const scan = await scanLeases(c, $, v, await $.clock.now(), false)
+  if (scan.kind === 'failed') return { ok: false, kind: 'busy', why: 'the leases could not be listed' }
+  if (scan.busy) return { ok: false, kind: 'busy', why: 'a lease record could not be read' }
+  const others = scan.active.filter(e => e.name !== ask.replaces)
+  const now = await $.clock.now()
+  const decided = decide(others.map(e => e.lease), now)
+  if (decided.ok) return { ok: true, name: '', lease: leaseOf(ask.info, decided.grant, now), active: others, bridges: [] }
+  if ('stale' in decided) return { ok: false, kind: 'busy', why: STALE_READING }
+  return { ok: false, kind: 'refused', short: decided.short, active: scan.active }
+}
+
+/**
  * Runs one admission's serial step: takes the guard by `ask.deadline`, scans the leases (reclaiming dead ones), asks
  * `decide` (pure, given the time of the decision) with every active lease but the one `ask.replaces`, commits the grant as a new lease, and confirms the
  * guard is still this tenure's (else the lease is withdrawn). Releases the guard. Never throws.

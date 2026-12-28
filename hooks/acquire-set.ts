@@ -10,7 +10,7 @@ import { coveringHold, holderOf, legacyHolder, sameOwner, tick } from './judge'
 import { tryAcquire } from './take'
 import type { TakeInfo } from './take'
 import { readWaitersSettled } from './waiterfs'
-import { claimHolds, ensureHeartbeat, giveBack } from './holds'
+import { claimHolds, dropHoldNow, ensureHeartbeat, giveBack, reservedHolds } from './holds'
 import type { Claim, RunKind } from './holds'
 import { WAITERS_UNREADABLE, holdKey, serial } from './state'
 import type { Ctx, Hold, Look } from './state'
@@ -19,14 +19,14 @@ import type { Ctx, Hold, Look } from './state'
 
 /** Nothing was taken: who holds what was wanted, or why it could not be taken ('busy': not in time; the owner may queue). */
 export type Refused = { ok: false; held: HeldView[]; error?: string }
-/** A set take: every id taken (those newly taken; ones already held are not listed), or refused. */
+/** A set take: every id taken (those newly taken, or turned from a reservation by the tool; ones already held are not listed), or refused. */
 export type SetResult = { ok: true; taken: string[] } | Refused
 
 /** The refusal of a take that could not run in time. */
 export const busy = (): Refused => ({ ok: false, held: [], error: 'busy' })
 
 /** What a take writes in the owner records (label, reason, expected minutes, shared with subagents), and whether its caller gave up. */
-export type AcquireInfo = TakeInfo & { /** The caller gave up: what was taken is given back. */ abandoned?: () => boolean }
+export type AcquireInfo = TakeInfo & { /** The caller gave up: what was taken is given back. */ abandoned?: () => boolean; /** A peek: look at every resource, take none, clean up nothing. */ look?: boolean }
 
 /**
  * A waiter queued for AGING_MS keeps its place on all its resources even while it cannot run yet, so jobs that overlap
@@ -81,11 +81,11 @@ export async function acquireSetNow(c: Ctx, $: EngineInterface, who: Who, ids: r
   const l = await layout(c, $)
   const t0 = await $.clock.now()
   tick(c, t0)
-  await sweepTombs($, l, t0)
+  if (!info.look) await sweepTombs($, l, t0)
   const wanted = sortIds(ids)
   const legacy = await legacyHolder(c, $, l)
   if (legacy) return { ok: false, held: wanted.map(resource => ({ resource, holder: legacy })) }
-  const list = await readWaitersSettled($, l, t0)
+  const list = await readWaitersSettled($, l, t0, !info.look)
   if (list.kind === 'failed') return { ok: false, held: [], error: WAITERS_UNREADABLE }
   const line: Line = { look: { l, now: t0 }, waiters: list.waiters, who }
   const taken: Hold[] = []
@@ -98,8 +98,8 @@ export async function acquireSetNow(c: Ctx, $: EngineInterface, who: Who, ids: r
     if (!own && coveringHold(c, who, id)) continue
     const rl = resLayout(l, id)
     const head = own ? undefined : await nextInLine(c, $, line, id)
-    if (held.length > 0 || error || head) {
-      // Failing, or not first in line: only look, so the answer names every holder.
+    if (info.look || held.length > 0 || error || head) {
+      // A peek, failing, or not first in line: only look, so the answer names every holder.
       const holder = holderOf(c, await snapshot($, rl), await $.clock.now())
       if (holder && !sameOwner(holder, who)) held.push({ resource: id, holder })
       else if (head) held.push({ resource: id, holder: null, queuedFor: head })
@@ -125,16 +125,43 @@ export async function acquireSetNow(c: Ctx, $: EngineInterface, who: Who, ids: r
   return { ok: true, taken: taken.map(h => h.id) }
 }
 
-/** Takes a set with the tool, on the chain, and pins what the owner holds of it there, so nothing frees it in between. Rejects as acquireSetNow. */
-export function acquirePinned(c: Ctx, $: EngineInterface, who: Who, ids: readonly string[], info: AcquireInfo): Promise<SetResult> {
+/** What a take with the tool is told besides: `onTaken` is handed the holds it took (or turned from the owner's reservation) in the same step. */
+export type PinInfo = AcquireInfo & { onTaken?: (taken: Hold[]) => void }
+
+/**
+ * Takes a set with the tool, on the chain, and pins what the owner holds of it there, so nothing frees it in between. A
+ * caller that gave up meanwhile gets nothing: what was taken goes back in the same step, before anything else of this
+ * owner can count on it. Rejects as acquireSetNow.
+ */
+export function acquirePinned(c: Ctx, $: EngineInterface, who: Who, ids: readonly string[], info: PinInfo): Promise<SetResult> {
+  return serial(c, () => acquirePinnedNow(c, $, who, ids, info))
+}
+
+/** {@link acquirePinned}, on the chain already. */
+async function acquirePinnedNow(c: Ctx, $: EngineInterface, who: Who, ids: readonly string[], info: PinInfo): Promise<SetResult> {
+  const res = await acquireSetNow(c, $, who, ids, info)
+  if (!res.ok) return res
+  const own = ids.flatMap(id => c.s.holds.get(holdKey(who, id)) ?? [])
+  if (info.abandoned?.()) {
+    for (const h of own.filter(x => res.taken.includes(x.id))) await dropHoldNow(c, $, h)
+    return busy()
+  }
+  const taken = own.filter(h => res.taken.includes(h.id) || h.reservedUntil > 0)
+  for (const h of own) { h.pinned = true; h.reservedUntil = 0; h.shared = h.shared || info.shared }
+  info.onTaken?.(taken)
+  return { ok: true, taken: taken.map(h => h.id) }
+}
+
+/**
+ * Settles what the poll reserved for the owner of a `wait` that is in line, in one step on the lock chain: when it has
+ * all of `ids`, they become the wait's (handed over with `onTaken`); whatever is reserved besides goes back, because it
+ * would be held while waiting.
+ */
+export function settleReserved(c: Ctx, $: EngineInterface, who: Who, ids: readonly string[], info: PinInfo): Promise<void> {
   return serial(c, async () => {
-    const res = await acquireSetNow(c, $, who, ids, info)
-    if (!res.ok) return res
-    for (const id of ids) {
-      const h = coveringHold(c, who, id)
-      if (h && h.who.agentId === who.agentId) { h.pinned = true; h.reservedUntil = 0; h.shared = h.shared || info.shared }
-    }
-    return res
+    if (reservedHolds(c, who).length === 0) return
+    if (!info.abandoned?.() && ids.every(id => c.s.holds.has(holdKey(who, id)))) await acquirePinnedNow(c, $, who, ids, info)
+    for (const h of reservedHolds(c, who)) await dropHoldNow(c, $, h)
   })
 }
 

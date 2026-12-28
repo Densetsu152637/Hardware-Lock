@@ -87,7 +87,7 @@ test('no starvation: a job queued for more cores than are left is served with th
   inputWas(w, 6 * MIN)
   const other = leaseAs(w, 'other', { cpu: 10 })
   expect((await lock($, cpu(24))).queued).toBe(true)
-  expect(waiterFile(w, SID)?.amounts).toEqual({ cpu: 24 })
+  expect(waiterFile(w, SID)?.amounts).toEqual({ cpu: 'all' })
   inputWas(w, 0)
   for (const k of [...w.files.keys(), ...w.dirs.keys()]) if (k.includes(other)) { w.files.delete(k); w.dirs.delete(k) }
   await w.clock.advance(60_000)

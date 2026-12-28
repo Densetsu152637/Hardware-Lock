@@ -14,7 +14,7 @@ export const OWNER_ACTIVE_DEFAULTS: Readonly<OwnerActiveConfig> = { on: true, mi
 
 /** `inputAt` of a sample that asked and got no answer: this system does not say, which counts as not active. */
 export const INPUT_UNKNOWN = 0
-/** A samples file without the field (a session before 0.5.0 wrote it) is measured again at most this often to learn it. */
+/** A samples file without the field (a session before 0.5.1 wrote it) is measured again at most this often to learn it. */
 export const INPUT_EVERY_MS = 60_000
 
 const MINUTE_MS = 60_000

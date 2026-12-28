@@ -1,6 +1,6 @@
 import type { EngineInterface, EventResult, Hook } from 'claude-code'
 
-import { TAG, denyHeld } from './logic'
+import { OR_WAIT, TAG, denyHeld } from './logic'
 import type { HeldView, Who } from './logic'
 import type { Amount } from './records'
 import { sortIds } from './resources'
@@ -10,7 +10,7 @@ import { layout } from './lockfs'
 import { coveringHold } from './judge'
 import { loadCheck } from './probes'
 import type { RunKind } from './holds'
-import { leaveQueueFor, queueWithin } from './waiting'
+import { leaveQueueIfAsking, queueWithin } from './waiting'
 import { jobsAskedBy } from './busygate'
 import { capacityIn, mostOf } from './capacity'
 import { capacitiesFor } from './machine'
@@ -96,8 +96,8 @@ export async function refusal(c: Ctx, $: EngineInterface, who: Who, job: LockJob
   const blocked = res.own?.blocks === true
   const missing = leases ? [...ids] : sortIds(ids.filter(id => !coveringHold(c, who, id)))
   if (blocked) {
-    // An entry from an earlier try would wait for this owner's own release as well.
-    try { await leaveQueueFor(c, $, { l: await layout(c, $), now: await $.clock.now() }, who, ids) } catch { /* the refusal stands */ }
+    // An entry from an earlier try for the same would wait for this owner's own release as well.
+    try { if (res.amounts) await leaveQueueIfAsking(c, $, { l: await layout(c, $), now: await $.clock.now() }, who, res.amounts) } catch { /* the refusal stands */ }
   } else if (!ownMain) {
     try {
       const look = { l: await layout(c, $), now: await $.clock.now() }
@@ -107,7 +107,7 @@ export async function refusal(c: Ctx, $: EngineInterface, who: Who, job: LockJob
     } catch { /* the refusal stands */ }
   }
   const owner = res.ownerBusy ? ` ${res.ownerBusy}` : ''
-  const queued = agent ? 'You are queued: do other ready work and retry this command later (hardware_lock status shows the queue).' : 'This session is queued for it (hardware_lock status shows the queue): do other ready work and retry the command later; do not run it another way.'
+  const queued = `${agent ? 'You are queued: do other ready work and retry this command later (hardware_lock status shows the queue).' : 'This session is queued for it (hardware_lock status shows the queue): do other ready work and retry the command later; do not run it another way.'} ${OR_WAIT}`
   if (res.error === 'waiting for a reading') return `${TAG} This command needs ${ids.join(', ')}, and the memory reading the admission needs could not be had in time (waiting for a reading). ${queued}${owner}`
   if (res.error === 'busy') return `${TAG} The hardware lock was busy and could not be checked in time for this command (it needs ${ids.join(', ')}).${job.disks ? ` Disks counted: ${job.disks}.` : ''} ${queued}${owner}`
   const fitting = res.fitsWith !== undefined && countFlag(job.demands, res.fitsWith) !== undefined ? ` A job count of ${res.fitsWith} (for example ${countFlag(job.demands, res.fitsWith)}) fits now; running with it is your choice.` : ''

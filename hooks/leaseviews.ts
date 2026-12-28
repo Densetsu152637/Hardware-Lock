@@ -34,7 +34,7 @@ export const ownText = (share: OwnShare, kept: readonly Lease[], ids: readonly s
   const held = amountsText(Object.fromEntries(Object.entries(sum).filter(([id]) => ids.includes(id))))
   const how = share === 'blocks'
     ? ` What you hold yourself (${held}) is in its way, so this is not queued: it would wait for your own release. Release what you hold (action "release") once no command of yours runs in it, then ask for it again.`
-    : ` What you hold yourself (${held}) counts against it too: release it (action "release") if nothing of yours needs it any more.`
+    : ` What you hold yourself (${held}) counts against it too: release it (action "release", resources ${JSON.stringify(Object.keys(sum).filter(id => ids.includes(id)).sort())}) if nothing of yours needs it any more; your place in line stays.`
   return how + backgroundText(kept)
 }
 

@@ -102,6 +102,21 @@ async function releaseLeaseNow(c: Ctx, $: EngineInterface, h: LeaseHold): Promis
   return true
 }
 
+/**
+ * Gives back a lease its caller never came to know, on the chain already: one a command uses goes with that command, and
+ * one that cannot be removed now becomes a reservation that has expired, so the heartbeat removes it. Never throws.
+ */
+export async function dropLeaseNow(c: Ctx, $: EngineInterface, h: LeaseHold): Promise<void> {
+  if (h.refs > 0) { h.pinned = false; return }
+  await releaseLeaseNow(c, $, h).catch(() => false)
+  if (c.s.leases.get(h.lease.leaseId) === h) h.lease = { ...h.lease, kind: 'reservation', reservedUntil: 0 }
+}
+
+/** As {@link dropLeaseNow}, on the lock chain. */
+export function dropLease(c: Ctx, $: EngineInterface, h: LeaseHold): Promise<void> {
+  return serial(c, () => dropLeaseNow(c, $, h))
+}
+
 /** Frees a lease on the lock chain. True when it is gone. Rejects when the lock folder cannot be had. */
 export function releaseLease(c: Ctx, $: EngineInterface, h: LeaseHold): Promise<boolean> {
   return serial(c, () => releaseLeaseNow(c, $, h))

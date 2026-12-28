@@ -205,7 +205,7 @@ These are user decisions, overridable with the `defaultShares` userConfig option
    admissions are refused rather than admitted into memory the holder took.
 2. The sampler compares attributable use against the share. On an overrun, the holder's next tool answer and the status
    note "measured X exceeds your share Y; release the lease and acquire a larger one".
-   A held lease never grows (0.5.0): an acquire that names more than the owner's own lease holds, or a resource it holds
+   A held lease never grows (0.5.1): an acquire that names more than the owner's own lease holds, or a resource it holds
    together with one it does not, is refused and says to release first. An acquire of only resources not held yet is a new
    lease. The held lease stays, and the owner is not queued, since a reservation beside it would count both. After the release the
    new acquire waits in line like any other, so an acquire is no way past an aged waiter with a small lease. A command still is
@@ -369,7 +369,9 @@ See the [lease contract](lease-contract.md) for the published record schema and 
 4. `used[r]` = Σ amounts of all active leases, at their full amounts (capacity if any lease is exclusive on `r`, or if a
    live **non-bridge** 0.3 lock holds `locks/<r>`).
 5. `claimed[r]` = demands of servable waiters ahead of this owner, plus aged waiters. The aged-claim exemption applies
-   only to `kind: tool` leases, and only on resources the owner already holds under one (F7); background leases get none.
+   only to `kind: tool` leases (F7): on the resources the owner already holds under one, and to the whole claim of a waiter
+   that waits for such a lease of the owner or its main loop (see *0.5.0: claims and kept leases*). A background lease waives
+   nothing on its own resources; it counts for the whole claim only when it was taken before the waiter could claim.
 6. Grant all or none: fixed `n`, `'all'` (needs used = claimed = 0) or elastic (largest fitting `j`). The grant must pass
    both clauses of section 2a with `used + claimed` as the sum of grants. A miss refuses the whole set, naming holders
    and, for elastic rules, a `-j K` that fits now.
@@ -431,9 +433,11 @@ take the guard to update profiles and remove bridges (N4):
 
 **Same owner**: each command takes its own lease, so one session's two background builds count twice. The exception is
 a command covered by a pinned `tool` lease of the owner (or a shared main-loop lease) that names every resource it needs.
-A command that does not fit beside its owner's own tool leases even with every other lease gone is refused at once and not
+A command that can never fit beside its owner's own tool leases, not even at the full capacity with every other lease gone, is refused at once and not
 queued (`ownShareOf`): it would wait for its own owner. It is told to release and to run again. Where the owner's leases only
-add to what others hold, it is queued and told of them as well.
+add to what others hold, to the reserve of an active owner or to the measured load, it is queued and told of them as well:
+the advice names the resources to release. Such a release (`resources` with one the owner keeps a lease on) leaves its queue
+entry in place; a release without names, or of resources it holds no lease on, takes it out of the line.
 
 **Reservation conversion (F8)**:
 
@@ -570,10 +574,63 @@ is never a missing probe and never marks one: cpu requests (and, on an unparsabl
 fresh reading. A job that demands no cpu never waits on CPU readings; an exclusive request skips the live clause.
 Learned cpu profiles use the same busy-core readings.
 
-### 0.5.0: the owner at the PC
+### 0.5.0: a load asked for at its capacity is asked for whole
+
+Live data: a waiter with `{"cpu": 24, "disk-3": 15, "ram": 8000}` on 24 cores, 69 minutes in line and asked for again 9 minutes before,
+was passed by leases of 1 to 8 cores all that time. `claimsOf` reserves for an aged waiter only if it would fit with every lease
+gone, and `fits` applies the live clause to a numeric amount: the use outside the leases was above `cpuMarginCores`, as on any
+machine with a desktop, so 24 cores fitted nowhere, ever. The limits looked at first were not the cause: it was the first of the
+line (`QUEUE_SCAN`), it had not lapsed, it kept `registeredAt` over its renewals, and its session held nothing.
+
+`wholeLoads` (`plan.ts`) therefore turns such an amount of cpu, GPU compute or a disk in a tool call into `"all"`, where the request
+is read. An exclusive request is judged by the ledger alone, so it claims once it is aged and is granted when the leases have
+drained. The waiter's file then says `"all"`, which every 0.4 session already honours. The wait is bounded by `AGING_MS`, the longest
+lease admitted before the claim, and one poll; until `AGING_MS` nothing is held back, and afterwards only what the drain leaves empty.
+
+Not changed: the reservation test itself (a head that outside load refuses must not idle the machine); a command's demand (a build
+sized to every core can run with a lower count, and a waiter nobody comes back for must not drain the machine); memory (what others
+use of it is not shared by running slower). Still exempt from the claim: an owner that holds a tool lease on the resource (F7),
+so one that always keeps such a lease can go on taking more.
+
+### 0.5.0: claims and kept leases
+
+A tool lease ends when its owner is done with its job. F7 waived an aged claim only on the resources the owner held, which left
+this cycle: `holder` keeps `disk-0: 60` and asks for one core; `big` has claimed all cores and waits for the disk. A `wait` that is
+repeated renews `askedAt`, so the claim never lapsed and neither went on. `waitsForAsker` (`queueclaims.ts`) now waives the **whole**
+claim of an aged waiter that waits for a kept lease of the asker, or of the asker's main loop. Kept are tool leases and background
+leases: both last until their owner releases them, mostly once its job is done. A command's lease ends by itself. "Waits for" is
+judged with only the kept leases and the waiter's own left, and with the claims that are made against it: a waiter waits,
+on each resource it then lacks, for the owners of the kept leases there and for those claimants, and they in turn, when in line, for others.
+
+- *One line for all*: each waiter is judged on its own resources (`lineOf`), and that answer counts for every asker and in the
+  walk above. Before, it was judged beside the claims on the asker's resources only. A waiter held back by a claim on another
+  resource then passed for one that can run now, and no waiver was looked for.
+- *Judged as its own request is*: beside the claims that are really made against it, not those waived for it, nor (F7) an aged
+  claim on what it keeps with a tool lease. Example: `y` waits for the graphics card of `x`, and both want the disk. The claim of
+  `y` is waived for `x`, who lacks only the cores of running commands. Judged beside that claim `x` would reserve nothing, small jobs
+  would take each core that comes free, and `x` and `y` would wait for ever.
+- *Judged until it settles*: a claim can be waived for a waiter through others behind it in line, so the whole line is judged again
+  until no answer changes, mostly twice. Answers can go round: a waiter that can run thanks to a waiver holds nobody back, and
+  then the claim no longer seems to wait for it. After `WAIVED_STAY_AFTER` rounds a waived claim stays waived, so this ends.
+- *Only real claims count*: a waiter that claims nothing (outside load refuses it, say) refuses nobody, and neither does a claim
+  that is waived for the waiter it would hold back. Counted, they would make a waiter that lacks only the room of a command look as if
+  it waited for the asker, who could then pass it for as long as they stay in line.
+- *Background leases* count only when taken before the waiter could claim: until `AGING_MS` after it came in line. Its claim holds
+  off later ones in its way. If those counted, a session that streams background jobs could pass the waiter for ever (A12).
+- *No cycle*: claims only hold back owners later in line, so a cycle of waits with a claim in it also passes through a kept
+  lease. Of its claims, the one that refuses the owner last in line is judged with all the others counted. Its waiter is
+  then found to wait for that owner, and the claim is waived.
+- *No starvation*: the waiver holds only while the waiter cannot run anyway. A kept lease that is not in its way waives nothing,
+  and once the lease is released its owner is held back like everybody else.
+- Not covered: two owners that each keep a lease and wait for the other's, or a waiter for a lease that is never released. No claim
+  is part of that, but the claim of such a waiter goes on holding others back meanwhile.
+- Not covered: a background lease taken in a waiter's way after it could claim, possible while the claim was waived, had lapsed or
+  was not made because of outside load. If its owner then needs what the waiter claims, both wait until it releases that lease.
+
+### 0.5.1: the owner at the PC
 
 `v2/samples.json` has a new field `inputAt`: when mouse or keyboard were last used (epoch ms), 0 where the system does not
-say. Every version ignores fields it does not know; a version before 0.5.0 drops it when it writes the file. A session
+say. Every version ignores fields it does not know; a version before 0.5.1 drops it when it writes the file. A session
 then uses the value it read last, and measures again at most once a minute when it asks for cores or RAM.
 
 While `now − inputAt` is under `ownerActiveMinutes`, `capacitiesFor` gives the cpu a capacity of cores − reserve, and
@@ -587,6 +644,17 @@ in the live clause becomes `max(margin, min(reserve, total − outside − reque
 grants and gives way to a request that could not run beside it with nothing else granted (an elastic build gets that only
 at its smallest count). An admission whose new reading says that the owner came or went starts again with the other
 capacities. Leases are never changed.
+
+- *With 0.5.0's claims*: the line, its claims and their waivers are judged as before, with the lowered capacity in place of the
+  full one. A waiter that fits beside its owner's own leases only without the reserve claims nothing while the owner is active;
+  it keeps its place and claims again once the owner has left.
+- *A load asked for whole* (`"all"`, or its full capacity): judged against the full capacity in the request, so 20 of 24 cores
+  stay an amount while 20 are left. The lease records every core, exclusively.
+- *A place in line is lost to nothing that passes*: `ownShareOf` answers `blocks` (refused, not queued) only when the request
+  cannot fit beside its owner's own tool leases on the ledger at the full capacity, without the reserve and without the
+  owner's switch. Readings do not count, and an own share of a solid-state disk counts as the floor an idle one falls to. In
+  every other case the entry stays with its `registeredAt`. An entry is removed with `blocks` only when it asks for at least
+  as much as the blocked command.
 
 ### After 0.4.11: claims that end, NVMe shares after 20 seconds
 

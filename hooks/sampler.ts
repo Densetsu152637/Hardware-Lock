@@ -148,7 +148,7 @@ const answeredOf = (d: Derived): Probe[] =>
  * Takes a sample of what `probes` cover, outside the guard, and writes it for every session: the measurements (only
  * what was measured now), the baselines moved by them and the active grants, the raw disk counters and peaks, and the
  * probes that answered. The resources measured are remembered by this session. One that `isWorth` turns down is not
- * written. Returns it.
+ * written (a peek turns down every one). Returns it.
  */
 export async function takeSample(c: Ctx, $: EngineInterface, v: V2, probes: ReadonlySet<Probe>, caps: Readonly<Record<string, Capacity>>, isWorth: (s: Samples) => boolean = () => true): Promise<Samples> {
   const prev = await readSamples($, v)
@@ -215,9 +215,10 @@ export async function probeUnavailable(c: Ctx, $: EngineInterface, l: Layout, id
 /**
  * The live readings for the measured resources of a request: from the samples file when it is at most READING_GATE_MS
  * old, else from a sample taken now (outside the guard). A resource whose probe exists but has no fresh reading waits
- * ('waiting for a reading'); one no probe can measure here is judged on the ledger alone. Never throws.
+ * ('waiting for a reading'); one no probe can measure here is judged on the ledger alone. With `write` false (a peek)
+ * the sample is not kept for others. Never throws.
  */
-export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly string[], caps: Readonly<Record<string, Capacity>>): Promise<LiveInputs> {
+export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly string[], caps: Readonly<Record<string, Capacity>>, write = true): Promise<LiveInputs> {
   const measured = ids.filter(id => probeOf(id) !== undefined && !(caps[id]?.mutex ?? true))
   if (measured.length === 0) return { live: {}, waiting: [], ledgerOnly: [], use: {} }
   const probes = new Set(measured.flatMap(id => probeOf(id) ?? []))
@@ -233,7 +234,7 @@ export async function liveFor(c: Ctx, $: EngineInterface, v: V2, ids: readonly s
   const isGood = covered(known)
   if (asksInput) c.s.inputAskedAt = now
   const isAsGood = (x: Samples | null) => !isGood || covered(x)
-  const taken = isGood && !asksInput ? null : await takeSample(c, $, v, probes, caps, isAsGood).catch(() => null)
+  const taken = isGood && !asksInput ? null : await takeSample(c, $, v, probes, caps, x => write && isAsGood(x)).catch(() => null)
   const isKept = isGood && (taken === null || !isAsGood(taken))
   const s = isKept ? known : taken
   for (const id of measured) if (!none.has(id) && s && (await probeUnavailable(c, $, v.base, id, s))) none.add(id)

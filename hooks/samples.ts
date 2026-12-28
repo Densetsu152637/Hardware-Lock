@@ -44,7 +44,7 @@ export type Samples = {
   listed?: string[]
   /** What each disk did over the last minutes (diskuse.ts). A session before 0.4.10 writes the file without it. */
   diskUse?: DiskUse
-  /** When mouse or keyboard were last used (epoch ms), 0 where the system does not say. A session before 0.5.0 writes the file without it. */
+  /** When mouse or keyboard were last used (epoch ms), 0 where the system does not say. A session before 0.5.1 writes the file without it. */
   inputAt?: number
 }
 

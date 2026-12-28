@@ -3,10 +3,11 @@ import type { Lease, Waiter } from './records'
 import { capacityIn, mostOf } from './capacity'
 import type { Capacity } from './capacity'
 import { kindOfId } from './demand'
-import { countedLeases } from './diskuse'
+import { countedLeases, leastCounted } from './diskuse'
 import type { CountInput } from './diskuse'
+import type { Disk } from './disks'
 import { fits, ledgerUsed, outsideOf } from './ledger'
-import type { LiveReading, Request, Shortfall, Usage } from './ledger'
+import type { Fit, LiveReading, Request, Shortfall, Usage } from './ledger'
 
 // Lease mode's weighted queue: what the waiters ahead of an owner claim. A waiter ahead claims its demand when it could
 // run now (servable, judged with the live readings too) or once it has waited AGING_MS (anti-starvation) and a
@@ -23,6 +24,8 @@ import type { LiveReading, Request, Shortfall, Usage } from './ledger'
 // and a claim would block others for nothing; a main loop's are those of its whole session,
 // subagents included, and a subagent's include its main loop's tool leases). Owners holding an unrelated lease are still reserved for;
 // (4) an aged waiter that cannot run now and that its owner has not asked for again for CLAIM_LAPSE_MS.
+// An aged claim is waived for an owner whose tool or background lease the waiter waits for, itself or through others in line
+// (waitsForAsker): it ends that lease only once its own job is done, so holding the job back would close a cycle of waits.
 // Residual risk: a lease running above its grant (a build ignoring -j) shows as outside load, so while such leases keep
 // cycling an aged head may fail the check and not be reserved for; the same overuse also limits the backfilled jobs.
 
@@ -79,56 +82,166 @@ const drainedLive = (live: Readonly<Record<string, LiveReading>>, used: Readonly
     return [id, { ...r, used: outsideOf(r, r.load ? Math.min(sampled[id] ?? 0, active) : active) + (r.load ? ownSampled[id] ?? 0 : own[id] ?? 0) }]
   }))
 
+/** Whether a request fits once every lease but `kept` is gone, beside the outside use measured now. */
+const fitsBeside = (q: ClaimsInput, req: Request, kept: readonly Lease[], claimed: Readonly<Usage>): Fit => {
+  const own = ledgerUsed(kept, q.caps, [])
+  const ownSampled = Object.fromEntries(Object.entries(own).map(([id, n]) => [id, Math.min(n, q.sampled?.[id] ?? 0)]))
+  return fits({ req, used: own, claimed, caps: q.caps, live: drainedLive(q.live ?? {}, q.used, q.sampled ?? {}, own, ownSampled), sampled: ownSampled })
+}
+
+/** Whether a waiter has waited long enough to claim what it cannot take yet, and its owner still asks for it. */
+const isAged = (w: Waiter, now: number): boolean => now - w.registeredAt > AGING_MS && !hasLapsed(w, now)
+
+/** A waiter in line as every asker sees it: its demand, whether it could run now, and whether it claims its demand at all. */
+type InLine = { w: Waiter; key: string; req: Request; servable: boolean; claims: boolean }
+
+/** The claimants ahead of owner `key` (all, when it is not in line) for a request for `ids`: of the first QUEUE_SCAN waiters that want one of them. */
+const claimantsAhead = (line: readonly InLine[], key: string, ids: readonly string[]): InLine[] => {
+  const at = line.findIndex(x => x.key === key)
+  return line.slice(0, at < 0 ? line.length : at).filter(x => ids.some(id => id in x.req.amounts)).slice(0, QUEUE_SCAN).filter(x => x.claims)
+}
+
+/** The line, and the answers of waitsForAsker that hold for it. */
+type Line = { line: readonly InLine[]; known: Map<string, boolean> }
+
+/** After so many judgements of the line a claim once found waived stays waived. */
+const WAIVED_STAY_AFTER = 4
+
+/**
+ * The line, first to last. Each waiter is judged on its own resources, whatever the asker wants, beside the claims ahead that
+ * are really made against it, exactly as its own request is: one held back only by a claim waived for it must reserve its
+ * demand, or small jobs pass it for ever. What is waived for it can depend on waiters behind it (one ahead waits for a lease
+ * they keep, and they for a lease of its), so the whole line is judged again until nothing changes: mostly twice. The answers
+ * can go round: a waiter runs because a claim is waived for it, then holds nobody back, so that claim no longer seems to wait
+ * for it. A waived claim therefore stays waived after WAIVED_STAY_AFTER rounds; there are only so many claims, so it ends.
+ */
+const lineOf = (q: ClaimsInput): Line => {
+  const line: InLine[] = queueOf(q.waiters, q.now).map(w => ({ w, key: ownerKeyOf(w), req: waiterRequest(w, q.caps), servable: false, claims: false }))
+  let known = new Map<string, boolean>()
+  for (let pass = 1; judgeLine(q, line, known); pass++) known = new Map(pass < WAIVED_STAY_AFTER ? [] : [...known].filter(([, waits]) => waits))
+  return { line, known }
+}
+
+/** Judges every waiter of the line once more, first to last; whether any answer changed. */
+const judgeLine = (q: ClaimsInput, line: readonly InLine[], known: Map<string, boolean>): boolean => {
+  let isChanged = false
+  for (const x of line) {
+    const { w, key, req } = x
+    const before = claimsAgainst(q, { line, known }, key, Object.keys(req.amounts), keptIds(q, key)).map(c => c.kept).reduce(plus, {})
+    const servable = fits({ req, used: q.used, claimed: before, caps: q.caps, live: q.live ?? {}, sampled: q.sampled ?? {} }).ok
+    // Only capacity that others' leases hold back is worth reserving: with every lease gone but the waiter's own and its session's
+    // (which it cannot wait out) it must fit beside the outside use.
+    const claims = servable || (isAged(w, q.now) && fitsBeside(q, req, (q.leases ?? []).filter(l => holdsBack(l, key)), before).ok)
+    if (servable === x.servable && claims === x.claims) continue
+    isChanged = true
+    x.servable = servable
+    x.claims = claims
+  }
+  return isChanged
+}
+
+/** The resources owner `key` holds under a tool lease of its own: an aged claim on them is waived for it (F7). */
+const keptIds = (q: ClaimsInput, key: string): string[] =>
+  (q.leases ?? []).filter(l => l.kind === 'tool' && ownerKeyOf(l) === key).flatMap(l => Object.keys(l.amounts))
+
+/** A request without `ids`. */
+const without = (r: Request, ids: readonly string[]): Request =>
+  ({ exclusive: r.exclusive.filter(id => !ids.includes(id)), amounts: Object.fromEntries(Object.entries(r.amounts).filter(([id]) => !ids.includes(id))) })
+
+/**
+ * Whether `w` cannot count on `l` ending while its owner is refused something. A tool or background lease is kept until its
+ * owner releases it, mostly once its job is done; a command's lease ends by itself. A background lease taken after `w`
+ * began to claim does not count: a session that streams background jobs would otherwise pass `w` for ever (A12).
+ */
+const isKeptFrom = (w: Waiter, l: Lease): boolean =>
+  l.kind === 'tool' || (l.kind === 'background' && l.acquiredAt <= w.registeredAt + AGING_MS)
+
+/**
+ * Whether `first` waits for a lease that owner `asker` keeps, or that its main loop keeps (often while it waits for the
+ * asker). A waiter that does not fit beside the kept leases waits, on each resource it lacks, for their owners and for the
+ * waiters whose claims refuse it; those that are in line themselves wait in turn. A waiter found here cannot run before the
+ * asker is done, so it loses nothing.
+ *
+ * Only claims that are really made against a waiter count: none of a waiter that claims nothing, or that can run now. One
+ * waived against a waiter ahead of the asker is left out as well; that asks this same question for an owner further ahead,
+ * so it ends. No cycle of waits stays closed: of its claims, take the one that refuses the owner last in line. All others
+ * are counted when that one is judged, so it is found to wait for the owner it refuses, and is waived. `known` keeps the
+ * answers of one decision: many owners in line that keep something would ask the same again and again.
+ */
+const waitsForAsker = (q: ClaimsInput, line: readonly InLine[], asker: string, first: InLine, known: Map<string, boolean>): boolean => {
+  const pair = `${asker} ${first.key}`
+  const answer = known.get(pair) ?? findsAsker(q, line, asker, first, known)
+  known.set(pair, answer)
+  return answer
+}
+
+/** The walk of waitsForAsker, from `first` to whatever it waits for. */
+const findsAsker = (q: ClaimsInput, line: readonly InLine[], asker: string, first: InLine, known: Map<string, boolean>): boolean => {
+  const leases = q.leases ?? []
+  const isAskers = (l: Lease): boolean => ownerKeyOf(l) === asker || (l.agentId === '' && asker.startsWith(`${l.sessionId}.`))
+  if (!leases.some(l => (l.kind === 'tool' || l.kind === 'background') && isAskers(l))) return false
+  const at = line.findIndex(x => x.key === asker)
+  const isAhead = (x: InLine): boolean => at < 0 || line.indexOf(x) < at
+  const found = new Set([first])
+  // A Set is walked in insertion order, those added on the way included.
+  for (const x of found) {
+    const own = keptIds(q, x.key)
+    const rivals = claimantsAhead(line, x.key, Object.keys(x.req.amounts))
+      .filter(r => !r.servable && !(isAhead(x) && waitsForAsker(q, line, x.key, r, known)))
+      .map(r => ({ r, amounts: without(r.req, own).amounts }))
+    const claimed = rivals.map(v => ({ exclusive: [], amounts: v.amounts })).reduce(plus, {})
+    const kept = leases.filter(l => isKeptFrom(x.w, l))
+    const fit = fitsBeside(q, x.req, leases.filter(l => kept.includes(l) || holdsBack(l, x.key)), claimed)
+    if (fit.ok) continue
+    const isLacking = (amounts: Readonly<Usage>): boolean => fit.short.some(s => (amounts[s.id] ?? 0) > 0)
+    const holding = kept.filter(l => isLacking(l.amounts))
+    if (holding.some(isAskers)) return true
+    for (const v of rivals) if (isLacking(v.amounts)) found.add(v.r)
+    for (const y of line) if (holding.some(l => ownerKeyOf(l) === y.key || (l.agentId === '' && l.sessionId === y.w.sessionId))) found.add(y)
+  }
+  return false
+}
+
+/** The claims really made against owner `key`: none of a waiter that waits for it, and none of an aged one on what it keeps itself (`exempt`). */
+const claimsAgainst = (q: ClaimsInput, { line, known }: Readonly<Line>, key: string, ids: readonly string[], exempt: readonly string[]): { x: InLine; kept: Request }[] =>
+  claimantsAhead(line, key, ids)
+    .filter(x => x.servable || !waitsForAsker(q, line, key, x, known))
+    .map(x => ({ x, kept: x.servable ? x.req : without(x.req, exempt) }))
+
 /**
  * The claims of the waiters ahead of `me` (queue order, at most QUEUE_SCAN that share a resource with the request): a
  * servable waiter (its demand fits beside the ledger and the claims before it) claims its demand; an aged one claims it
- * whatever, except on resources the owner holds under a tool lease, and unless nobody has asked for it for CLAIM_LAPSE_MS.
+ * whatever, unless nobody has asked for it for CLAIM_LAPSE_MS, except on resources the asker holds under a tool lease, and
+ * not at all against an asker it waits for (waitsForAsker).
  */
 export const claimsOf = (q: ClaimsInput): Claims => {
-  const ahead = queueOf(q.waiters.filter(w => w.resources.some(r => q.ids.includes(r)) || Object.keys(w.amounts ?? {}).some(r => q.ids.includes(r))), q.now)
   const out: Claims = { claimed: {}, by: {}, olderOn: [], slowOn: [] }
-  for (const w of ahead.slice(0, QUEUE_SCAN)) {
-    if (ownerKeyOf(w) === q.me) break
-    const req = waiterRequest(w, q.caps)
-    const live = q.live ?? {}
-    const servable = fits({ req, used: q.used, claimed: out.claimed, caps: q.caps, live, sampled: q.sampled ?? {} }).ok
-    const aged = q.now - w.registeredAt > AGING_MS && !hasLapsed(w, q.now)
-    if (!servable) {
-      if (!aged) continue
-      // Only capacity that others' leases hold back is worth reserving: with every lease gone but the waiter's own and its session's
-      // (which it cannot wait out) it must fit beside the outside use.
-      const key = ownerKeyOf(w)
-      const own = ledgerUsed((q.leases ?? []).filter(l => holdsBack(l, key)), q.caps, [])
-      const ownSampled = Object.fromEntries(Object.entries(own).map(([id, n]) => [id, Math.min(n, q.sampled?.[id] ?? 0)]))
-      if (!fits({ req, used: own, claimed: out.claimed, caps: q.caps, live: drainedLive(live, q.used, q.sampled ?? {}, own, ownSampled), sampled: ownSampled }).ok) continue
-    }
+  for (const { x: { w, req }, kept } of claimsAgainst(q, lineOf(q), q.me, q.ids, q.exempt)) {
     if (w.askedAt === undefined) (w.idleShares === true ? out.slowOn : out.olderOn).push(...Object.keys(req.amounts).filter(id => kindOfId(id) === 'disk'))
-    const waived = servable ? [] : q.exempt
-    const kept: Request = { exclusive: req.exclusive.filter(id => !waived.includes(id)), amounts: Object.fromEntries(Object.entries(req.amounts).filter(([id]) => !waived.includes(id))) }
     out.claimed = plus(out.claimed, kept)
     for (const id of Object.keys(kept.amounts)) if (!out.by[id]) out.by[id] = w
   }
   return out
 }
 
-/** What the owner's own leases mean for a request that was refused: it could not run beside those it took with the tool whatever else ended (`blocks`), or they only take part of what it lacks (`counts`). */
+/** What the owner's own leases mean for a request that was refused: it can never run beside those it took with the tool (`blocks`), or they only take part of what it lacks now (`counts`). */
 export type OwnShare = 'blocks' | 'counts'
 
+/** What can never change while the owner keeps its leases: `full` are the capacities with neither an active owner's reserve nor the owner's switch. */
+export type OwnShareInput = { counting: readonly Lease[]; full: Readonly<Record<string, Capacity>>; disks: readonly Disk[] }
+
 /**
- * How the leases `own` (that only the asker's release ends) stand in the way of its refused request, or undefined when they hold
- * nothing it is short of. A request that a tool lease blocks must not queue: it would wait for its own owner. One that only a
- * background job's lease holds out does queue: that job ends. It is judged on the ledger, and with the readings as they would
- * stand with every other lease gone. Pure.
+ * How the leases `own` (that only the asker's release ends) stand in the way of its refused request, or undefined when they
+ * hold nothing it is short of. A request that its tool leases block must not queue: it would wait for its own owner. That is
+ * judged on the ledger alone, at the full capacity, and with an idle disk share at the least it may come to count: everything
+ * else (other leases, the owner at the PC or its switch, the measured load) passes, and whoever waits for that keeps its
+ * place. One that only a background job's lease holds out does queue: that job ends. Pure.
  */
-export const ownShareOf = (req: Request, short: readonly Shortfall[], own: readonly string[], judged: Pick<Judged, 'counting' | 'used' | 'sampled'>, q: Pick<JudgeInput, 'caps' | 'live' | 'sampledIds'>): OwnShare | undefined => {
-  const mine = judged.counting.filter(l => own.includes(l.leaseId))
+export const ownShareOf = (req: Request, short: readonly Shortfall[], own: readonly string[], { counting, full, disks }: OwnShareInput): OwnShare | undefined => {
+  const mine = counting.filter(l => own.includes(l.leaseId))
   if (!short.some(s => mine.some(l => s.id in l.amounts))) return undefined
-  const tools = mine.filter(l => l.kind === 'tool')
-  const used = ledgerUsed(tools, q.caps, [])
-  const sampled = ledgerUsed(tools.filter(l => q.sampledIds.includes(l.leaseId)), q.caps, [])
-  const fitsBeside = (u: Usage, s: Usage) => fits({ req, used: u, sampled: s, claimed: {}, caps: q.caps, live: drainedLive(q.live ?? {}, judged.used, judged.sampled, u, s) }).ok
-  const onLedger = fits({ req, used, claimed: {}, caps: q.caps, live: {} }).ok
-  return !onLedger || (!fitsBeside(used, sampled) && fitsBeside({}, {})) ? 'blocks' : 'counts'
+  const tools = mine.filter(l => l.kind === 'tool').map(l => ({ ...l, amounts: Object.fromEntries(Object.keys(l.amounts).map(id => [id, leastCounted(l, id, full, disks)])) }))
+  return fits({ req, used: ledgerUsed(tools, full, []), claimed: {}, caps: full, live: {} }).ok ? 'counts' : 'blocks'
 }
 
 /** What a decision on counted leases needs: the claims' input without what is worked out here, the active leases, how to count them, and the locks of the ledger. */

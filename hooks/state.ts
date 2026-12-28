@@ -71,7 +71,39 @@ export type Hold = {
 export type LeaseHold = { name: string; who: Who; lease: Lease; refs: number; pinned: boolean; bridges: string[] }
 
 /** One owner of this session in line for a set. This record, not the file, says what it waits for and since when. */
-export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; /** When its owner last asked for it. */ askedAt: number; /** Its owner was told that it claims nothing any more. */ lapseTold?: boolean; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number }
+export type Wait = { who: Who; resources: string[]; hardware: string; reason: string; registeredAt: number; /** When its owner last asked for it. */ askedAt: number; /** Its owner was told that it claims nothing any more. */ lapseTold?: boolean; agentName?: string; /** Lease mode: what it waits for on each resource. */ amounts?: Record<string, Amount>; /** Lease mode: the job count its command asks for, if any. */ jobs?: number; /** The `wait` call that queued it: only this entry's set is handed to that call. Never written to the file. */ call?: WaitCall }
+
+/** What a call of the tool that waits is given when its set is granted: the lease (null in mutex mode: its holds are pinned). */
+export type WaitGrant = { hold: LeaseHold | null; /** The owner held it before this grant: it is not given back when the call ends. */ existing: boolean; ledgerOnly: string[]; /** Mutex mode: the holds this grant took (or turned from a reservation). */ taken: Hold[] }
+
+/**
+ * One open call of the tool's `wait`, from its first look to its answer: who waits, what its lease will say, and how the
+ * set is handed to it.
+ */
+export type WaitCall = {
+  who: Who
+  minutes: number
+  shared: boolean
+  /** The entry its owner had in line when it began, if any. */
+  before: Wait | undefined
+  /** Its caller is gone (interrupted, cancelled or ended): what it was granted goes back. */
+  isGone: () => boolean
+  /** Its caller was seen to be gone (by the poll, or its subagent ended). */
+  leave: () => void
+  /** It stopped waiting in line (answered, timed out or cancelled): nothing is granted to it there any more. */
+  isOver: boolean
+  /** What it was given. Its own first attempt sets it; the poll grants it with `grant`, which also wakes it. */
+  granted: WaitGrant | null
+  grant: (g: WaitGrant) => void
+  /** It has begun to settle what the poll reserved for its owner: that becomes its own or goes back. */
+  isSettling: boolean
+  /** The poll reserved something for its owner and told nobody, because this call was open. */
+  hasUntold: boolean
+  /** Settles when it is granted or its caller is gone. */
+  woken: Promise<void>
+  /** What is left of the hook's own time, in ms. */
+  ownMs: () => number
+}
 
 /** Runs work one item at a time, in the order asked; a failed item does not stop the next. */
 const makeQueue = () => {
@@ -89,6 +121,8 @@ export const freshState = () => ({
   heartbeat: null as Timer | null,
   waits: new Map<string, Wait>(),
   poll: null as Timer | null,
+  /** The calls of the tool's `wait` that have not answered yet, by owner key. */
+  waitCalls: new Map<string, WaitCall>(),
   ticker: null as Timer | null,
   /** When this session last ran a timer or looked at a lock; a long gap means the machine slept. */
   lastTick: 0,
