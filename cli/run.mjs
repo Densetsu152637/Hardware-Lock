@@ -66,10 +66,18 @@ async function run(amounts, argv, cancelled) {
   const request = await core.leaseRequestOf(ctx, host, { amounts }, [])
   if (!request.ok) throw new Error(JSON.parse(request.answer.result).error)
   const { ids, want } = request.req
-  const result = await core.acquireLease(ctx, host, {
+  const ask = {
     who, ids, want, hardware: ids.join(', '), reason: 'Foreground command',
     minutes: 30, shared: false, deadline: Date.now() + 15000, abandoned: () => !!cancelled(),
-  })
+  }
+  let result = await core.acquireLease(ctx, host, ask)
+  // Linux needs two /proc/stat samples to measure busy cores on a cold ledger.
+  // Retry only a missing CPU measurement, within the original admission budget.
+  if (process.platform === 'linux' && result.kind === 'busy' && result.waiting?.includes('cpu') &&
+      !cancelled() && Date.now() + 1000 < ask.deadline) {
+    await host.clock.sleep(1000)
+    if (!cancelled() && Date.now() < ask.deadline) result = await core.acquireLease(ctx, host, ask)
+  }
   if (!result.ok) {
     if (cancelled()) return interrupted(cancelled())
     console.error('Hardware Lock denied ' + ids.join(', ') + ': ' + (result.ownerBusy || result.why || result.kind))
