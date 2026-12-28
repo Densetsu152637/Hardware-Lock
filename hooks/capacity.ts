@@ -13,6 +13,8 @@ export type Capacity = {
   full?: number
   /** ram: kept free on top of the margin while the owner is active (MiB). */
   reserve?: number
+  /** disk: a solid-state one, on which jobs book less. */
+  solid?: true
   /** Not detected: capacity 1 and every demand 1, as a 0.3 mutex. */
   mutex: boolean
 }
@@ -35,6 +37,8 @@ export type CapacityOptions = {
   cpuMaxUtil: number
   /** The `capacity` option: an amount per resource id that replaces the detected one. */
   overrides: Readonly<Record<string, number>>
+  /** The disks known to be solid-state. */
+  solidDisks?: readonly string[]
 }
 
 /** Load units of one disk or one GPU's compute at full use. */
@@ -89,12 +93,12 @@ export const capacitiesOf = (info: MachineInfo, diskIds: readonly string[], o: C
     ram: info.ramTotalMiB !== undefined && info.ramTotalMiB > 0 ? ramCapacity(info.ramTotalMiB, o.minFreeRamPercent) : MUTEX,
     gpu: MUTEX, vram: MUTEX,
     device: { cap: 1, unit: 'slot', mutex: false },
-    ...Object.fromEntries(diskIds.map(id => [id, loadCapacity(o.diskMaxUtil)])),
+    ...Object.fromEntries(diskIds.map((id): [string, Capacity] => [id, { ...loadCapacity(o.diskMaxUtil), ...(o.solidDisks?.includes(id) ? { solid: true } : {}) }])),
     ...Object.fromEntries(gpuCapacities(gpus, o)),
   }
   const overridden = Object.entries(o.overrides).filter(([, v]) => v >= 1).map(([id, v]): [string, Capacity] => {
     const was = detected[id]
-    return [id, { cap: Math.floor(v), unit: was && !was.mutex ? was.unit : unitOfId(id), ...(was?.total !== undefined ? { total: was.total } : {}), mutex: false }]
+    return [id, { cap: Math.floor(v), unit: was && !was.mutex ? was.unit : unitOfId(id), ...(was?.total !== undefined ? { total: was.total } : {}), ...(was?.solid ? { solid: true } : {}), mutex: false }]
   })
   return { ...detected, ...Object.fromEntries(overridden) }
 }

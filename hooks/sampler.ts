@@ -20,6 +20,7 @@ import { baselinesAfter, floorsAfter, isFresh, liveReading, parseSamples, probeO
 import type { Derived, Probe, Samples } from './samples'
 import { READ_IDLE_MACOS, parseIoregIdle } from './idletime'
 import { INPUT_EVERY_MS, INPUT_UNKNOWN, noteInput } from './owneractive'
+import { withinContainer } from './cgroup'
 import type { Ctx } from './state'
 
 // Taking samples for the live clause, outside the guard: RAM, each GPU's memory and compute, and each disk's load from
@@ -64,7 +65,8 @@ async function readHost(c: Ctx, $: EngineInterface, l: Layout, wantDisks: boolea
     return { ...(got.mem ? { mem: got.mem } : {}), disks: got.disks, ...(got.parsed ? { listed: Object.keys(got.disks), idleMs: got.idleMs } : {}), ...(got.cpuPercent !== undefined && cores ? { busyCores: (got.cpuPercent * cores) / PERCENT } : {}) }
   }
   const meminfo = await readText($, '/proc/meminfo')
-  const mem = meminfo === null ? undefined : parseMeminfo(meminfo)
+  const host = meminfo === null ? undefined : parseMeminfo(meminfo)
+  const mem = host && await withinContainer($, host)
   // No /proc: macOS, which says when input came last. Linux has no cheap way every desktop answers: unknown.
   const idleMs = meminfo === null && c.cfg.ownerActive.on ? parseIoregIdle(await runOut($, [...READ_IDLE_MACOS], READ_TIMEOUT_MS)) : null
   const stat = await readText($, '/proc/stat')

@@ -83,6 +83,14 @@ test('external: a live pid running another image is not the holder: its record i
   expect(w.files.has(path)).toBe(false)
 })
 
+test('external: an image given as a full Windows path is the process that tasklist names without one', LEASES, async ($, on) => {
+  const w = await resident($, on)
+  const path = holderAs(w, { image: 'C:\\models\\bin\\llama-server.exe' })
+  w.pidImages.set(PID, 'llama-server.exe')
+  expect((await lock($, { action: 'acquire', amounts: { gpu: 10 }, reason: 'x' })).acquired).toBe(true)
+  expect(w.files.has(path)).toBe(true)
+})
+
 for (const [name, opts] of [['Windows', {}], ['posix', { home: HOME_POSIX }]] as const) {
   test(`external: the same image with another start time is a reused pid and is reclaimed (${name})`, LEASES, async ($, on) => {
     const w = await resident($, on, opts)

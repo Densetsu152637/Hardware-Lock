@@ -1,6 +1,6 @@
 import type { Jiffies, Memory } from './resources'
 import type { Peak, RawDisks } from './diskload'
-import { nextBaseline, nextFloor } from './ledger'
+import { nextBaseline, nextFloor, nextLoadFloor } from './ledger'
 import type { LiveReading, Usage } from './ledger'
 import { kindOfId } from './demand'
 import { parseDiskUse } from './diskuse'
@@ -23,7 +23,7 @@ export type Samples = {
   at: number
   derived: Derived
   baseline: Record<string, number>
-  /** Memory: the outside use measured with no lease on it, under which the baseline never decays. */
+  /** The outside use measured with no lease on it. Memory: the baseline never decays under it. A load (0.5.3): only learning subtracts it. */
   floor?: Record<string, number>
   probes: Probe[]
   /** Raw disk counters for the next delta. */
@@ -136,10 +136,10 @@ export const baselinesAfter = (prev: Readonly<Record<string, number>>, d: Derive
   })) }
 }
 
-/** The memory idle floors after a sample: moved only where no lease is active (nextFloor). */
+/** The idle floors after a sample: raised only where no lease is active (nextFloor, nextLoadFloor). */
 export const floorsAfter = (prev: Readonly<Record<string, number>>, d: Derived, grants: Readonly<Usage>): Record<string, number> => ({
-  ...prev, ...Object.fromEntries(Object.entries(d.mem).flatMap(([id, m]) => {
-    const next = nextFloor(prev[id], m.used, grants[id] ?? 0)
+  ...prev, ...Object.fromEntries([...Object.keys(d.mem), ...Object.keys(d.load)].flatMap(id => {
+    const next = (d.mem[id] ? nextFloor : nextLoadFloor)(prev[id], usedIn(d, id) ?? 0, grants[id] ?? 0)
     return next === undefined ? [] : [[id, next]]
   })),
 })

@@ -151,3 +151,10 @@ export const nextFloor = (prev: number | undefined, used: number, activeGrants: 
   // Outside use can never exceed what is used in all: shrunk outside use cannot hold waiters out while leases run.
   return next === undefined ? undefined : Math.min(next, Math.max(used, 0))
 }
+
+/**
+ * The next idle floor of a load: like memory's, but it falls at once to a lower idle reading, since a load comes in
+ * bursts and a high floor would teach that a job uses nothing.
+ */
+export const nextLoadFloor = (prev: number | undefined, used: number, activeGrants: number): number | undefined =>
+  activeGrants > 0 || prev === undefined || used > prev ? nextFloor(prev, used, activeGrants) : Math.max(used, 0)

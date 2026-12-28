@@ -1,4 +1,4 @@
-import { kindOfId } from './demand'
+import { isCargoClass, kindOfId } from './demand'
 import type { Lease } from './records'
 
 // Learned per-workload profiles (docs/semaphores.md section 5): attribution of measured use to leases per sample interval
@@ -38,8 +38,11 @@ export const learnsPeak = (id: string): boolean => kindOfId(id) === 'ram'
 /** Suffix of a key learned from peaks (0.4.3): `cargo|ram@peak`. A 0.4.2 session keeps such entries but never reads them. */
 const PEAK_SUFFIX = '@peak'
 
-/** The key of a class on a resource: `class|id`, with `@peak` for a resource that learns peaks. */
-export const profileKey = (cls: string, id: string): string => `${cls}|${id}${learnsPeak(id) ? PEAK_SUFFIX : ''}`
+/** Suffix of a key learned on a solid-state disk, whose prior differs from a mechanical one's (0.5.3): older sessions keep such entries and never read them. */
+const SOLID_SUFFIX = '@ssd'
+
+/** The key of a class on a resource: `class|id`, with `@peak` for a resource that learns peaks and `@ssd` for a solid-state disk. */
+export const profileKey = (cls: string, id: string, solid = false): string => `${cls}|${id}${learnsPeak(id) ? PEAK_SUFFIX : solid ? SOLID_SUFFIX : ''}`
 
 /** Whether a stored key is current: a peak-learning resource's key without `@peak` was learned from the p90 (before 0.4.3). */
 const isCurrentKey = (key: string): boolean => {
@@ -67,16 +70,22 @@ export const parseProfiles = (text: string): Profiles => {
   } catch { return emptyProfiles() }
 }
 
-/** The floor of a learned factor: 0.5 for memory (an under-estimate risks OOM), 0.25 for cpu, disk and GPU compute. */
-export const floorOf = (id: string): number => {
+/** The floor of a learned factor: 0.5 for memory (an under-estimate risks OOM), 0.25 for cpu, disk and GPU compute; a solid-state disk's prior is as small as it gets. */
+export const floorOf = (id: string, solid = false): number => {
+  if (solid) return 1
   const kind = kindOfId(id)
   return kind === 'ram' || kind === 'vram' ? 0.5 : 0.25
 }
 
+/** The class whose factor stands in until `cls` has learned its own: `cargo` for Cargo's test runs, which it covered before 0.5.3, and for a line of both. */
+const standInOf = (cls: string): string | undefined => (cls !== 'cargo' && cls.split('+').every(isCargoClass) ? 'cargo' : undefined)
+
 /** The factor to apply to a prior: max(f × 1.2, floor) once learned from MIN_RUNS runs, else 1. */
-export const factorOf = (p: Profiles, cls: string, id: string): number => {
-  const e = p.entries[profileKey(cls, id)]
-  return e && e.n >= MIN_RUNS ? Math.max(e.f * HEADROOM, floorOf(id)) : 1
+export const factorOf = (p: Profiles, cls: string, id: string, solid = false): number => {
+  const e = p.entries[profileKey(cls, id, solid)]
+  if (e && e.n >= MIN_RUNS) return Math.max(e.f * HEADROOM, floorOf(id, solid))
+  const standIn = standInOf(cls)
+  return standIn === undefined ? 1 : factorOf(p, standIn, id, solid)
 }
 
 /** The 90th percentile of samples (nearest rank). */
@@ -86,7 +95,7 @@ export const p90 = (xs: readonly number[]): number => {
 }
 
 /** A lease's samples on one resource: values, and whether each was raise-only (from a shared interval). */
-export type Track = { values: number[]; raiseOnly: boolean[] }
+export type Track = { values: number[]; raiseOnly: boolean[]; /** A load: the same samples with only the use beyond the grants taken out. */ upper?: number[] }
 
 /**
  * One interval's attribution to a lease on one resource: solo (the only lease on it the whole interval, no 0.3 lock), a
@@ -101,23 +110,27 @@ export const attribute = (a: { measured: number; baseline: number; estimate: num
 }
 
 /** What a run teaches one profile entry: the run's factor over its prior, and whether only raise-only samples gave it. */
-export type Run = { key: string; factor: number; raiseOnly: boolean; readShare?: number }
+export type Run = { key: string; factor: number; raiseOnly: boolean; readShare?: number; /** A load: the most the run can have used, where `factor` is the least; what others used is known only to lie between. */ upper?: number }
 
 /**
  * The run of a lease on one resource at release: the peak (RAM) or p90 of its samples over its prior; null with fewer
  * than MIN_SAMPLES or no prior.
  */
-export const runOf = (cls: string, id: string, t: Track, prior: number | undefined, readShare?: number): Run | null => {
+export const runOf = (cls: string, id: string, t: Track, prior: number | undefined, readShare?: number, solid = false): Run | null => {
   if (t.values.length < MIN_SAMPLES || !prior || prior <= 0) return null
-  const value = learnsPeak(id) ? Math.max(...t.values) : p90(t.values)
-  return { key: profileKey(cls, id), factor: value / prior, raiseOnly: t.raiseOnly.every(Boolean), ...(readShare !== undefined ? { readShare } : {}) }
+  const valueOf = (xs: readonly number[]) => (learnsPeak(id) ? Math.max(...xs) : p90(xs))
+  return { key: profileKey(cls, id, solid), factor: valueOf(t.values) / prior, raiseOnly: t.raiseOnly.every(Boolean), ...(t.upper ? { upper: valueOf(t.upper) / prior } : {}), ...(readShare !== undefined ? { readShare } : {}) }
 }
 
-/** The store after one run: the entry's factor moved by EWMA (a raise-only run never lowers it), bounded to MAX_ENTRIES. */
+/**
+ * The store after one run: the entry's factor moved by EWMA (a raise-only run never lowers it), bounded to MAX_ENTRIES. A
+ * run known only within bounds moves a factor (or the prior's 1) that lies outside them, to the nearer one.
+ */
 export const learned = (p: Profiles, run: Run, now: number): Profiles => {
   const was = p.entries[run.key]
   if (was && run.raiseOnly && run.factor <= was.f) return p
-  const f = was ? was.f + PROFILE_ALPHA * (run.factor - was.f) : run.factor
+  const to = run.raiseOnly || run.upper === undefined ? run.factor : Math.max(Math.min(was?.f ?? 1, run.upper), run.factor)
+  const f = was ? was.f + PROFILE_ALPHA * (to - was.f) : to
   const r = run.readShare === undefined ? was?.r : was?.r === undefined ? run.readShare : was.r + PROFILE_ALPHA * (run.readShare - was.r)
   const entry: Entry = { f, n: (was?.n ?? 0) + 1, at: now, ...(r !== undefined ? { r } : {}) }
   const all = Object.entries({ ...p.entries, [run.key]: entry }).sort((a, b) => b[1].at - a[1].at).slice(0, MAX_ENTRIES)

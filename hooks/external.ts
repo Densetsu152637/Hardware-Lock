@@ -96,7 +96,7 @@ export const externalLease = (h: ExternalHolder, now: number): Lease => ({
 type Seen = { image: string; startedAt?: number }
 
 /** The file name of a path, without a trailing `.exe`, lower case: how two image names are compared. */
-const baseName = (image: string): string => (image.split(/[\/]/).pop() ?? '').toLowerCase().replace(/\.exe$/, '')
+const baseName = (image: string): string => (image.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.exe$/, '')
 
 /** Whether the image of a process is the record's: equal names, or one a prefix of the other (`ps` cuts names to 15 characters). */
 const sameImage = (seen: string, declared: string): boolean => {

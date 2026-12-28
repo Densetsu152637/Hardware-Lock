@@ -16,7 +16,9 @@ import { readProfiles } from './profilesio'
 import type { Profiles } from './profiles'
 import { v2Of } from './ledgerguard'
 import { layout } from './lockfs'
-import { boundCargo, boundNinja, isPlainCargo, limitTestThreads, rewriteJobs } from './adjust'
+import { boundCargo, boundNinja, isPlainCargo, limitTestThreads, rewriteJobs, withKnown } from './adjust'
+import { isCargoClass } from './demand'
+import type { RuleDemand } from './demand'
 import type { Bounded, Shell } from './adjust'
 import { mayPrefix } from './lowpriority'
 import { cargoCounts } from './freespace'
@@ -132,6 +134,16 @@ async function limitFor(c: Ctx, $: EngineInterface, who: Who, job: LockJob, shel
   return held ? { held: { ...held, k }, active } : { unbound: 'its line cannot be changed safely, or names a count or a configuration itself', active }
 }
 
+/** The demands of a command left as written, with the counts its Cargo builds get from the environment or Cargo's configuration. */
+async function asConfigured(c: Ctx, $: EngineInterface, job: LockJob): Promise<RuleDemand[]> {
+  if (!job.demands.some(d => isCargoClass(d.cls))) return job.demands
+  const l = await layout(c, $)
+  const cpu = capacityIn(await capacitiesFor(c, $, l, job.ids), 'cpu')
+  if (cpu.mutex) return job.demands
+  const known = await cargoCounts($, runFolders(job.command, await sessionCwd(c, $), l.isWindows), l.isWindows, mostOf(cpu))
+  return 'unread' in known ? job.demands : withKnown(job.command, job.demands, known)
+}
+
 /** Says when a command uses more cores than the tool lease it runs in holds, which nobody else's admission then sees. */
 async function overLease(c: Ctx, $: EngineInterface, ask: Omit<LeaseAsk, 'deadline'>, claim: LeaseClaim, isSwitchOn: boolean): Promise<string[]> {
   const own = claim.hold.who.agentId === ask.who.agentId
@@ -168,7 +180,7 @@ export async function runLeased(c: Ctx, $: EngineInterface, e: ToolCallArgs[1], 
   const heldCall = held?.text && !adjust ? await callToRun(c, $, e, null, held.text, without) : null
   const asWritten = heldCall?.call === e
   // A count adjustJobs chooses stays open; the test threads are bounded either way.
-  const demands = !held ? job.demands : adjust ? job.demands.map((d, i) => (d.jobs ? { ...d, jobs: { ...d.jobs, testThreads: held.demands[i]?.jobs?.testThreads } } : d)) : asWritten ? held.asWritten : held.demands
+  const demands = !held ? (adjust || busy ? job.demands : await asConfigured(c, $, job)) : adjust ? job.demands.map((d, i) => (d.jobs ? { ...d, jobs: { ...d.jobs, testThreads: held.demands[i]?.jobs?.testThreads } } : d)) : asWritten ? held.asWritten : held.demands
   const gpu = Number(/\bCUDA_VISIBLE_DEVICES\s*=\s*['"]?(\d+)/.exec(job.command)?.[1] ?? 0)
   const ask = { who, ids: job.ids, want: { kind: 'rules' as const, demands, adjustJobs: adjust, gpu }, hardware: job.labels, reason: job.command.slice(0, REASON_MAX), minutes: DEFAULT_EXPECTED_MIN, shared: false }
   const got = await leaseFor(c, $, ask, job, budget).catch((err: unknown) => ({ thrown: messageOf(err) }))

@@ -1,5 +1,6 @@
 import { programCalls } from './programs'
 import type { Shell } from './adjust'
+import { COUNT_VARIABLES } from './linevars'
 import { closingQuote, commentEnd, escapesNext, isAnsi, isInData } from './quoting'
 import type { Owner, Waiter } from './records'
 
@@ -139,9 +140,25 @@ const RUNS_SCRIPT = /(?<![\w.-])(?:python[\d.]*|py|node|deno|perl|ruby)(?:\.exe)
 const RUNS_UNNAMED = /(?:^|[;&|\n]|\b(?:do|then|else)\b)[ \t]*["']?(?:\$\(|\$\{?\w+\}?(?![\w:}]*[ \t]*\+?=)|[\\/]|[A-Za-z]:[\\/])/
 /** The command that reads the here-document, at the end of the text before the `<<`. */
 const OWN_PROGRAM = /[^\s;&|()$"'`]*(?<![\w.-])(?:python[\d.]*|py|node)(?:\.exe)?(?![\w.-])[^;&|()\n]*$/i
-/** A quoted word of a test run, or of HWLOCK_GPU: it says what runs, so it is kept. */
+/** A quoted word of a test run, or the value of HWLOCK_GPU or of a job count's variable: it says what runs, so it is kept. */
 const TEST_WORD = /^[\w:.,=+\/\\ -]+$/
-const TEST_CONTEXT = /(?:(?<![\w-])cargo(?:\.exe)?\s[^;&|\n]*|[\\/]deps[\\/][^;&|\n]*\s|\bHWLOCK_GPU[ \t]*=[ \t]*)$/
+const TEST_CONTEXT = new RegExp(String.raw`(?:(?<![\w-])cargo(?:\.exe)?\s[^;&|\n]*|[\\/]deps[\\/][^;&|\n]*\s|\b(?:HWLOCK_GPU|${COUNT_VARIABLES})[ \t]*=[ \t]*)$`)
+
+/** An interpreter given its program as an argument: `python -c "..."`, `node -e '...'`. */
+const PROGRAM_IN_ARGUMENT = /(?:^|[\s;&|(\\/])(python[\d.]*|py|node)(?:\.exe)?(?:\s+-{1,2}[A-Za-z][\w-]*(?:=\S+)?)*?\s+(?:-c|-e|--eval)\s*$/i
+
+/**
+ * What counts of a program given as an argument, between the line's `before` and `after`: the command lines it starts, or
+ * null for all of its text when that cannot be told, or when the line may run what the program prints or writes.
+ */
+const argumentRuns = (before: string, after: string, body: string, quote: string): string | null => {
+  const program = PROGRAM_IN_ARGUMENT.exec(before)?.[1]
+  if (program === undefined || (quote === '"' && /[$`]/.test(body))) return null
+  const around = `${before.replace(OWN_PROGRAM, '')}\n${after}`
+  if ([RUNS_OUTPUT, RUNS_SCRIPT, RUNS_UNNAMED].some(r => r.test(around)) || PIPED_INTO_RUN.test(after)) return null
+  const text = quote === '"' ? body.replace(/\\(["\\])/g, '$1') : body
+  return programCalls(text, program.toLowerCase() === 'node' ? 'node' : 'python', stripProse)?.map(call => `\n${call}\n`).join('') ?? null
+}
 
 /** The line of a test runner: its quoted arguments are file names, patterns and flag values that say what it runs. */
 const RUNNER_CONTEXT = /(?<![\w-])(?:(?:node|tsx)(?:\.exe|\.cmd)?\s(?:[^;&|\n]*\s)?--test(?![\w-])|jest(?:\.cmd)?(?![\w.-])|vitest\s+run|playwright\s+test|deno\s+test|-m\s+unittest)(?:[^;&|\n]*)[\s=]$/i
@@ -256,7 +273,7 @@ export const stripProse = (command: string, shell: Shell = 'Bash'): string => {
     if (QUOTE_RUNS[0]?.test(context)) out += inner.replace(/\s+/g, '_') // a path with spaces stays one word
     // A test runner's quoted argument, kept as one word with nothing in it that would start a command of its own.
     else if (!/\$\(|`/.test(inner) && RUNNER_CONTEXT.test(context)) out += inner.replace(/[^\w.\\/:*?[\]{},=@+$-]+/g, '_')
-    else if (QUOTE_RUNS.slice(1).some(r => r.test(context))) out += inner
+    else if (QUOTE_RUNS.slice(1).some(r => r.test(context))) out += argumentRuns(context, text.slice(j + 1), inner, c) ?? inner
     else if (substitutes) out += substitutions(inner, shell) ?? inner
     else if (TEST_WORD.test(inner) && TEST_CONTEXT.test(context)) out += inner.replace(/\s+/g, '_')
     else if (/\w/.test(text[j + 1] ?? '')) isOdd = true

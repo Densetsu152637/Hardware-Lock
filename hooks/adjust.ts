@@ -1,3 +1,5 @@
+import { isCargoClass } from './demand'
+import { CLEARS_ENV } from './linevars'
 import type { RuleDemand } from './demand'
 
 // adjustJobs (off by default, the user's decision): a cargo, make, ninja or cmake build with no job count is rewritten
@@ -9,7 +11,7 @@ export type Shell = 'Bash' | 'PowerShell'
 
 /** The build tool of a class whose count may be chosen. */
 const toolOf = (cls: string): 'cargo' | 'make' | 'ninja' | 'cmake' | undefined =>
-  cls === 'cargo' ? 'cargo' : cls === 'make' ? 'make' : cls === 'ninja' ? 'ninja' : cls === 'cmake --build' ? 'cmake' : undefined
+  isCargoClass(cls) ? 'cargo' : cls === 'make' ? 'make' : cls === 'ninja' ? 'ninja' : cls === 'cmake --build' ? 'cmake' : undefined
 
 /** Build commands in a text: more than one means the rewrite would be ambiguous. */
 const BUILDS = /(?:^|[;&|(\s])(?:cargo\s+(?:\+\S+\s+)?(?:build|test)|make|ninja|cmake\s+--build|npm\s+run|dotnet\s+(?:build|test)|msbuild|gradlew?|mvnw?)(?![\w-])/g
@@ -68,7 +70,7 @@ const threadsPrefix = (k: number, shell: Shell): string => shell === 'PowerShell
  * several build commands).
  */
 export const limitTestThreads = (command: string, demands: readonly RuleDemand[], k: number, shell: Shell): string | null => {
-  const isTest = demands.length === 1 && demands[0]?.cls === 'cargo' && demands[0].jobs?.testThreads === 'cores'
+  const isTest = demands.length === 1 && demands[0]?.jobs?.testThreads === 'cores'
   if (!isTest || NAMES_TEST_THREADS.test(command) || !balanced(command) || [...command.matchAll(BUILDS)].length !== 1 || !Number.isInteger(k) || k < 1) return null
   return `${threadsPrefix(k, shell)}${command}`
 }
@@ -85,16 +87,16 @@ const jobsPrefix = (k: number, shell: Shell): string => shell === 'PowerShell'
   : `[ "\${CARGO_BUILD_JOBS:-0}" -ge 1 ] 2>/dev/null && [ "$CARGO_BUILD_JOBS" -le ${k} ] || export CARGO_BUILD_JOBS=${k}; `
 
 /** A count anywhere in a line, or a configuration given on it: the limit would not reach that build. */
-const NAMES_COUNT = /(?:^|\s)(?:-j|--jobs|--config)|\bCARGO_BUILD_JOBS\b/
+const NAMES_COUNT = /(?:^|\s)(?:-[hqrvV]*j|--jobs|--config)|\bCARGO_BUILD_JOBS\b/
 const RUNS_TESTS = /\bcargo\s+(?:\+\S+\s+)?(?:t|test)(?![\w-])/
 
 /** Whether every heavy part of a command is a Cargo build or test without a job count. */
 export const isPlainCargo = (demands: readonly RuleDemand[]): boolean =>
-  demands.length > 0 && demands.every(d => d.cls === 'cargo' && d.jobs?.ask.kind === 'default')
+  demands.length > 0 && demands.every(d => isCargoClass(d.cls) && d.jobs?.ask.kind === 'default')
 
-/** Cargo demands with `jobs` and `threads` in place of the defaults, where given. */
+/** Cargo demands with `jobs`, and `threads` for those that run tests, in place of the defaults, where given. */
 const withCounts = (demands: readonly RuleDemand[], jobs: number | undefined, threads: number | undefined): RuleDemand[] =>
-  demands.map(d => (d.jobs ? { ...d, jobs: { ...d.jobs, ...(jobs !== undefined ? { ask: { kind: 'given', j: jobs } } : {}), ...(threads !== undefined ? { testThreads: threads } : {}) } } : d))
+  demands.map(d => (d.jobs ? { ...d, jobs: { ...d.jobs, ...(jobs !== undefined ? { ask: { kind: 'given', j: jobs } } : {}), ...(threads !== undefined && d.jobs.testThreads !== undefined ? { testThreads: threads } : {}) } } : d))
 
 /**
  * A line of Cargo builds and tests without a count, held to `k` jobs and test threads by variables in front, which every
@@ -111,6 +113,14 @@ export const boundCargo = (command: string, demands: readonly RuleDemand[], k: n
     demands: withCounts(demands, lowersJobs ? k : known.jobs, isTest ? known.threads ?? k : undefined),
     asWritten: withCounts(demands, known.jobs, isTest ? known.threads : undefined),
   }
+}
+
+/** The demands of a command left as written, its Cargo ones with the counts `known` outside the line, unless the line itself says anything of that count or clears the environment. */
+export const withKnown = (command: string, demands: readonly RuleDemand[], known: KnownCounts): RuleDemand[] => {
+  if (CLEARS_ENV.test(command)) return [...demands]
+  const jobs = NAMES_COUNT.test(command) ? undefined : known.jobs
+  const threads = NAMES_TEST_THREADS.test(command) ? undefined : known.threads
+  return demands.flatMap(d => (isCargoClass(d.cls) ? withCounts([d], jobs, threads) : [d]))
 }
 
 /** A ninja build without a count, held to `k` jobs; null when it may not be changed. */

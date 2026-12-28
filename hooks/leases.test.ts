@@ -18,7 +18,7 @@ test('A1: two cargo build -j 8 on 16 cores and 32 GiB are both admitted; a third
   expect(seen.ran).toHaveLength(2)
   const held = leasesOn(w)
   expect(held).toHaveLength(2)
-  expect(held[0]?.lease).toMatchObject({ class: 'cargo', kind: 'background', amounts: { cpu: 8, ram: 1024 + 768 * 8, 'disk-0': 30 } })
+  expect(held[0]?.lease).toMatchObject({ class: 'cargo', kind: 'background', amounts: { cpu: 8, ram: 1024 + 768 * 8, 'disk-0': 5 } })
   const third = await bashLater($, w, 'cargo build -j 8', 'Bash', BG)
   expect(third.deny).toContain('needs a share of hardware')
   expect(third.deny).toContain('cpu')

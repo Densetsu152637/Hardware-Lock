@@ -37,12 +37,13 @@ const NAMES = 'Use resource ids (cpu, ram, gpu, vram, device, disk-<id>), or ali
 const WAIT_OPEN = 'a wait of this owner is open: one call at a time'
 const IN_USE = 'in use by a running command; it is released when that command ends'
 
-/** The resource ids a call names: `resources` (ids and aliases), else the 0.1.x `hardware` label. */
+/** The resource ids a call names: `resources` (ids and aliases), else, unless `amounts` says exactly what it takes, the 0.1.x `hardware` label. */
 async function wanted(c: Ctx, $: EngineInterface, input: ToolInput): Promise<{ ids: string[]; unknown: string[] }> {
   const l = await layout(c, $)
   const cwd = await sessionCwd(c, $)
   const named = strings(input.resources)
-  const tokens = named.length > 0 ? named : typeof input.hardware === 'string' && input.hardware.trim() ? legacyResources(input.hardware) : []
+  const isExact = c.cfg.lockModel === 'leases' && input.amounts !== null && typeof input.amounts === 'object' && Object.keys(input.amounts).length > 0
+  const tokens = named.length > 0 || isExact ? named : typeof input.hardware === 'string' && input.hardware.trim() ? legacyResources(input.hardware) : []
   return resolveResources(tokens, c.s.disks, cwd, l.isWindows)
 }
 

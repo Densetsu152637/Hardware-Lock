@@ -6,6 +6,8 @@ import { READ_MACHINE_WINDOWS, capacitiesOf, coresOf, parseWindowsMachine, ramOf
 import type { Capacity, MachineInfo } from './capacity'
 import { readText, runOut } from './io'
 import { ownerActive, withReserve } from './owneractive'
+import { isSolid } from './diskuse'
+import { coresWithin, memoryLimit } from './cgroup'
 import type { Ctx } from './state'
 
 // What the machine has in lease mode: its cores, RAM and GPUs, read once per session (again after a failed read, at
@@ -15,12 +17,13 @@ const MACHINE_TIMEOUT_MS = 5_000
 /** A machine read that missed cores or RAM is tried again at most this often. */
 const MACHINE_RETRY_MS = 5 * 60_000
 
-/** Reads cores and RAM on POSIX: nproc and /proc/meminfo, else sysctl (macOS). */
+/** Reads cores and RAM on POSIX: nproc and /proc/meminfo, cut to a Linux container's limits, else sysctl (macOS). */
 async function readPosix($: EngineInterface): Promise<MachineInfo> {
   const cores = coresOf(await runOut($, ['nproc'], MACHINE_TIMEOUT_MS)) ?? coresOf(await runOut($, ['sysctl', '-n', 'hw.logicalcpu'], MACHINE_TIMEOUT_MS))
   const meminfo = await readText($, '/proc/meminfo')
   const ram = (meminfo === null ? undefined : ramTotalOfMeminfo(meminfo)) ?? ramOfMemsize(await runOut($, ['sysctl', '-n', 'hw.memsize'], MACHINE_TIMEOUT_MS))
-  return { ...(cores !== undefined ? { cores } : {}), ...(ram !== undefined ? { ramTotalMiB: ram } : {}) }
+  const limit = meminfo === null ? undefined : await memoryLimit($)
+  return { ...(cores !== undefined ? { cores: meminfo === null ? cores : await coresWithin($, cores) } : {}), ...(ram !== undefined ? { ramTotalMiB: Math.min(ram, limit ?? ram) } : {}) }
 }
 
 /** Reads the machine: cores and RAM (PowerShell on Windows, else POSIX), and the GPUs nvidia-smi lists. */
@@ -50,6 +53,7 @@ export async function fullCapacitiesFor(c: Ctx, $: EngineInterface, l: Layout, e
   return capacitiesOf(info, disks, {
     minFreeRamPercent: c.cfg.th.minFreeRamPercent, minFreeVramMiB: c.cfg.th.minFreeVramMiB,
     diskMaxUtil: c.cfg.diskMaxUtil, gpuMaxUtil: c.cfg.gpuMaxUtil, cpuMaxUtil: c.cfg.cpuMaxUtil, overrides: c.cfg.capacity,
+    solidDisks: c.s.disks.filter(isSolid).map(d => d.id),
   })
 }
 

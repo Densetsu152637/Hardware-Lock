@@ -5,6 +5,7 @@ import type { Amount } from './records'
 import { demandOf } from './demand'
 import { testBinaryRuns, usesGpu } from './testbins'
 import { RUNNERS } from './runners'
+import { countsBefore } from './linevars'
 import type { RuleDemand } from './demand'
 
 // Classifying commands: the built-in and user rules, what a command needs, and the canonical order of lock ids. Pure.
@@ -183,22 +184,32 @@ const segmentAt = (text: string, index: number, matched: string): string => {
   return text.slice(from).split(/[;&|\n]/)[0] ?? ''
 }
 
-/** The first real command in `text` that rule `r` matches, up to the next separator; a listing, dry-run or help form does not count. Null when none. */
-const realMatch = (text: string, r: Compiled): string | null => {
+/** A command a rule matched, and the counts set for it by variable. */
+type Match = { segment: string; counts: string }
+
+/**
+ * The real commands in `text` that rule `r` matches, each up to the next separator; a listing, dry-run or help form does
+ * not count. The words of a substitution are another command's: the -n of `make -j$(sysctl -n hw.ncpu)` is no dry run.
+ */
+const realMatches = (text: string, command: string, r: Compiled): Match[] => {
+  const found = new Map<string, Match>()
   for (const m of text.matchAll(r.re)) {
     const segment = segmentAt(text, m.index, m[0])
-    if (!NOOP.test(segment) && !(r.unless && r.unless.test(segment)) && !r.free?.(segment, text)) return segment
+    const own = segment.replace(/\$\([^()]*\)/g, '$()')
+    if (NOOP.test(own) || (r.unless && r.unless.test(own)) || r.free?.(segment, text)) continue
+    const counts = countsBefore(text, m.index + m[0].length, command)
+    found.set(`${counts}\n${segment}`, { segment, counts })
   }
-  return null
+  return [...found.values()]
 }
 
 /** The rule of a built test program started directly: a test run like `cargo test`, on the processor and memory. */
 const TEST_BINARY = { resources: ['cpu', 'ram'], label: 'cargo test binary', kind: 'build' as const, demand: undefined, isUser: false }
 
 /** A test run that uses the graphics card needs it and its memory too. */
-const withGpu = <R extends { label: string; resources: string[]; isUser: boolean }>(hit: { r: R; segment: string }, isCard: boolean) =>
+const withGpu = <R extends { label: string; resources: string[]; isUser: boolean }>(hit: Match & { r: R }, isCard: boolean) =>
   isCard && !hit.r.isUser && (hit.r.label === 'cargo test binary' || (hit.r.label === 'cargo' && /\bcargo\s+(?:\+\S+\s+)?test\b/.test(hit.segment)))
-    ? { segment: hit.segment, r: { ...hit.r, resources: [...new Set([...hit.r.resources, ...GPU_JOB])] } }
+    ? { ...hit, r: { ...hit.r, resources: [...new Set([...hit.r.resources, ...GPU_JOB])] } }
     : hit
 
 /** What a command needs, from its text with prose removed (quoted words, heredoc bodies and the like never count). `options.builds` false skips build rules; `options.shell` says whose quoting the command follows (default Bash). */
@@ -208,11 +219,8 @@ export const classify = (command: string, rules: Rules, options: { builds: boole
   // Windows folder ends in a `\` too.
   const joined = text.replace(/(?<=\s)[\\`]\n/g, ' ')
   const hits = [
-    ...rules.compiled.flatMap(r => {
-      const segment = r.kind !== 'build' || options.builds ? realMatch(r.free ? joined : text, r) : null
-      return segment === null ? [] : [{ r, segment }]
-    }),
-    ...(options.builds ? testBinaryRuns(text, command).map(segment => ({ r: TEST_BINARY, segment })) : []),
+    ...rules.compiled.flatMap(r => (r.kind !== 'build' || options.builds ? realMatches(r.free ? joined : text, command, r).map(m => ({ r, ...m })) : [])),
+    ...(options.builds ? testBinaryRuns(text, command).map(segment => ({ r: TEST_BINARY, segment, counts: countsBefore(text, Math.max(text.indexOf(segment.split(' ')[0] ?? ''), 0), command) })) : []),
   ]
   const isCard = usesGpu(text, command)
   const counted = hits.map(hit => withGpu(hit, isCard))
@@ -227,7 +235,7 @@ export const classify = (command: string, rules: Rules, options: { builds: boole
     buildOnly: labels.length > 0 && matched.every(r => r.kind === 'build' && !r.resources.includes('gpu')),
     labels,
     isExempt: false,
-    demands: counted.map(({ r, segment }) => demandOf({ label: r.label, resources: r.resources, demand: r.demand, segment, isUser: r.isUser })),
+    demands: counted.map(({ r, segment, counts }) => demandOf({ label: r.label, resources: r.resources, demand: r.demand, segment, counts, isUser: r.isUser })),
   }
 }
 

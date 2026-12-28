@@ -129,7 +129,7 @@ export type CountInput = {
 }
 
 /** Whether a disk is known to be solid-state; an unknown one is treated as mechanical. */
-const isSolid = (d: Disk | undefined): boolean => d !== undefined && d.media !== 'HDD' && (d.media === 'SSD' || byThroughput(d))
+export const isSolid = (d: Disk | undefined): boolean => d !== undefined && d.media !== 'HDD' && (d.media === 'SSD' || byThroughput(d))
 
 /** How old a lease must be before its share of disk `id` may count less than granted. */
 const idleAfter = (id: string, f: CountInput): number =>

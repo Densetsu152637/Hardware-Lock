@@ -1,4 +1,4 @@
-import { amountsAt, defaultJobs, kindOfId, maxAmount, shareOf } from './demand'
+import { amountsAt, booksSolid, defaultJobs, kindOfId, maxAmount, shareOf } from './demand'
 import type { Kind, RuleDemand, Shares } from './demand'
 import { capacityIn, gpuId, mostOf, vramId } from './capacity'
 import type { Capacity } from './capacity'
@@ -61,7 +61,7 @@ export const wholeLoads = (amounts: Readonly<Record<string, Amount>>, caps: Read
 const scaled = (r: Request, cls: string, caps: Readonly<Record<string, Capacity>>, profiles: Profiles | undefined): Request => {
   if (!profiles) return { ...r, priors: r.amounts }
   const amounts = Object.fromEntries(Object.entries(r.amounts).map(([id, n]) =>
-    [id, r.exclusive.includes(id) ? n : Math.min(Math.max(Math.ceil(n * factorOf(profiles, cls, id)), 1), mostOf(capacityIn(caps, id)))]))
+    [id, r.exclusive.includes(id) ? n : Math.min(Math.max(Math.ceil(n * factorOf(profiles, cls, id, capacityIn(caps, id).solid && booksSolid(cls))), 1), mostOf(capacityIn(caps, id)))]))
   return { ...r, amounts, priors: r.amounts }
 }
 
@@ -69,7 +69,7 @@ const scaled = (r: Request, cls: string, caps: Readonly<Record<string, Capacity>
 const choosable = (d: RuleDemand): boolean => d.jobs !== undefined && d.jobs.adjustable && d.jobs.ask.kind === 'default'
 
 /** The amounts per id of the rules run at `j` (a rule adjustJobs may size at `j`, every other at its own count): the largest per id. */
-const rulesAt = (demands: readonly RuleDemand[], ids: readonly string[], cores: number, j: number | undefined, force = false): Record<string, Amount> =>
+const rulesAt = (demands: readonly RuleDemand[], ids: readonly string[], caps: Readonly<Record<string, Capacity>>, cores: number, j: number | undefined, force = false): Record<string, Amount> =>
   demands.reduce<Record<string, Amount>>((acc, d) => {
     const at = j !== undefined && (force || choosable(d)) ? j : d.jobs ? defaultJobs(d.jobs, cores) : 1
     const kinds = amountsAt(d, at, cores)
@@ -77,7 +77,9 @@ const rulesAt = (demands: readonly RuleDemand[], ids: readonly string[], cores: 
     for (const [kind, a] of Object.entries(kinds)) {
       const k = kindOfId(kind)
       if (k === undefined || a === undefined) continue
-      for (const id of idsOfKind(k, ids)) out[id] = maxAmount(out[id], a)
+      const term = d.terms[k]
+      const solid = term?.kind === 'fixed' ? term.solid : undefined
+      for (const id of idsOfKind(k, ids)) out[id] = maxAmount(out[id], solid !== undefined && capacityIn(caps, id).solid ? solid : a)
     }
     return out
   }, {})
@@ -105,15 +107,15 @@ export const planOf = (want: Want, asked: readonly string[], caps: Readonly<Reco
     return { ids: Object.keys(amounts).sort(), cls: '', fixed: requestOf(amounts, caps) }
   }
   const cls = [...new Set(want.demands.map(d => d.cls))].join('+')
-  const fixedAmounts = rulesAt(want.demands, ids, most, undefined)
+  const fixedAmounts = rulesAt(want.demands, ids, caps, most, undefined)
   const all = [...new Set([...ids, ...Object.keys(fixedAmounts)])].sort()
   const withIds = (a: Record<string, Amount>): Record<string, Amount> => ({ ...Object.fromEntries(all.map(id => [id, 'all' as Amount])), ...a })
   const learnt = (a: Record<string, Amount>): Request => scaled(requestOf(withIds(a), caps), cls, caps, profiles)
   if (want.adjustJobs && want.demands.some(choosable) && !cpu.mutex) {
     const lo = smallestJobs(cores)
-    return { ids: all, cls, elastic: { lo, hi: cores, at: j => learnt(rulesAt(want.demands, ids, most, j)) } }
+    return { ids: all, cls, elastic: { lo, hi: cores, at: j => learnt(rulesAt(want.demands, ids, caps, most, j)) } }
   }
-  const jobsAt = want.demands.some(d => d.jobs) && !cpu.mutex ? { jobsAt: { hi: most, at: (j: number) => learnt(rulesAt(want.demands, ids, most, j, true)) } } : {}
+  const jobsAt = want.demands.some(d => d.jobs) && !cpu.mutex ? { jobsAt: { hi: most, at: (j: number) => learnt(rulesAt(want.demands, ids, caps, most, j, true)) } } : {}
   return { ids: all, cls, fixed: learnt(fixedAmounts), ...jobsAt }
 }
 

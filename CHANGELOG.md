@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.3
+
+Jobs booked more than they use. This release books what a command really runs with.
+
+- An ordinary build or test run books 5 % of a solid-state disk instead of 20 to 30 %, a bulk copy, archive or clone 20 % instead of 80 %, and a names-only `acquire` 5 % instead of 25 % (`defaultShares`: new key `ssd`, which follows a `disk` you have set). Mechanical and unknown disks are booked as before. What was learned for solid-state disks starts anew under its own key, which older sessions never read.
+- `hardware_lock acquire` with `amounts` and a `hardware` label but no `resources` takes exactly those amounts. Until now a label that named no known hardware also took the device, half the graphics card and shares of RAM and graphics memory.
+- Job counts are read where they were missed: `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAKEFLAGS`, `GOMAXPROCS` and `DENO_JOBS` in front of the command, exported before it or set by `$env:`; `cargo -j=N`; percentages for `jest`, `vitest` and `playwright`; `mvn -T 0.5C`. Cargo's counts from the environment and its configuration are also booked while the owner is away. Such builds booked every core. A count that cannot be read, or that may not be in force, never lowers what is booked.
+- `cargo test --no-run` books its build only. `msbuild` without `/m` books 1 core and `mvn` without `-T` 2, instead of every core.
+- `cargo test` is learned apart from `cargo build`, so a test run is no longer sized by builds or the other way round. Until it has 3 runs of its own the builds' factor stands in.
+- Learning leaves out the load that other programs had before the job. On a machine in use, the estimates of small jobs crept up run by run. A tool lease no longer teaches the command class that its label happens to name, and the load of an external holder is no longer booked to the lease beside it.
+- Text in a program given to `node -e` or `python -c` that only names a build takes no lease, as in a here-document already.
+- Too little was booked for `make -j$(nproc)` and `make -kjN` (1 core), for `make -j$(sysctl -n hw.ncpu)` on macOS (nothing) and for a line of several commands of one tool (only the first counted).
+- Linux containers: capacity and free memory follow the container's own memory limit and CPU quota, not the host's.
+- The runner for other agents (`cli/run.mjs`) reclaims external holders whose process is gone on Linux and macOS. A holder that gives its image as a full Windows path is no longer taken for gone while it runs.
+
 ## 0.5.1
 
 - A build sized by a learned profile runs in the hardware reserved for it. Until now the reservation was compared with the size before learning, never fitted when the build had learned to need less, and the build was refused behind sessions that had queued after it. An owner that needs another amount than was reserved is judged at the place in line it had, its reservation goes back whenever it is refused, and the converted lease is learned from.
