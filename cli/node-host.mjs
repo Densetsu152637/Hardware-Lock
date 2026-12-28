@@ -72,8 +72,14 @@ async function run(argv, { timeoutMs }) {
       break
     default: {
       if (windows) throw new Error('Unsupported file operation')
-      const { stdout } = await probe(op, args, { timeout: timeoutMs, windowsHide: true })
-      return { exitCode: 0, stdout }
+      try {
+        const { stdout } = await probe(op, args, { timeout: timeoutMs, windowsHide: true })
+        return { exitCode: 0, stdout }
+      } catch (error) {
+        // An exit code is an answer (`ps` exits 1 for a process that is gone); not starting, or a time-out, is none.
+        if (typeof error.code !== 'number') throw error
+        return { exitCode: error.code, stdout: error.stdout ?? '' }
+      }
     }
   }
   return { exitCode: 0, stdout: '' }

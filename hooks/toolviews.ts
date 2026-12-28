@@ -194,7 +194,7 @@ export const TOOL_SCHEMA = {
   properties: {
     action: { type: 'string', enum: ['acquire', 'peek', 'wait', 'release', 'status'], description: 'acquire before a long run or to queue, peek to ask whether that would be granted now (takes nothing), wait to stay in line within the call until it is held, release when it is done, status to look.' },
     resources: { type: 'array', items: { type: 'string' }, description: 'acquire/release: resource ids or aliases: cpu, ram, gpu, vram, device, disk-<id>, "disk:D:", "disk" (disk of the working directory), "disks", "all". Release defaults to everything this agent took.' },
-    hardware: { type: 'string', description: 'acquire: a short label of the run (shown to others); an old-style label without resources maps to resources.' },
+    hardware: { type: 'string', description: 'acquire: a short label of the run (shown to others); an old-style label without resources and amounts maps to resources.' },
     reason: { type: 'string', description: 'acquire: what the run is, a short sentence (shown to waiting sessions).' },
     expectedMinutes: { type: 'number', minimum: 1, description: `acquire: how long you expect to hold it, in minutes (default ${DEFAULT_EXPECTED_MIN}).` },
     shareWithSubagents: { type: 'boolean', description: 'acquire, main loop only: its subagents are covered by these locks too (default: each agent owns its own).' },

@@ -105,7 +105,8 @@ test('shares: a names-only acquire takes cpu 1 core, ram and vram 25 %, gpu 50 %
 
 test('shares: the defaultShares option overrides keys it names, and invalid entries are reported', () => {
   const got = parseShares('{"cpu": 2, "disk": 50, "ram": 0, "tape": 3}')
-  expect(got.shares).toEqual({ ...DEFAULT_SHARES, cpu: 2, disk: 50 })
+  expect(got.shares).toEqual({ ...DEFAULT_SHARES, cpu: 2, disk: 50, ssd: 50 })
+  expect(parseShares('{"disk": 50, "ssd": 10}').shares).toMatchObject({ disk: 50, ssd: 10 })
   expect(got.invalid).toEqual(['defaultShares.ram', 'defaultShares.tape'])
   expect(parseShares('[1]').invalid).toHaveLength(1)
   expect(parseShares('').shares).toEqual(DEFAULT_SHARES)

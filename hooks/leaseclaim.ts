@@ -122,7 +122,7 @@ async function convert(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKin
   const now = await $.clock.now()
   const next: Lease = {
     ...res.lease, kind, amounts: fit.req.amounts, exclusive: [...fit.req.exclusive], reservedUntil: 0, acquiredAt: now, heartbeatAt: now, hardware: ask.hardware, reason: ask.reason,
-    shared: ask.shared, expectedEndAt: now + ask.minutes * MINUTE_MS, class: plan.cls || ask.hardware, ...(fit.jobs !== undefined ? { jobs: fit.jobs } : {}),
+    shared: ask.shared, expectedEndAt: now + ask.minutes * MINUTE_MS, class: plan.cls || (kind === 'tool' ? '' : ask.hardware), ...(fit.jobs !== undefined ? { jobs: fit.jobs } : {}),
     ...(fit.req.priors ? { priors: fit.req.priors } : {}),
   }
   if (await writeLeaseRecord($, v2Of(await layout(c, $)), res.name, next) !== 'kept') return admitHold(c, $, ask, kind, res, place)

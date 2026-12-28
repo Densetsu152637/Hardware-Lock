@@ -13,6 +13,7 @@ import { usedIn } from './samples'
 import { readSamples } from './sampler'
 import { attribute, emptyProfiles, isLearned, learned, parseProfiles, runOf } from './profiles'
 import type { Profiles, Run, Track } from './profiles'
+import { isSolid } from './diskuse'
 import type { Ctx, LeaseHold } from './state'
 
 // Learning on disk and in the session: each holder attributes measured use to its own leases at its heartbeat (a read
@@ -91,9 +92,12 @@ export async function attributeLeases(c: Ctx, $: EngineInterface, v: V2): Promis
       const kind = kindOfId(id)
       const measured = usedIn(s.derived, id)
       if (!kind || !LEARNED_KINDS.includes(kind) || measured === undefined || !isLearned(h.lease, id)) continue
-      // An external holder's memory is in every baseline taken after it began: it is no share of this lease's use.
-      const on = scan.active.filter(e => id in e.lease.amounts && e.lease.kind !== 'external')
-      const baseline = kind === 'ram' || kind === 'vram' ? h.lease.baselines?.[id] ?? s.baseline[id] ?? 0 : s.baseline[id] ?? 0
+      const isMemory = kind === 'ram' || kind === 'vram'
+      // An external holder's memory is in every baseline taken after it began: it is no share of this lease's use. Its load
+      // is in none, so there it is one of those that share the interval.
+      const on = scan.active.filter(e => id in e.lease.amounts && !(isMemory && e.lease.kind === 'external'))
+      // A load's own baseline only shows use beyond the grants: what others used before the lease is in the idle floor.
+      const baseline = isMemory ? h.lease.baselines?.[id] ?? s.baseline[id] ?? 0 : Math.max(s.baseline[id] ?? 0, s.floor?.[id] ?? 0)
       const solo = on.length === 1 && on[0]?.lease.leaseId === h.lease.leaseId && on.every(e => e.lease.acquiredAt <= prevAt) && !(await oldLockOn(c, $, v, id, s.at))
       const got = attribute({ measured, baseline, estimate, sumEstimates: on.reduce((sum, e) => sum + (e.lease.amounts[id] ?? 0), 0), solo })
       if (!got) continue
@@ -111,11 +115,13 @@ export const runsOf = (c: Ctx, h: LeaseHold): Run[] => {
   const t = c.s.tracks.get(h.lease.leaseId)
   c.s.tracks.delete(h.lease.leaseId)
   if (!t || !c.cfg.learn) return []
-  const cls = h.lease.class || h.lease.hardware.trim().toLowerCase()
+  const label = h.lease.hardware.trim().toLowerCase()
+  // A tool lease says only what its owner chose to take, under any label: it must not teach the command class of that name.
+  const cls = h.lease.kind === 'tool' ? `tool: ${label}` : h.lease.class || label
   return Object.entries(t.tracks).flatMap(([id, tr]) => {
     const shares = t.readShares[id] ?? []
     const share = shares.length > 0 ? shares.reduce((a, b) => a + b, 0) / shares.length : undefined
-    const got = runOf(cls, id, tr, h.lease.priors?.[id] ?? h.lease.amounts[id], share)
+    const got = runOf(cls, id, tr, h.lease.priors?.[id] ?? h.lease.amounts[id], share, isSolid(c.s.disks.find(d => d.id === id)))
     return got ? [got] : []
   })
 }

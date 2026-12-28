@@ -9,7 +9,7 @@ import type { Amount } from './records'
 export type Kind = 'cpu' | 'ram' | 'disk' | 'gpu' | 'vram' | 'device'
 
 /** One resource's prior: a fixed amount, linear in the parallelism `j`, or the whole resource. */
-export type Term = { kind: 'fixed'; n: number } | { kind: 'linear'; base: number; perJob: number } | { kind: 'all' }
+export type Term = { kind: 'fixed'; n: number; /** Disks: the amount on a solid-state one instead. */ solid?: number } | { kind: 'linear'; base: number; perJob: number } | { kind: 'all' }
 
 /** A tool's own job count: every core, every core but one, half of them, or a number. */
 export type Fallback = 'cores' | 'cores-1' | 'half' | number
@@ -31,28 +31,37 @@ export type RuleDemand = { cls: string; terms: Partial<Record<Kind, Term>>; jobs
 const fixed = (n: number): Term => ({ kind: 'fixed', n })
 const linear = (base: number, perJob: number): Term => ({ kind: 'linear', base, perJob })
 const ALL: Term = { kind: 'all' }
+/** What an ordinary job books of a solid-state disk (the owner's decision): many run side by side on one, and measured builds use less. */
+export const SOLID_JOB = 5
+/** What a bulk copy, archive or clone books of one: it moves data as fast as it can, but is measured far below a hard disk's 80. */
+const SOLID_BULK = 20
+/** A disk load: `n` on a mechanical or unknown disk, `solid` on a solid-state one. */
+const disk = (n: number, solid = SOLID_JOB): Term => ({ kind: 'fixed', n, solid })
 
 /** A static prior: its terms, and the tool whose flags give `j` when it is elastic. */
 type Prior = { terms: Partial<Record<Kind, Term>>; tool?: JobsTool; fallback?: Fallback; adjustable?: boolean }
 
 /** The static priors per workload class *(estimates)*; learned profiles scale them. */
 export const PRIORS: Readonly<Record<string, Prior>> = {
-  cargo: { terms: { cpu: linear(0, 1), ram: linear(1024, 768), disk: fixed(30) }, tool: 'cargo', fallback: 'cores', adjustable: true },
-  make: { terms: { cpu: linear(0, 1), ram: linear(512, 512), disk: fixed(30) }, tool: 'make', fallback: 1, adjustable: true },
-  'cmake --build': { terms: { cpu: linear(0, 1), ram: linear(512, 512), disk: fixed(30) }, tool: 'cmake', fallback: 'cores', adjustable: true },
-  ninja: { terms: { cpu: linear(0, 1), ram: linear(512, 512), disk: fixed(30) }, tool: 'ninja', fallback: 'cores', adjustable: true },
-  dotnet: { terms: { cpu: linear(0, 1), ram: linear(1024, 512), disk: fixed(30) }, tool: 'msbuild', fallback: 'cores' },
-  gradle: { terms: { cpu: linear(0, 1), ram: fixed(4096), disk: fixed(30) }, tool: 'gradle', fallback: 'cores' },
-  maven: { terms: { cpu: linear(0, 1), ram: fixed(4096), disk: fixed(30) }, tool: 'maven', fallback: 'cores' },
-  'go test': { terms: { cpu: linear(0, 1), ram: linear(1024, 256), disk: fixed(30) }, tool: 'go', fallback: 'cores' },
-  'npm build or test': { terms: { cpu: fixed(2), ram: fixed(2048), disk: fixed(20) } },
-  pytest: { terms: { cpu: linear(0, 1), ram: fixed(1024), disk: fixed(20) }, tool: 'pytest', fallback: 1 },
+  cargo: { terms: { cpu: linear(0, 1), ram: linear(1024, 768), disk: disk(30) }, tool: 'cargo', fallback: 'cores', adjustable: true },
+  make: { terms: { cpu: linear(0, 1), ram: linear(512, 512), disk: disk(30) }, tool: 'make', fallback: 1, adjustable: true },
+  'cmake --build': { terms: { cpu: linear(0, 1), ram: linear(512, 512), disk: disk(30) }, tool: 'cmake', fallback: 'cores', adjustable: true },
+  ninja: { terms: { cpu: linear(0, 1), ram: linear(512, 512), disk: disk(30) }, tool: 'ninja', fallback: 'cores', adjustable: true },
+  dotnet: { terms: { cpu: linear(0, 1), ram: linear(1024, 512), disk: disk(30) }, tool: 'msbuild', fallback: 'cores' },
+  // Without /m it builds one project at a time; `dotnet` passes /m by itself.
+  msbuild: { terms: { cpu: linear(0, 1), ram: linear(1024, 512), disk: disk(30) }, tool: 'msbuild', fallback: 1 },
+  gradle: { terms: { cpu: linear(0, 1), ram: fixed(4096), disk: disk(30) }, tool: 'gradle', fallback: 'cores' },
+  // Without -T it builds one module at a time; the second core is the JVM's own (compiler, collector).
+  maven: { terms: { cpu: linear(0, 1), ram: fixed(4096), disk: disk(30) }, tool: 'maven', fallback: 2 },
+  'go test': { terms: { cpu: linear(0, 1), ram: linear(1024, 256), disk: disk(30) }, tool: 'go', fallback: 'cores' },
+  'npm build or test': { terms: { cpu: fixed(2), ram: fixed(2048), disk: disk(20) } },
+  pytest: { terms: { cpu: linear(0, 1), ram: fixed(1024), disk: disk(20) }, tool: 'pytest', fallback: 1 },
   // Test runners: their workers are their cores; memory and disk are fixed.
-  'node test': { terms: { cpu: linear(0, 1), ram: fixed(2048), disk: fixed(20) }, tool: 'node', fallback: 'cores-1' },
-  'jest or vitest': { terms: { cpu: linear(0, 1), ram: fixed(2048), disk: fixed(20) }, tool: 'jest', fallback: 'cores-1' },
-  playwright: { terms: { cpu: linear(0, 1), ram: fixed(4096), disk: fixed(20) }, tool: 'playwright', fallback: 'half' },
-  'deno test': { terms: { cpu: linear(0, 1), ram: fixed(1024), disk: fixed(20) }, tool: 'deno', fallback: 1 },
-  unittest: { terms: { cpu: fixed(1), ram: fixed(1024), disk: fixed(20) } },
+  'node test': { terms: { cpu: linear(0, 1), ram: fixed(2048), disk: disk(20) }, tool: 'node', fallback: 'cores-1' },
+  'jest or vitest': { terms: { cpu: linear(0, 1), ram: fixed(2048), disk: disk(20) }, tool: 'jest', fallback: 'cores-1' },
+  playwright: { terms: { cpu: linear(0, 1), ram: fixed(4096), disk: disk(20) }, tool: 'playwright', fallback: 'half' },
+  'deno test': { terms: { cpu: linear(0, 1), ram: fixed(1024), disk: disk(20) }, tool: 'deno', fallback: 1 },
+  unittest: { terms: { cpu: fixed(1), ram: fixed(1024), disk: disk(20) } },
   // A built test program: its test threads are its cores; nothing is compiled.
   'cargo test binary': { terms: { cpu: linear(0, 1), ram: fixed(2048) } },
   benchmark: { terms: { cpu: ALL, ram: fixed(1024) } },
@@ -63,9 +72,14 @@ export const PRIORS: Readonly<Record<string, Prior>> = {
   'gpu benchmark': { terms: { cpu: fixed(2), ram: fixed(4096), gpu: ALL, vram: ALL } },
   emulator: { terms: { cpu: fixed(4), ram: fixed(4096), device: fixed(1) } },
   flashing: { terms: { device: fixed(1) } },
-  'bulk io': { terms: { disk: fixed(80) } },
+  'bulk io': { terms: { disk: disk(80, SOLID_BULK) } },
   'disk benchmark': { terms: { disk: ALL } },
 }
+
+/** The class of a `cargo test` that runs its tests. */
+export const CARGO_TEST_CLASS = 'cargo test run'
+/** Whether a class is Cargo's: a build, or a test run. */
+export const isCargoClass = (cls: string): boolean => cls === 'cargo' || cls === CARGO_TEST_CLASS
 
 /** The class of each built-in rule label. */
 const CLASS_OF_LABEL: Readonly<Record<string, string>> = {
@@ -79,7 +93,7 @@ const CLASS_OF_LABEL: Readonly<Record<string, string>> = {
   'cargo flash': 'flashing', 'fastboot flash': 'flashing', 'flash image': 'flashing',
   'bulk copy or disk benchmark': 'bulk io', dd: 'disk benchmark', 'recursive copy': 'bulk io', archive: 'bulk io',
   'PowerShell copy or archive': 'bulk io', 'docker build': 'bulk io', 'git clone': 'bulk io',
-  cargo: 'cargo', 'cargo test binary': 'cargo test binary', 'npm build or test': 'npm build or test', pytest: 'pytest', dotnet: 'dotnet', msbuild: 'dotnet',
+  cargo: 'cargo', 'cargo test binary': 'cargo test binary', 'npm build or test': 'npm build or test', pytest: 'pytest', dotnet: 'dotnet', msbuild: 'msbuild',
   'gradle or maven': 'gradle', make: 'make', ninja: 'ninja', 'cmake --build': 'cmake --build', 'go test ./...': 'go test',
   'node --test': 'node test', jest: 'jest or vitest', 'vitest run': 'jest or vitest', 'playwright test': 'playwright', 'deno test': 'deno test', unittest: 'unittest',
 }
@@ -106,7 +120,7 @@ const userTerms = (resources: readonly string[], demand: Readonly<Record<string,
 })
 
 /** What a matched rule names: its label, its resources, its user `demand` if any, and the command it matched. */
-export type MatchedRule = { label: string; resources: readonly string[]; demand?: Readonly<Record<string, Amount>>; segment: string; isUser: boolean }
+export type MatchedRule = { label: string; resources: readonly string[]; demand?: Readonly<Record<string, Amount>>; segment: string; /** The counts set for it by variable (linevars.ts). */ counts?: string; isUser: boolean }
 
 /**
  * The demand of one matched rule: a user rule's own `demand` (its other resources whole), a built-in rule's prior with the
@@ -118,17 +132,20 @@ export const demandOf = (m: MatchedRule): RuleDemand => {
   const prior = cls === undefined ? undefined : PRIORS[cls]
   if (cls === undefined || !prior) return { cls: m.label, terms: wholeTerms(m.resources) }
   const terms = { ...wholeTerms(m.resources.filter(r => !(r in prior.terms))), ...prior.terms }
+  const asked = m.counts ? `${m.counts} ${m.segment}` : m.segment
   if (cls === 'cargo test binary') {
-    const threads = testThreadsOf(m.segment)
+    const threads = testThreadsOf(asked)
     return { cls, terms, jobs: { ask: threads === undefined ? { kind: 'default' } : { kind: 'given', j: threads }, fallback: 'cores', adjustable: false } }
   }
   if (!prior.tool) return { cls, terms }
-  const isTest = cls === 'cargo' && /\bcargo\s+(?:\+\S+\s+)?test\b/.test(m.segment)
+  // `--no-run` only compiles.
+  const isTest = cls === 'cargo' && /\bcargo\s+(?:\+\S+\s+)?test\b/.test(m.segment) && !/\s--no-run(?=\s|$)/.test(m.segment)
   const jobs: Elastic = {
-    ask: jobsOf(prior.tool, m.segment), fallback: prior.fallback ?? 'cores', adjustable: prior.adjustable === true,
-    ...(isTest ? { testThreads: testThreadsOf(m.segment) ?? 'cores' } : {}),
+    ask: jobsOf(prior.tool, asked), fallback: prior.fallback ?? 'cores', adjustable: prior.adjustable === true,
+    ...(isTest ? { testThreads: testThreadsOf(asked) ?? 'cores' } : {}),
   }
-  return { cls, terms, jobs }
+  // Tests load the cores unlike the build before them: learned apart, or each would be sized by the other's use.
+  return { cls: isTest ? CARGO_TEST_CLASS : cls, terms, jobs }
 }
 
 /** A term at parallelism `j`: the whole resource, or its amount (capped at capacity where the demand is resolved). */
@@ -166,17 +183,17 @@ export const kindOfId = (id: string): Kind | undefined => {
   return id === 'disk' || id.startsWith('disk-') ? 'disk' : undefined
 }
 
-/** The default share of a names-only tool acquire: cpu in cores; ram, vram, gpu compute and disk load in percent of capacity. */
-export type Shares = { cpu: number; ram: number; vram: number; gpu: number; disk: number }
+/** The default share of a names-only tool acquire: cpu in cores; ram, vram, gpu compute and disk load in percent of capacity (`ssd`: of a solid-state disk's). */
+export type Shares = { cpu: number; ram: number; vram: number; gpu: number; disk: number; ssd: number }
 
-/** The user's decision: cpu 1 core, ram and vram 25 %, gpu compute 50 %, disk 25 % (a device is always whole). */
-export const DEFAULT_SHARES: Readonly<Shares> = { cpu: 1, ram: 25, vram: 25, gpu: 50, disk: 25 }
+/** The user's decision: cpu 1 core, ram and vram 25 %, gpu compute 50 %, disk 25 %, a solid-state one 5 % (a device is always whole). */
+export const DEFAULT_SHARES: Readonly<Shares> = { cpu: 1, ram: 25, vram: 25, gpu: 50, disk: 25, ssd: SOLID_JOB }
 
 const PERCENT = 100
 
 /**
  * The `defaultShares` option: a JSON object with any of the keys of Shares (cpu in cores, the others in percent from
- * above 0 to 100). Keys not given keep the default; entries that are not valid are named in `invalid`. Never throws.
+ * above 0 to 100). Keys not given keep the default (`ssd` follows a `disk` that is); entries that are not valid are named in `invalid`. Never throws.
  */
 export const parseShares = (text: string): { shares: Shares; invalid: string[] } => {
   if (!text.trim()) return { shares: { ...DEFAULT_SHARES }, invalid: [] }
@@ -185,8 +202,9 @@ export const parseShares = (text: string): { shares: Shares; invalid: string[] }
   const valid = (k: string, v: unknown): v is number =>
     k in DEFAULT_SHARES && typeof v === 'number' && Number.isFinite(v) && v > 0 && (k === 'cpu' || v <= PERCENT)
   const entries = Object.entries(parsed)
+  const given: Partial<Shares> = Object.fromEntries(entries.filter((e): e is [string, number] => valid(e[0], e[1])))
   return {
-    shares: { ...DEFAULT_SHARES, ...Object.fromEntries(entries.filter(([k, v]) => valid(k, v))) },
+    shares: { ...DEFAULT_SHARES, ...(given.disk !== undefined ? { ssd: given.disk } : {}), ...given },
     invalid: entries.filter(([k, v]) => !valid(k, v)).map(([k]) => `defaultShares.${k}`),
   }
 }
@@ -200,14 +218,14 @@ export const jsonObject = (text: string): Record<string, unknown> | null => {
 }
 
 /** A resource's capacity as a share sees it: its amount, and whether it fell back to a 0.3 mutex (capacity 1). */
-export type ShareBase = { cap: number; mutex: boolean }
+export type ShareBase = { cap: number; mutex: boolean; /** A solid-state disk. */ solid?: true }
 
 /** The default share of resource `id`: a device, or a resource degraded to a mutex, is taken whole (1). */
 export const shareOf = (id: string, base: ShareBase, shares: Readonly<Shares>): number => {
   const kind = kindOfId(id)
   if (base.mutex || kind === undefined || kind === 'device') return base.cap
   if (kind === 'cpu') return Math.min(Math.max(Math.round(shares.cpu), 1), base.cap)
-  return Math.min(Math.max(Math.ceil((base.cap * shares[kind]) / PERCENT), 1), base.cap)
+  return Math.min(Math.max(Math.ceil((base.cap * shares[kind === 'disk' && base.solid ? 'ssd' : kind]) / PERCENT), 1), base.cap)
 }
 
 /** What checking a tool call's `amounts` found: the amounts per id, or why they are refused. */

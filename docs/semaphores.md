@@ -161,12 +161,14 @@ Amounts are integers in base units.
 - `{ jobs: true }`: elastic in a parallelism `j`.
 
 The static table below gives the **priors**; learned profiles scale them (section 5). *(All values est.)*
+Disk loads are for mechanical and unknown disks. Since 0.5.3 a job books 5 of a solid-state disk, and 20 where the table says 80 (the owner's
+decision: measured, builds use under 5 of one and bulk copies under 12).
 
 | Rule class | cpu | ram MiB | disk load | gpu load / vram |
 | - | - | - | - | - |
 | cargo build/test | `j` | `1024 + 768·j` | 30 | |
 | make, cmake --build, ninja | `j` | `512 + 512·j` | 30 | |
-| dotnet, msbuild; gradle, maven | `j` | `1024 + 512·j`; 4096 | 30 | |
+| dotnet, msbuild (`j` 1 without `/m`); gradle, maven (`j` 2 without `-T`) | `j` | `1024 + 512·j`; 4096 | 30 | |
 | go test ./... | `j` | `1024 + 256·j` | 30 | |
 | npm/pnpm/yarn build or test; pytest suite | 2; 1 (`-n N`: N) | 2048; 1024 | 20 | |
 | benchmarks, load generators, stress | all | 1024 (stress: all) | | |
@@ -182,7 +184,9 @@ been learned.
 
 **Parallelism `j`** comes from the matched build tool's own flag in the command (`-j N`, `--jobs N`, `-jN`,
 `CARGO_BUILD_JOBS=N`, `/m:N`, `--max-workers=N`, `pytest -n N`). Unbounded forms (`make -j`, `ninja -j 0`, `/m` with no
-number, `-n auto`) mean all cores; cargo's `-j -N` means `cores − N`. Otherwise, with `adjustJobs` on, `j` is the largest
+number, `-n auto`) and counts the shell works out (`-j$(nproc)`) mean all cores; a percentage is that share of them. A count set by variable (`linevars.ts`:
+`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAKEFLAGS`, `GOMAXPROCS`, `DENO_JOBS`) counts when it stands in front of the command or was
+exported before it, and each command of a line is sized; cargo's `-j -N` means `cores − N`. Otherwise, with `adjustJobs` on, `j` is the largest
 value in `[max(2, cores/4), cores]` that fits. Otherwise it is the tool's default (cargo, ninja, dotnet, msbuild, gradle:
 all cores; make: 1). `cargo test` also runs test threads equal to cores, so its cpu demand is
 `max(j, --test-threads or cores)`.
@@ -194,7 +198,7 @@ all cores; make: 1). `cargo test` also runs test threads equal to cores, so its 
 | cpu | 1 core |
 | ram, vram | 25 % of capacity |
 | gpu compute | 50 % of capacity |
-| disk load | 25 % of capacity |
+| disk load | 25 % of capacity, 5 % of a solid-state disk's |
 | device | whole (capacity 1) |
 
 These are user decisions, overridable with the `defaultShares` userConfig option (JSON, same keys).
@@ -215,7 +219,7 @@ These are user decisions, overridable with the `defaultShares` userConfig option
    release frees their leases, and the lease they run in, at once. Every answer that says to release names the owner's
    background jobs that have a lease of their own.
    Both the command's start and the release read this on the lock chain, so neither overtakes the other.
-3. Tool leases are learned by their `hardware` label like any class.
+3. Tool leases are learned by their `hardware` label, as `tool: <label>`, never as the command class of that name (0.5.3).
 
 The residual risk is a holder that grows beyond its share *after* others were admitted. It is stated in the tool
 description and in the README limits.
@@ -276,7 +280,8 @@ active: its use would otherwise be booked to the leases left.
 
 - **Solo interval**: exactly one live lease had demand on the resource for the whole interval, and no live 0.3 lock is on
   it. The lease records `measured − baseline` as a full sample. For memory, the baseline is the reading taken at its
-  admission.
+  admission. For a load it is at least the idle floor (0.5.3): what others used with no lease active, falling at once to a lower idle reading and capped at
+  the measured use, so load that was there before the job is not taught as the job's.
 - **Shared interval**: if `measured − baseline > 1.1 × Σ estimates`, each participant records a **raise-only** sample
   `estimate × (measured − baseline) / Σ estimates`. Otherwise it records nothing. Shared intervals can raise estimates
   but never lower them.
@@ -287,7 +292,8 @@ then updates
 its profile entry **under the guard** (release takes the guard for bridges anyway; when the guard is unavailable the
 update is dropped, not queued).
 
-- Key: `class|resourceId` (`class|ram@peak` for ram). `class` is the rule label, the user rule label, or the normalized tool `hardware` label.
+- Key: `class|resourceId` (`class|ram@peak` for ram). `class` is the rule label, the user rule label, or `tool: ` and the normalized tool `hardware` label. A `cargo test` that runs its tests is the class
+  `cargo test run` (0.5.3), for which the factor of `cargo` stands in until it has 3 runs. A solid-state disk's key ends in `@ssd`, with a floor of 1.
 - Stored value: a factor `f = run value / prior(j_run)` as an EWMA (α = 0.3) with count `n`, so elastic classes learn
   one factor across `j`.
 - Estimate: `prior(j) × max(f × 1.2, floor)` once `n ≥ 3`, else the prior. The floor is 0.25 for cpu, disk and gpu

@@ -22,6 +22,14 @@ function fixture(t) {
   return { root, run }
 }
 
+test('the exit code of a probe is an answer; one that cannot start throws', async () => {
+  const { engine } = await import('../cli/node-host.mjs')
+  const { process: host } = engine('fixture')
+  // `ps` exits 1 for a process that is gone: read as unknown, a dead holder would keep its hardware for good.
+  assert.deepEqual(await host.run([node, '-e', 'console.log("gone"); process.exit(1)'], { timeoutMs: 20000 }), { exitCode: 1, stdout: 'gone\n' })
+  await assert.rejects(host.run(['missing-hwlock-test-command'], { timeoutMs: 20000 }))
+})
+
 test('separate clients share the device, expose a bridge and release after a nonzero exit', t => {
   const { root, run } = fixture(t)
   const job = ['device', '--', node, '-e', 'console.log("unexpected")']

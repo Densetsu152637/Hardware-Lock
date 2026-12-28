@@ -3,7 +3,7 @@ import type { Lease } from './records'
 import { capacityIn, mostOf } from './capacity'
 import type { Capacity } from './capacity'
 import type { Shortfall } from './ledger'
-import { kindOfId } from './demand'
+import { CARGO_TEST_CLASS, kindOfId } from './demand'
 import type { RuleDemand } from './demand'
 import { jobsCount } from './jobs'
 import type { Want } from './plan'
@@ -76,7 +76,7 @@ export const barredWaiter = (sw: BusySwitch, w: WaiterAsk): boolean =>
   (sw.gpuBlocked && [...w.resources, ...Object.keys(w.amounts ?? {})].some(isCard)) || (w.jobs ?? 0) > sw.cores
 
 /** The classes whose tool uses every core by itself when no job count is given: a count the switch sets can only lower them. */
-const USES_EVERY_CORE: ReadonlySet<string> = new Set(['cargo', 'ninja'])
+const USES_EVERY_CORE: ReadonlySet<string> = new Set(['cargo', CARGO_TEST_CLASS, 'ninja'])
 
 /**
  * Whether the switch alone may choose a build's job count: only for a tool that would use every core by itself (cargo,

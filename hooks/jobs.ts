@@ -2,13 +2,14 @@
 
 import { nodeOptions } from './runners'
 
-/** How a command gave its parallelism: a number, all cores, all cores but N (cargo's `-j -N`), or not at all. */
-export type JobsAsk = { kind: 'given'; j: number } | { kind: 'all' } | { kind: 'minus'; n: number } | { kind: 'default' }
+/** How a command gave its parallelism: a number, all cores, a percentage of them, all cores but N (cargo's `-j -N`), or not at all. */
+export type JobsAsk = { kind: 'given'; j: number } | { kind: 'all' } | { kind: 'percent'; p: number } | { kind: 'minus'; n: number } | { kind: 'default' }
 
 /** The build tools whose flags are read. */
 export type JobsTool = 'cargo' | 'make' | 'ninja' | 'cmake' | 'msbuild' | 'gradle' | 'maven' | 'pytest' | 'go' | 'node' | 'jest' | 'playwright' | 'deno'
 
 const DEFAULT: JobsAsk = { kind: 'default' }
+const PERCENT = 100
 
 /** A positive whole number from text, or undefined. */
 const positive = (text: string | undefined): number | undefined => {
@@ -34,17 +35,27 @@ const given = (m: RegExpExecArray): JobsAsk | undefined => {
 
 const ALL = (): JobsAsk => ({ kind: 'all' })
 
+/** A percentage group as an ask. */
+const percent = (m: RegExpExecArray): JobsAsk | undefined => {
+  const p = Number(m[1])
+  return p > 0 ? { kind: 'percent', p } : undefined
+}
+
+/** What follows a flag given alone, or with a count the shell works out (`$(nproc)`, `$JOBS`): mostly every core, and never known to be fewer. */
+const OPEN = String.raw`(?:=?[$%\x60]|\s|$)`
+
 /** cargo: `-j N`, `-jN`, `--jobs N`, `--jobs=N`, `-j -N` (all cores but N), `CARGO_BUILD_JOBS=N` (also as a PowerShell `$env:`). */
 const cargoJobs = (s: string): JobsAsk => firstOf(s, [
   [/(?:^|\s)(?:-j|--jobs)(?:=|\s+)?-(\d+)(?=\s|$)/, m => { const n = positive(m[1]); return n === undefined ? undefined : { kind: 'minus', n } }],
-  [/(?:^|\s)(?:-j\s*|--jobs(?:=|\s+))(\d+)(?=\s|$)/, given],
+  [/(?:^|\s)(?:-j(?:=|\s*)|--jobs(?:=|\s+))(\d+)(?=\s|$)/, given],
   [/\bCARGO_BUILD_JOBS\s*=\s*['"]?(\d+)/, given],
 ])
 
-/** make: `-j N`, `-jN`, `--jobs=N`; a bare `-j` or `--jobs` means no limit. */
+/** make: `-j N`, `-jN`, `-kjN`, `--jobs=N`, else the same in MAKEFLAGS; a bare `-j` or `--jobs`, or a count the shell works out, means no limit. */
 const makeJobs = (s: string): JobsAsk => firstOf(s, [
-  [/(?:^|\s)(?:-j\s*|--jobs(?:=|\s+))(\d+)(?=\s|$)/, given],
-  [/(?:^|\s)(?:-j|--jobs)(?=\s|$)/, ALL],
+  [/(?:^|\s)(?:-[a-ik-zA-Z]*j\s*|--jobs(?:=|\s+))(\d+)(?=\s|$)/, given],
+  [new RegExp(String.raw`(?:^|\s)(?:-[a-ik-zA-Z]*j|--jobs)${OPEN}`), ALL],
+  [/\bMAKEFLAGS=(?:-?[a-ik-zA-Z]*j|--jobs=)(\d+)/, given],
 ])
 
 /** ninja: `-j N`; `-j 0` means no limit. */
@@ -53,10 +64,11 @@ const ninjaJobs = (s: string): JobsAsk => firstOf(s, [
   [/(?:^|\s)-j\s*(\d+)(?=\s|$)/, given],
 ])
 
-/** cmake --build: `--parallel N`, `-j N`; a bare `--parallel` or `-j` lets the native tool use every core. */
+/** cmake --build: `--parallel N`, `-j N`, else CMAKE_BUILD_PARALLEL_LEVEL; a bare `--parallel` or `-j` lets the native tool use every core. */
 const cmakeJobs = (s: string): JobsAsk => firstOf(s, [
   [/(?:^|\s)(?:--parallel|-j)(?:=|\s+)?(\d+)(?=\s|$)/, given],
-  [/(?:^|\s)(?:--parallel|-j)(?=\s|$)/, ALL],
+  [new RegExp(String.raw`(?:^|\s)(?:--parallel|-j)${OPEN}`), ALL],
+  [/\bCMAKE_BUILD_PARALLEL_LEVEL=(\d+)/, given],
 ])
 
 /** msbuild and dotnet: `/m:N`, `-m:N`, `/maxcpucount:N`; a bare `/m` means every core. */
@@ -68,20 +80,20 @@ const msbuildJobs = (s: string): JobsAsk => firstOf(s, [
 /** gradle: `--max-workers=N`. */
 const gradleJobs = (s: string): JobsAsk => firstOf(s, [[/--max-workers(?:=|\s+)(\d+)/, given]])
 
-/** maven: `-T N` or `-TN`; `-T NC` (N per core) means every core. */
+/** maven: `-T N` or `-TN`; `-T NC` is N per core. */
 const mavenJobs = (s: string): JobsAsk => firstOf(s, [
-  [/(?:^|\s)-T\s*\d+(?:\.\d+)?C(?=\s|$)/, ALL],
+  [/(?:^|\s)-T\s*(\d*\.?\d+)C(?=\s|$)/, m => ({ kind: 'percent', p: Number(m[1]) * PERCENT })],
   [/(?:^|\s)-T\s*(\d+)(?=\s|$)/, given],
 ])
 
 /** pytest (xdist): `-n N`; `-n auto` and `-n logical` mean every core. */
 const pytestJobs = (s: string): JobsAsk => firstOf(s, [
-  [/(?:^|\s)-n\s*(?:auto|logical)(?=\s|$)/, ALL],
+  [/(?:^|\s)(?:-n\s*|--numprocesses(?:=|\s+))(?:auto|logical)(?=\s|$)/, ALL],
   [/(?:^|\s)(?:-n\s*|--numprocesses(?:=|\s+))(\d+)(?=\s|$)/, given],
 ])
 
-/** go test: `-p N`. */
-const goJobs = (s: string): JobsAsk => firstOf(s, [[/(?:^|\s)-p(?:=|\s+)(\d+)(?=\s|$)/, given]])
+/** go test: `-p N`, else GOMAXPROCS. */
+const goJobs = (s: string): JobsAsk => firstOf(s, [[/(?:^|\s)-p(?:=|\s+)(\d+)(?=\s|$)/, given], [/\bGOMAXPROCS=(\d+)/, given]])
 
 /**
  * node --test: `--test-concurrency=N`; `--test-isolation=none` runs every file in the one process. Node ignores a flag
@@ -92,19 +104,23 @@ const nodeJobs = (s: string): JobsAsk => firstOf(nodeOptions(s), [
   [/(?:^|\s)--test-concurrency(?:=|\s+)(\d+)(?=\s|$)/, given],
 ])
 
-/** jest and vitest: `--maxWorkers=N`, `-w N`; in band (or with no file parallelism) one. A percentage is not read. */
+/** jest and vitest: `--maxWorkers=N`, `-w N`; in band (or with no file parallelism) one. Either may be a percentage of the cores. */
 const jestJobs = (s: string): JobsAsk => firstOf(s, [
   [/(?:^|\s)(?:-i|--runInBand|--no-file-parallelism)(?=\s|$)/, () => ({ kind: 'given', j: 1 })],
   [/(?:^|\s)(?:--maxWorkers|-w)(?:=|\s+)(\d+)(?=\s|$)/, given],
+  [/(?:^|\s)(?:--maxWorkers|-w)(?:=|\s+)(\d+(?:\.\d+)?)%/, percent],
 ])
 
-/** playwright: `--workers=N`, `-j N`. */
-const playwrightJobs = (s: string): JobsAsk => firstOf(s, [[/(?:^|\s)(?:--workers|-j)(?:=|\s+)(\d+)(?=\s|$)/, given]])
+/** playwright: `--workers=N`, `-j N`, or a percentage of the cores. */
+const playwrightJobs = (s: string): JobsAsk => firstOf(s, [
+  [/(?:^|\s)(?:--workers|-j)(?:=|\s+)(\d+)(?=\s|$)/, given],
+  [/(?:^|\s)(?:--workers|-j)(?:=|\s+)(\d+(?:\.\d+)?)%/, percent],
+])
 
-/** deno test: `--parallel` runs on every core. */
-const denoJobs = (s: string): JobsAsk => firstOf(s, [[/(?:^|\s)--parallel(?=\s|$)/, ALL]])
+/** deno test: `--parallel` runs on DENO_JOBS cores, or on every core; without the flag that variable does nothing. */
+const denoJobs = (s: string): JobsAsk => (/(?:^|\s)--parallel(?=\s|$)/.test(s) ? firstOf(s, [[/\bDENO_JOBS=(\d+)/, given], [/^/, ALL]]) : DEFAULT)
 
-/** The parallelism `segment` (one command, quoted text removed) asks of `tool`. */
+/** The parallelism `segment` (one command, quoted text removed, the counts set for it by variable in front) asks of `tool`. A flag wins over a variable. */
 export const jobsOf = (tool: JobsTool, segment: string): JobsAsk => {
   switch (tool) {
     case 'cargo': return cargoJobs(segment)
@@ -123,8 +139,9 @@ export const jobsOf = (tool: JobsTool, segment: string): JobsAsk => {
   }
 }
 
-/** cargo test's `--test-threads N` (after `--`), or undefined when not given: it then runs as many test threads as cores. */
-export const testThreadsOf = (segment: string): number | undefined => positive(/--test-threads(?:=|\s+)(\d+)/.exec(segment)?.[1])
+/** cargo test's `--test-threads N` (after `--`), else RUST_TEST_THREADS, or undefined when neither is given: it then runs as many test threads as cores. */
+export const testThreadsOf = (segment: string): number | undefined =>
+  positive(/--test-threads(?:=|\s+)(\d+)/.exec(segment)?.[1]) ?? positive(/\bRUST_TEST_THREADS=(\d+)/.exec(segment)?.[1])
 
 /**
  * The parallelism an ask comes to on a machine with `cores` cores: a given number as it is, every core, every core but N
@@ -134,6 +151,7 @@ export const jobsCount = (ask: JobsAsk, cores: number, fallback: number): number
   switch (ask.kind) {
     case 'given': return ask.j
     case 'all': return cores
+    case 'percent': return Math.max(Math.floor((cores * ask.p) / PERCENT), 1)
     case 'minus': return Math.max(cores - ask.n, 1)
     case 'default': return fallback
   }
