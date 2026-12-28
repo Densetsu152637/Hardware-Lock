@@ -14,7 +14,8 @@ import type { AdmitResult } from './admit'
 import { capacitiesFor } from './machine'
 import { addUsage } from './ledger'
 import { fitInto, planOf } from './plan'
-import type { Want } from './plan'
+import type { Plan, Want } from './plan'
+import { readProfiles } from './profilesio'
 import { coveringLease, dropLeaseNow, ensureLeaseBeat, holdsAll, keptLeasesOf, leaseIds, releaseLease, toolLeasesOf } from './leasehold'
 import type { RunKind, RunOutcome } from './holds'
 import { MINUTE_MS, serial } from './state'
@@ -49,6 +50,24 @@ const toolIdsOf = (c: Ctx, who: Who): string[] => toolLeasesOf(c, who).flatMap(l
 export const reservationOf = (c: Ctx, who: Who): LeaseHold | undefined =>
   [...c.s.leases.values()].find(h => h.lease.kind === 'reservation' && h.refs === 0 && h.who.sessionId === who.sessionId && h.who.agentId === who.agentId)
 
+/** The owner's unused reservation when it now asks for all the resources (`ids`) that holds: it was made for the place in line that this ask takes over. */
+export const reservedBefore = (c: Ctx, who: Who, ids: readonly string[]): LeaseHold | undefined => {
+  const reserved = reservationOf(c, who)
+  return reserved && leaseIds(reserved).every(id => ids.includes(id)) ? reserved : undefined
+}
+
+/** The place in line that an ask for `ids` is judged at while its owner's reservation stands: the one the reservation was made for, or everybody who queued behind it would now go first. */
+const placeOf = (c: Ctx, who: Who, ids: readonly string[]): { place?: number } => {
+  const place = reservedBefore(c, who, ids)?.place
+  return place === undefined ? {} : { place }
+}
+
+/** The plan of `ask` as its admission sizes it, learned profiles included: a reservation is judged by the size it was made for. */
+async function planFor(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise<Plan> {
+  const l = await layout(c, $)
+  return planOf(ask.want, ask.ids, await capacitiesFor(c, $, l, ask.ids), c.cfg.learn ? await readProfiles($, v2Of(l)) : undefined)
+}
+
 /** The job count a build of `who` was held to when it was queued: its reservation, or else its place in line, is sized for that. */
 export const queuedLimit = (c: Ctx, who: Who): number | undefined => {
   const reserved = reservationOf(c, who)
@@ -64,13 +83,13 @@ function keep(c: Ctx, $: EngineInterface, who: Who, res: Extract<AdmitResult, { 
   return hold
 }
 
-/** Admits a new lease of `kind` for `ask` (replacing the lease `replaces` in the same step) and keeps it in the session. */
-async function admitHold(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKind, replaces?: LeaseHold): Promise<LeaseTaken | LeaseRefusal> {
+/** Admits a new lease of `kind` for `ask` (replacing the reservation `replaces` in the same step, judged at `place` in line) and keeps it in the session. */
+async function admitHold(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKind, replaces?: LeaseHold, place?: { place?: number }): Promise<LeaseTaken | LeaseRefusal> {
   const gen = c.generation
   const l = await layout(c, $)
   tick(c, await $.clock.now())
   const res = await admit(c, $, l, {
-    who: ask.who, ids: ask.ids, want: ask.want, deadline: ask.deadline, exempt: toolIdsOf(c, ask.who), own: keptLeasesOf(c, ask.who).map(h => h.lease.leaseId), ...(replaces ? { replaces: replaces.name } : {}),
+    who: ask.who, ids: ask.ids, want: ask.want, deadline: ask.deadline, exempt: toolIdsOf(c, ask.who), own: keptLeasesOf(c, ask.who).map(h => h.lease.leaseId), ...(replaces ? { replaces: replaces.name } : {}), ...place,
     info: {
       sessionId: ask.who.sessionId, agentId: ask.who.agentId, agentName: await agentNameOf(c, $, ask.who.agentId), hardware: ask.hardware, reason: ask.reason,
       kind, shared: ask.shared, minutes: ask.minutes, reserveMs: kind === 'reservation' ? STALE_MS : 0,
@@ -96,16 +115,17 @@ async function admitHold(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseK
 async function convert(c: Ctx, $: EngineInterface, ask: LeaseAsk, kind: LeaseKind): Promise<LeaseTaken | LeaseRefusal | null> {
   const res = reservationOf(c, ask.who)
   if (!res) return null
-  const l = await layout(c, $)
-  const plan = planOf(ask.want, ask.ids, await capacitiesFor(c, $, l, ask.ids))
+  const plan = await planFor(c, $, ask)
   const fit = fitInto(plan, res.lease)
-  if (!fit) return admitHold(c, $, ask, kind, res)
+  const place = placeOf(c, ask.who, plan.ids)
+  if (!fit) return admitHold(c, $, ask, kind, res, place)
   const now = await $.clock.now()
   const next: Lease = {
     ...res.lease, kind, amounts: fit.req.amounts, exclusive: [...fit.req.exclusive], reservedUntil: 0, acquiredAt: now, heartbeatAt: now, hardware: ask.hardware, reason: ask.reason,
     shared: ask.shared, expectedEndAt: now + ask.minutes * MINUTE_MS, class: plan.cls || ask.hardware, ...(fit.jobs !== undefined ? { jobs: fit.jobs } : {}),
+    ...(fit.req.priors ? { priors: fit.req.priors } : {}),
   }
-  if (await writeLeaseRecord($, v2Of(l), res.name, next) !== 'kept') return admitHold(c, $, ask, kind, res)
+  if (await writeLeaseRecord($, v2Of(await layout(c, $)), res.name, next) !== 'kept') return admitHold(c, $, ask, kind, res, place)
   res.lease = next
   res.pinned = kind === 'tool'
   res.refs = kind === 'tool' ? 0 : 1
@@ -216,12 +236,6 @@ export function acquireLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Promise
   })
 }
 
-/** Whether the owner's reservation holds all that `ask` wants. */
-async function reservationFits(c: Ctx, $: EngineInterface, ask: LeaseAsk, reserved: LeaseHold): Promise<boolean> {
-  const l = await layout(c, $)
-  return fitInto(planOf(ask.want, ask.ids, await capacitiesFor(c, $, l, ask.ids)), reserved.lease) !== null
-}
-
 /**
  * Settles the owner's unused reservation for a `wait` that is in line, in one step on the lock chain: one that holds all
  * the wait asks for becomes its lease (handed over with `onTaken`); one for something else goes back, because it would be
@@ -231,7 +245,7 @@ export function settleReservation(c: Ctx, $: EngineInterface, ask: LeaseAsk): Pr
   return serial(c, async () => {
     const reserved = reservationOf(c, ask.who)
     if (!reserved) return
-    if (!ask.abandoned?.() && (await reservationFits(c, $, ask, reserved))) {
+    if (!ask.abandoned?.() && fitInto(await planFor(c, $, ask), reserved.lease)) {
       const got = await convert(c, $, ask, 'tool')
       if (got) await handOver(c, $, ask, got)
     }
@@ -252,10 +266,11 @@ export async function peekLease(c: Ctx, $: EngineInterface, ask: LeaseAsk): Prom
   if (own) return 'kind' in own ? own : { ok: true, held: own.hold }
   const l = await layout(c, $)
   const reserved = reservationOf(c, ask.who)
-  if (reserved && (await reservationFits(c, $, ask, reserved))) return { ok: true, held: reserved }
+  const plan = await planFor(c, $, ask)
+  if (reserved && fitInto(plan, reserved.lease)) return { ok: true, held: reserved }
   tick(c, await $.clock.now())
   return admit(c, $, l, {
-    who: ask.who, ids: ask.ids, want: ask.want, deadline: ask.deadline, exempt: toolIdsOf(c, ask.who), look: true, ...(reserved ? { replaces: reserved.name } : {}),
+    who: ask.who, ids: ask.ids, want: ask.want, deadline: ask.deadline, exempt: toolIdsOf(c, ask.who), look: true, ...(reserved ? { replaces: reserved.name, ...placeOf(c, ask.who, plan.ids) } : {}),
     info: { sessionId: ask.who.sessionId, agentId: ask.who.agentId, hardware: ask.hardware, reason: ask.reason, kind: 'tool', shared: ask.shared, minutes: ask.minutes, reserveMs: 0 },
   })
 }

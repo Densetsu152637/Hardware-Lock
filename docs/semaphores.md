@@ -446,13 +446,15 @@ entry in place; a release without names, or of resources it holds no lease on, t
 - A command or acquire of that owner converts the reservation **on the session's `serial` chain**, only when its demand
   is ≤ the reserved amounts on every resource. It rewrites the record to its kind and demand, which frees the remainder.
 - A second concurrent command finds no reservation and is admitted normally.
+  The demand is sized as in the admission, learned profiles included, and the record keeps the priors to learn from.
 - A larger demand is admitted under the guard, with the reservation's amounts counted as free to it and removed in the
-  same critical section.
-- Refused all the same, the owner goes back in line with the time it had registered at before the reservation, and then the
-  reservation is given back. It stays only when it holds all that is asked for, or when the request leaves out one of its
-  resources (it was made for something else).
+  same critical section. The owner is judged at the time it had registered at before the reservation: who queued after that
+  is behind it.
+- Refused all the same, the owner goes back in line with that time, and then the reservation is given back, so that an entry
+  and a reservation for the same never stand side by side. It stays only when the request leaves out one of its resources
+  (it was made for something else).
 - A build that was held to a job count when it was queued keeps that count at its next try, also once the owner of the PC
-  has left: its entry and its reservation are sized for it.
+  has left: its entry and its reservation are sized for it. A `wait` or an acquire for the same cores keeps the count.
 
 **Queue**: waiter files gain `amounts`. A waiter without them (0.3) counts as exclusive. Small jobs backfill until a
 waiter ages; then its demand is claimed (A12).

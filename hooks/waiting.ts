@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import type { Amount, Lease, Owner, Waiter } from './records'
+import type { Amount, Owner, Waiter } from './records'
 import { DEFAULT_EXPECTED_MIN, POLL_MS, QUEUE_SCAN, STALE_MS, freedNote, freedPrompt, hasLapsed, lapsedPrompt, ownerKeyOf, queueOf } from './logic'
 import type { Who } from './logic'
 import { agentNameOf, agentRunning } from './agents'
@@ -11,7 +11,7 @@ import { dequeue, dropWaiter, readWaiters, readWaitersSettled, touchWaiter, wait
 import { setStatus } from './panelive'
 import { dropHold, releaseHold, reservedHolds } from './holds'
 import { dropLease, dropReservation, releaseLease } from './leasehold'
-import { acquireLease, reservationOf, reserveLease } from './leaseclaim'
+import { acquireLease, reservationOf, reserveLease, reservedBefore } from './leaseclaim'
 import type { LeaseAsk } from './leaseclaim'
 import { capacitiesFor } from './machine'
 import { liveFor } from './sampler'
@@ -56,39 +56,41 @@ const registeredBefore = (ask: QueueAsk): number | undefined => {
   return isSame ? before.registeredAt : undefined
 }
 
-/** The owner's unused reservation when `ask` wants every resource it holds: it was made for the place in line that `ask` now takes over. */
-const reservedBefore = (c: Ctx, ask: QueueAsk): LeaseHold | undefined => {
-  const reserved = reservationOf(c, ask.who)
-  return reserved && Object.keys(reserved.lease.amounts).every(id => ask.ids.includes(id) || id in (ask.amounts ?? {})) ? reserved : undefined
+/**
+ * The job count the owner's build is held to, for an ask that does not say (a `wait` or an acquire): the one of the entry, or
+ * of the reservation, whose place it takes over, while the cores are the same. They were sized for that count.
+ */
+const limitBefore = (c: Ctx, ask: QueueAsk, reserved: LeaseHold | undefined): number | undefined => {
+  const cpu = ask.amounts?.cpu
+  const entry = c.s.waits.get(ownerKeyOf(ask.who)) ?? ask.call?.before
+  return [{ cores: entry?.amounts?.cpu, limit: entry?.limit }, { cores: reserved?.lease.amounts.cpu, limit: reserved?.limit }]
+    .find(x => cpu !== undefined && x.cores === cpu && x.limit !== undefined)?.limit
 }
-
-/** Whether `ask` wants more of some resource than `lease` holds. */
-const outgrows = (ask: QueueAsk, lease: Lease): boolean => [...new Set([...ask.ids, ...Object.keys(ask.amounts ?? {})])].some(id => {
-  const n = ask.amounts?.[id] ?? 'all'
-  return n === 'all' ? !lease.exclusive.includes(id) : n > (lease.amounts[id] ?? 0)
-})
 
 /**
  * Puts an owner in line for a set (keeping its place if it is queued already) and starts polling for it. The owner is in
  * this session's line at once; its entry is written behind that (`written`), one write at a time, and a write that is
  * slow or fails is made again by the next poll. While a `wait` call of the owner is open its entry is that call's: a
- * command refused beside it does not replace it. A reservation the poll had made for the owner and that is too small for
- * the set goes back once the owner is in line again, with the place the reservation was made for: kept, it would idle and
- * stand in its owner's own way. A `wait` settles its reservation itself.
+ * command refused beside it does not replace it. A reservation the poll had made for the owner goes back once the owner
+ * is in line again for all that it holds, with the place the reservation was made for: kept, it would idle and stand in
+ * its owner's own way. A `wait` settles its reservation itself.
  */
 async function queueOwner(c: Ctx, $: EngineInterface, look: Look, ask: QueueAsk): Promise<{ written: Promise<void> }> {
   const { who } = ask
   const key = ownerKeyOf(who)
   const isTaken = () => { const open = openCallOf(c.s.waits.get(key)); return open !== undefined && open !== ask.call }
   if (isTaken()) return { written: Promise.resolve() }
-  const place = reservedBefore(c, ask)?.place
+  const wanted = [...ask.ids, ...Object.keys(ask.amounts ?? {})]
+  const before = reservedBefore(c, who, wanted)
+  const place = before?.place
+  const limit = ask.limit ?? limitBefore(c, ask, before)
   const registeredAt = c.s.waits.get(key)?.registeredAt ?? place ?? registeredBefore(ask) ?? (await registeredOnDisk($, look, key))
   // Read the line again after the awaits: a queueing of the same owner meanwhile keeps its place.
-  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, askedAt: look.now, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}), ...(ask.jobs !== undefined ? { jobs: ask.jobs } : {}), ...(ask.limit !== undefined ? { limit: ask.limit } : {}), ...(ask.call ? { call: ask.call } : {}) }
+  const wait: Wait = { who, resources: ask.ids, hardware: ask.hardware, reason: ask.reason, registeredAt: c.s.waits.get(key)?.registeredAt ?? registeredAt, askedAt: look.now, agentName: await agentNameOf(c, $, who.agentId), ...(ask.amounts ? { amounts: ask.amounts } : {}), ...(ask.jobs !== undefined ? { jobs: ask.jobs } : {}), ...(limit !== undefined ? { limit } : {}), ...(ask.call ? { call: ask.call } : {}) }
   if (isTaken()) return { written: Promise.resolve() }
   c.s.waits.set(key, wait)
-  const reserved = ask.call ? undefined : reservedBefore(c, ask)
-  if (reserved && outgrows(ask, reserved.lease)) void dropReservation(c, $, reserved).catch(() => undefined) // left over, it expires
+  const reserved = ask.call ? undefined : reservedBefore(c, who, wanted)
+  if (reserved) void dropReservation(c, $, reserved).catch(() => undefined) // left over, it expires
   startPoll(c, $)
   setStatus(c, $)
   return { written: touchWaiter(c, $, look.l, key, wait, look.now).catch(() => undefined) }

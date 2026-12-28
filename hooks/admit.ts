@@ -41,6 +41,8 @@ import type { Ctx } from './state'
 /** What an admission asks: the owner, the resource ids its job needs, what it wants of them, the lease's fields, the deadline and a lease it replaces. */
 export type AdmitAsk = {
   who: Who; ids: readonly string[]; want: Want; info: Omit<LeaseInfo, 'class'> & { class?: string }; deadline: number; replaces?: string
+  /** When the owner registered in line, for one whose entry went when the reservation it replaces was made: it is judged as still in line there. */
+  place?: number
   /** Resources the owner holds under a pinned tool lease: aged waiters' claims on them are waived (F7). */
   exempt?: readonly string[]
   /** The ids of the owner's own leases that only its release ends: a refusal says when they are in the way. */
@@ -125,6 +127,12 @@ export const askedOf = (plan: Plan): Record<string, Amount> => {
   return Object.fromEntries(Object.entries(req.amounts).map(([id, n]): [string, Amount] => [id, req.exclusive.includes(id) ? 'all' : n]))
 }
 
+/** The owner of `ask` as a waiter that registered at `place`. */
+const inLineAt = ({ who, info }: AdmitAsk, plan: Plan, place: number, now: number): Waiter => ({
+  sessionId: who.sessionId, agentId: who.agentId, hardware: info.hardware, reason: info.reason, resources: plan.ids, amounts: askedOf(plan),
+  registeredAt: place, heartbeatAt: now, askedAt: now, idleShares: true,
+})
+
 /** The admission's answer from its serial step. */
 const answerOf = (step: StepResult, plan: Plan, caps: Record<string, Capacity>, ledgerOnly: string[], locks: LockHeld[], claimants: Record<string, Waiter>, counted: (active: readonly Lease[]) => Lease[]): AdmitResult => {
   const asked = askedOf(plan)
@@ -187,7 +195,8 @@ async function admitOnce(c: Ctx, $: EngineInterface, l: Layout, ask: AdmitAsk, b
   const holders = holdersText(ask.who, ask.info.hardware)
   const precreated = ask.look ? [] : await precreate(c, $, l, bridgeIds, holders)
   // A waiter the owner's switch bars claims nothing: capacity held back for it would idle for as long as the switch is on.
-  const ahead = busy ? list.waiters.filter(w => !barredWaiter(busy.sw, w)) : list.waiters
+  const line = busy ? list.waiters.filter(w => !barredWaiter(busy.sw, w)) : list.waiters
+  const ahead = ask.place === undefined || line.some(w => ownerKeyOf(w) === ownerKeyOf(ask.who)) ? line : [...line, inLineAt(ask, plan, ask.place, now)]
   let claimants: Record<string, Waiter> = {}
   // An old lease's idle share of a disk counts at what is still used of it (diskuse.ts); every other amount in full.
   const measured = Object.fromEntries(Object.entries(inputs.live).map(([id, r]) => [id, r.used]))
