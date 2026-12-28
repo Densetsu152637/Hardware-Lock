@@ -32,6 +32,11 @@ const R = (pattern: string, resources: string[], label: string, kind?: 'build', 
 /** Forms that only list or print: never a job, whatever the tool. */
 const NOOP = /(?:^|\s)(?:--help|--version)(?:\s|$)/i
 const GPU_JOB = ['gpu', 'vram', 'ram']
+/**
+ * A Python file that trains, as the script a command runs: `train` in the file's own name. A test of such a script
+ * (`test_train.py`, `train_coverage_test.py`) does not train, and `train` inside another word (`constraints.py`) says nothing.
+ */
+const TRAIN_FILE = String.raw`(?:\S*[\\/])?(?!["']?tests?[_.-])(?![^\s\\/]*[_.-]tests?\.py\b)[^\s\\/]*(?<!s)train[\w-]*\.py\b`
 
 /**
  * The built-in table: a pattern, the resources a command that matches it needs, and a label. `disk` means the physical
@@ -48,8 +53,8 @@ export const BUILTIN_RULES: readonly Rule[] = [
   R(String.raw`\bgo\s+test\b.*-bench`, ['cpu'], 'go test -bench'),
   R(String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?bench(mark)?s?\b`, ['cpu'], 'bench script'),
   // gpu training, inference and serving: the gpu, its memory and ram
-  R(String.raw`(?:(?<![\w.-])python[\d.]*(?:\.exe)?|(?<![\w.-])py|\buv\s+run|\bpoetry\s+run(?:\s+python[\d.]*)?)\s+(?:-\S+\s+)*\S*train[\w-]*\.py\b`, GPU_JOB, 'training script'),
-  R(String.raw`(?:^|[\s;&|(])\./\S*train[\w-]*\.py\b`, GPU_JOB, 'training script'),
+  R(String.raw`(?:(?<![\w.-])python[\d.]*(?:\.exe)?|(?<![\w.-])py|\buv\s+run|\bpoetry\s+run(?:\s+python[\d.]*)?)\s+(?:-\S+\s+)*${TRAIN_FILE}`, GPU_JOB, 'training script'),
+  R(String.raw`(?:^|[\s;&|(])\./${TRAIN_FILE}`, GPU_JOB, 'training script'),
   R(String.raw`\btorchrun\b`, GPU_JOB, 'torchrun'),
   R(String.raw`\baccelerate\s+launch\b`, GPU_JOB, 'accelerate launch'),
   R(String.raw`${AT}deepspeed\b`, GPU_JOB, 'deepspeed'),
